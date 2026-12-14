@@ -1,5 +1,6 @@
 pub mod client;
 pub mod monitor;
+pub mod nkeys;
 pub mod opts;
 pub mod proto;
 pub mod route;

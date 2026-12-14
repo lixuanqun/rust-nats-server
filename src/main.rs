@@ -18,6 +18,9 @@ OPTIONS:
         --auth <TOKEN>          Require TOKEN in the client's CONNECT
         --user <NAME:PASS>      Add a user credential (repeatable); when
                                 set, CONNECT must carry user/pass
+        --nkey <PUBKEY>         Allow a user NKey (U..., repeatable);
+                                clients sign the INFO nonce (Ed25519
+                                challenge-response)
     -c, --cluster-port <PORT>   Accept route connections on PORT
         --cluster-name <NAME>   Cluster name (default: rust-nats-cluster)
         --route <URL>           Remote route to dial, e.g. nats://host:6222
@@ -105,6 +108,13 @@ fn parse_args() -> Result<Options> {
                     bail!("--user name must not be empty");
                 }
                 o.users.push((name.to_string(), pass.to_string()));
+            }
+            "--nkey" => {
+                let v = args.next().context("--nkey requires a value")?;
+                if rust_nats_server::nkeys::decode_user_pubkey(&v).is_err() {
+                    bail!("--nkey must be a valid user public key (starts with 'U')");
+                }
+                o.nkeys.push(v);
             }
             "-c" | "--cluster-port" => {
                 let v = args.next().context("--cluster-port requires a value")?;

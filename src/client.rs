@@ -27,12 +27,19 @@ pub async fn handle(server: Arc<Server>, stream: TcpStream, cid: u64) {
         .peer_addr()
         .unwrap_or_else(|_| "0.0.0.0:0".parse::<SocketAddr>().unwrap());
 
+    // Fresh per-connection challenge for NKey auth (like the Go server).
+    let nonce = if server.opts.nkeys.is_empty() {
+        None
+    } else {
+        Some(crate::nkeys::generate_nonce())
+    };
+
     match &server.tls_acceptor {
         Some(acceptor) => {
             // INFO goes out in plaintext; the client sees tls_required and
             // starts the handshake on the same connection. Split to write
             // the INFO, then reunite for the TLS upgrade.
-            let info = format!("INFO {}\r\n", server.info_json(cid));
+            let info = format!("INFO {}\r\n", server.info_json(cid, nonce.as_deref()));
             let (rd, mut wr) = stream.into_split();
             if wr.write_all(info.as_bytes()).await.is_err() || wr.flush().await.is_err() {
                 return;
@@ -42,18 +49,24 @@ pub async fn handle(server: Arc<Server>, stream: TcpStream, cid: u64) {
                 Err(_) => return,
             };
             match acceptor.accept(stream).await {
-                Ok(tls) => run_session(server, tls, cid, addr, true).await,
+                Ok(tls) => run_session(server, tls, cid, addr, true, nonce).await,
                 Err(e) => {
                     tracing::debug!(cid, error = %e, "TLS handshake failed");
                 }
             }
         }
-        None => run_session(server, stream, cid, addr, false).await,
+        None => run_session(server, stream, cid, addr, false, nonce).await,
     }
 }
 
-async fn run_session<S>(server: Arc<Server>, stream: S, cid: u64, addr: SocketAddr, info_sent: bool)
-where
+async fn run_session<S>(
+    server: Arc<Server>,
+    stream: S,
+    cid: u64,
+    addr: SocketAddr,
+    info_sent: bool,
+    nonce: Option<String>,
+) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (rd, wr) = tokio::io::split(stream);
@@ -63,7 +76,7 @@ where
     let cs = server.register_client(cid, addr, tx.clone());
     if !info_sent {
         // The INFO line is sent immediately on connect, per protocol.
-        let info = format!("INFO {}\r\n", server.info_json(cid));
+        let info = format!("INFO {}\r\n", server.info_json(cid, nonce.as_deref()));
         if cs.tx.send(Bytes::from(info)).await.is_err() {
             server.unregister_client(cid);
             return;
@@ -76,7 +89,9 @@ where
     let mut verbose = true;
     let mut subs: HashMap<String, Subscription> = HashMap::new();
     let mut buf = vec![0u8; READ_BUF];
-    let auth_required = server.opts.auth_token.is_some() || !server.opts.users.is_empty();
+    let auth_required = server.opts.auth_token.is_some()
+        || !server.opts.users.is_empty()
+        || !server.opts.nkeys.is_empty();
     let mut authed = !auth_required;
     let mut closed = false;
 
@@ -106,8 +121,7 @@ where
                         verbose = v.get("verbose").and_then(|b| b.as_bool()).unwrap_or(true);
                     }
                     if auth_required {
-                        // Users take precedence over the connection token,
-                        // mirroring the Go server's config semantics.
+                        // Precedence mirrors the Go server: users > nkeys > token.
                         let authorized = if !server.opts.users.is_empty() {
                             let user = v
                                 .as_ref()
@@ -124,6 +138,33 @@ where
                                 .users
                                 .iter()
                                 .any(|(u, p)| ct_eq(u, user) && ct_eq(p, pass))
+                        } else if !server.opts.nkeys.is_empty() {
+                            // NKey challenge-response: the client signs the
+                            // INFO nonce with its Ed25519 private key.
+                            let nkey_str = v
+                                .as_ref()
+                                .and_then(|v| v.get("nkey"))
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("");
+                            let sig_b64 = v
+                                .as_ref()
+                                .and_then(|v| v.get("sig"))
+                                .and_then(|s| s.as_str())
+                                .unwrap_or("");
+                            match (
+                                crate::nkeys::decode_user_pubkey(nkey_str),
+                                crate::nkeys::decode_sig(sig_b64),
+                            ) {
+                                (Ok(pk), Ok(sig)) => {
+                                    server.opts.nkeys.iter().any(|k| k == nkey_str)
+                                        && crate::nkeys::verify_sig(
+                                            &pk,
+                                            nonce.as_deref().unwrap_or("").as_bytes(),
+                                            &sig,
+                                        )
+                                }
+                                _ => false,
+                            }
                         } else {
                             let expected = server.opts.auth_token.as_deref().unwrap_or("");
                             let provided = v

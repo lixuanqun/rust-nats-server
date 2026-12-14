@@ -15,6 +15,11 @@ pub struct Options {
     /// User/password credentials. When non-empty, CONNECT must carry a
     /// matching `user`/`pass` pair (takes precedence over `auth_token`).
     pub users: Vec<(String, String)>,
+    /// Allowed user NKeys (strkey "U..." public keys). When non-empty,
+    /// INFO carries a fresh per-connection nonce and CONNECT must carry
+    /// a matching `nkey` + `sig` (Ed25519 signature of the nonce).
+    /// Checked after `users`, before `auth_token`.
+    pub nkeys: Vec<String>,
     /// PEM certificate chain file. When set (with `tls_key`), client
     /// connections are upgraded to TLS after the initial plaintext INFO.
     pub tls_cert: Option<String>,
@@ -39,6 +44,7 @@ impl Default for Options {
             monitor_port: None,
             auth_token: None,
             users: Vec::new(),
+            nkeys: Vec::new(),
             tls_cert: None,
             tls_key: None,
             cluster_port: None,

@@ -19,7 +19,9 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+base64 = "0.22"
 bytes = "1"
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 serde_json = "1"
@@ -33,4 +35,5 @@ lto = "thin"
 codegen-units = 1
 
 [dev-dependencies]
+ed25519-dalek = "2"
 rcgen = "0.13"

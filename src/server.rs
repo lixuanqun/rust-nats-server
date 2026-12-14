@@ -102,8 +102,8 @@ impl Server {
         self.next_route_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub fn info_json(&self, cid: u64) -> String {
-        serde_json::json!({
+    pub fn info_json(&self, cid: u64, nonce: Option<&str>) -> String {
+        let mut v = serde_json::json!({
             "server_id": self.server_id,
             "server_name": self.opts.server_name,
             "version": env!("CARGO_PKG_VERSION"),
@@ -112,11 +112,17 @@ impl Server {
             "port": self.opts.port,
             "max_payload": self.opts.max_payload,
             "client_id": cid,
-            "auth_required": self.opts.auth_token.is_some() || !self.opts.users.is_empty(),
+            "auth_required": self.opts.auth_token.is_some()
+                || !self.opts.users.is_empty()
+                || !self.opts.nkeys.is_empty(),
             "tls_required": self.tls_acceptor.is_some(),
             "headers": false,
-        })
-        .to_string()
+        });
+        // Fresh per-connection challenge for NKey auth (like the Go server).
+        if let Some(n) = nonce {
+            v["nonce"] = serde_json::Value::String(n.to_string());
+        }
+        v.to_string()
     }
 
     pub fn num_subs(&self) -> u64 {
