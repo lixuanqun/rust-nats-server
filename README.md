@@ -44,10 +44,11 @@ python tests/compat/nats_py_compat.py   # terminal 2
 | Slow consumer protection (bounded outbound queue) | ✅ |
 | Max payload enforcement | ✅ |
 | Monitoring (`/varz`, `/connz`, `/subsz`, `/healthz`) | ✅ |
+| Auth: connection token (`--auth`, constant-time compare) | ✅ |
 | Clustering (routes, full mesh) | ⬜ Phase 2 |
 | Gateways / Super Cluster | ⬜ Phase 2 |
 | Leaf nodes | ⬜ Phase 2 |
-| Auth: tokens / users / TLS / NKey / JWT accounts | ⬜ Phase 2 |
+| Auth: users / TLS / NKey / JWT accounts | ⬜ Phase 2 |
 | JetStream (streams, consumers, KV, object store) | ⬜ Phase 3 |
 | MQTT protocol support | ⬜ Phase 3 |
 
@@ -78,6 +79,8 @@ client.publish("foo.bar", "hello".into()).await?;
 -H, --host <HOST>           Bind address (default: 0.0.0.0)
 -m, --monitor <PORT>        Enable HTTP monitoring on PORT
                             (/varz /connz /subsz /healthz)
+    --auth <TOKEN>          Require TOKEN in the client's CONNECT
+                            (auth_token or token field)
     --max-payload <BYTES>   Maximum payload size (default: 1048576)
     --name <NAME>           Server name reported in INFO
 ```

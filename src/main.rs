@@ -15,6 +15,7 @@ OPTIONS:
     -H, --host <HOST>           Host/address to bind (default: 0.0.0.0)
     -m, --monitor <PORT>        Enable HTTP monitoring on PORT
                                 (/varz /connz /subsz /healthz)
+        --auth <TOKEN>          Require TOKEN in the client's CONNECT
         --max-payload <BYTES>   Maximum payload size (default: 1048576)
         --name <NAME>           Server name reported in INFO
     -h, --help                  Print this help message
@@ -74,6 +75,9 @@ fn parse_args() -> Result<Options> {
             "-m" | "--monitor" => {
                 let v = args.next().context("--monitor requires a value")?;
                 o.monitor_port = Some(v.parse().context("invalid monitor port")?);
+            }
+            "--auth" => {
+                o.auth_token = Some(args.next().context("--auth requires a value")?);
             }
             "--max-payload" => {
                 let v = args.next().context("--max-payload requires a value")?;

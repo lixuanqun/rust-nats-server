@@ -9,6 +9,9 @@ pub struct Options {
     /// HTTP monitoring port (`/varz`, `/connz`, `/subsz`, `/healthz`).
     /// Disabled when `None`, matching the Go server's `-m` behavior.
     pub monitor_port: Option<u16>,
+    /// Connection token. When set, INFO advertises `auth_required: true`
+    /// and clients must send a matching `auth_token` in CONNECT.
+    pub auth_token: Option<String>,
 }
 
 impl Default for Options {
@@ -19,6 +22,7 @@ impl Default for Options {
             max_payload: 1024 * 1024,
             server_name: "rust-nats-server".to_string(),
             monitor_port: None,
+            auth_token: None,
         }
     }
 }

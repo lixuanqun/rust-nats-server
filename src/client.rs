@@ -39,6 +39,9 @@ pub async fn handle(server: Arc<Server>, stream: TcpStream, cid: u64) {
     let mut verbose = true;
     let mut subs: HashMap<String, Subscription> = HashMap::new();
     let mut buf = vec![0u8; READ_BUF];
+    let auth_required = server.opts.auth_token.is_some();
+    let mut authed = !auth_required;
+    let mut closed = false;
 
     loop {
         let n = match reader.read(&mut buf).await {
@@ -53,10 +56,34 @@ pub async fn handle(server: Arc<Server>, stream: TcpStream, cid: u64) {
             }
         };
         for cmd in cmds {
+            // When auth is configured, CONNECT must be the first command.
+            if !authed && !matches!(cmd, Command::Connect(_)) {
+                send_err(&tx, "Authorization Violation");
+                closed = true;
+                break;
+            }
             match cmd {
                 Command::Connect(json) => {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) {
+                    let v = serde_json::from_str::<serde_json::Value>(&json).ok();
+                    if let Some(v) = &v {
                         verbose = v.get("verbose").and_then(|b| b.as_bool()).unwrap_or(true);
+                    }
+                    if auth_required {
+                        let expected = server.opts.auth_token.as_deref().unwrap();
+                        let provided = v
+                            .as_ref()
+                            .and_then(|v| {
+                                v.get("auth_token")
+                                    .or_else(|| v.get("token"))
+                                    .and_then(|t| t.as_str())
+                            })
+                            .unwrap_or("");
+                        if !ct_eq(provided, expected) {
+                            send_err(&tx, "Authorization Violation");
+                            closed = true;
+                            break;
+                        }
+                        authed = true;
                     }
                     send_ok(&tx, verbose);
                 }
@@ -133,6 +160,9 @@ pub async fn handle(server: Arc<Server>, stream: TcpStream, cid: u64) {
                 Command::Pong => {}
             }
         }
+        if closed {
+            break;
+        }
     }
 
     // Cleanup: drop this client's subscriptions, then close the writer.
@@ -158,6 +188,20 @@ fn send_ok(tx: &mpsc::Sender<Bytes>, verbose: bool) {
     if verbose {
         let _ = tx.try_send(Bytes::from_static(b"+OK\r\n"));
     }
+}
+
+/// Constant-time string equality, to avoid leaking token contents
+/// through comparison timing.
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn send_err(tx: &mpsc::Sender<Bytes>, msg: &str) {

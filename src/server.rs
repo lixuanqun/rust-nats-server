@@ -89,7 +89,7 @@ impl Server {
             "port": self.opts.port,
             "max_payload": self.opts.max_payload,
             "client_id": cid,
-            "auth_required": false,
+            "auth_required": self.opts.auth_token.is_some(),
             "headers": false,
         })
         .to_string()
