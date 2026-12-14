@@ -39,7 +39,7 @@ pub async fn handle(server: Arc<Server>, stream: TcpStream, cid: u64) {
     let mut verbose = true;
     let mut subs: HashMap<String, Subscription> = HashMap::new();
     let mut buf = vec![0u8; READ_BUF];
-    let auth_required = server.opts.auth_token.is_some();
+    let auth_required = server.opts.auth_token.is_some() || !server.opts.users.is_empty();
     let mut authed = !auth_required;
     let mut closed = false;
 
@@ -69,16 +69,37 @@ pub async fn handle(server: Arc<Server>, stream: TcpStream, cid: u64) {
                         verbose = v.get("verbose").and_then(|b| b.as_bool()).unwrap_or(true);
                     }
                     if auth_required {
-                        let expected = server.opts.auth_token.as_deref().unwrap();
-                        let provided = v
-                            .as_ref()
-                            .and_then(|v| {
-                                v.get("auth_token")
-                                    .or_else(|| v.get("token"))
-                                    .and_then(|t| t.as_str())
-                            })
-                            .unwrap_or("");
-                        if !ct_eq(provided, expected) {
+                        // Users take precedence over the connection token,
+                        // mirroring the Go server's config semantics.
+                        let authorized = if !server.opts.users.is_empty() {
+                            let user = v
+                                .as_ref()
+                                .and_then(|v| v.get("user"))
+                                .and_then(|u| u.as_str())
+                                .unwrap_or("");
+                            let pass = v
+                                .as_ref()
+                                .and_then(|v| v.get("pass"))
+                                .and_then(|p| p.as_str())
+                                .unwrap_or("");
+                            server
+                                .opts
+                                .users
+                                .iter()
+                                .any(|(u, p)| ct_eq(u, user) && ct_eq(p, pass))
+                        } else {
+                            let expected = server.opts.auth_token.as_deref().unwrap_or("");
+                            let provided = v
+                                .as_ref()
+                                .and_then(|v| {
+                                    v.get("auth_token")
+                                        .or_else(|| v.get("token"))
+                                        .and_then(|t| t.as_str())
+                                })
+                                .unwrap_or("");
+                            ct_eq(provided, expected)
+                        };
+                        if !authorized {
                             send_err(&tx, "Authorization Violation");
                             closed = true;
                             break;

@@ -180,3 +180,109 @@ async fn no_auth_server_accepts_plain_connect() {
     c.send("PING\r\n").await;
     assert_eq!(c.read_line().await.as_deref(), Some("PONG"));
 }
+
+// ---- users (name/password) authentication ----
+
+async fn spawn_users_server() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let opts = Options {
+        users: vec![
+            ("alice".to_string(), "secret1".to_string()),
+            ("bob".to_string(), "secret2".to_string()),
+        ],
+        ..Default::default()
+    };
+    let server = Server::new(opts);
+    tokio::spawn(async move {
+        let _ = server.serve(listener).await;
+    });
+    port
+}
+
+#[tokio::test]
+async fn users_info_advertises_auth_required() {
+    let port = spawn_users_server().await;
+    let (_, info) = Raw::connect(port).await;
+    let v: serde_json::Value = serde_json::from_str(&info["INFO ".len()..]).unwrap();
+    assert_eq!(v["auth_required"], true);
+}
+
+#[tokio::test]
+async fn users_correct_credentials_accepted() {
+    let port = spawn_users_server().await;
+    let (mut c, _) = Raw::connect(port).await;
+    c.send("CONNECT {\"verbose\":true,\"user\":\"bob\",\"pass\":\"secret2\"}\r\n")
+        .await;
+    assert_eq!(c.read_line().await.as_deref(), Some("+OK"));
+    // Full round-trip after auth.
+    c.send("SUB users.test 1\r\n").await;
+    assert_eq!(c.read_line().await.as_deref(), Some("+OK"));
+    c.send("PUB users.test 2\r\nhi\r\n").await;
+    let msg = c.read_line().await.unwrap();
+    assert!(msg.starts_with("MSG users.test 1 2"), "{}", msg);
+}
+
+#[tokio::test]
+async fn users_wrong_password_rejected() {
+    let port = spawn_users_server().await;
+    let (mut c, _) = Raw::connect(port).await;
+    c.send("CONNECT {\"verbose\":true,\"user\":\"alice\",\"pass\":\"wrong\"}\r\n")
+        .await;
+    let lines = c.drain().await;
+    assert_eq!(
+        lines.first().map(|l| l.as_str()),
+        Some("-ERR 'Authorization Violation'")
+    );
+}
+
+#[tokio::test]
+async fn users_unknown_user_rejected() {
+    let port = spawn_users_server().await;
+    let (mut c, _) = Raw::connect(port).await;
+    c.send("CONNECT {\"verbose\":true,\"user\":\"eve\",\"pass\":\"secret1\"}\r\n")
+        .await;
+    let lines = c.drain().await;
+    assert_eq!(
+        lines.first().map(|l| l.as_str()),
+        Some("-ERR 'Authorization Violation'")
+    );
+}
+
+#[tokio::test]
+async fn users_missing_credentials_rejected() {
+    let port = spawn_users_server().await;
+    let (mut c, _) = Raw::connect(port).await;
+    c.send("CONNECT {\"verbose\":true}\r\n").await;
+    let lines = c.drain().await;
+    assert_eq!(
+        lines.first().map(|l| l.as_str()),
+        Some("-ERR 'Authorization Violation'")
+    );
+}
+
+#[tokio::test]
+async fn users_take_precedence_over_token() {
+    // When both are configured, user/pass is the accepted credential path.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let opts = Options {
+        auth_token: Some("tok".to_string()),
+        users: vec![("alice".to_string(), "secret1".to_string())],
+        ..Default::default()
+    };
+    let server = Server::new(opts);
+    tokio::spawn(async move {
+        let _ = server.serve(listener).await;
+    });
+
+    let (mut c, _) = Raw::connect(port).await;
+    // Valid token but users configured -> rejected (Go semantics: users win).
+    c.send("CONNECT {\"verbose\":true,\"auth_token\":\"tok\"}\r\n")
+        .await;
+    let lines = c.drain().await;
+    assert_eq!(
+        lines.first().map(|l| l.as_str()),
+        Some("-ERR 'Authorization Violation'")
+    );
+}

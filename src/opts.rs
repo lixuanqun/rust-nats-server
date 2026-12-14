@@ -12,6 +12,9 @@ pub struct Options {
     /// Connection token. When set, INFO advertises `auth_required: true`
     /// and clients must send a matching `auth_token` in CONNECT.
     pub auth_token: Option<String>,
+    /// User/password credentials. When non-empty, CONNECT must carry a
+    /// matching `user`/`pass` pair (takes precedence over `auth_token`).
+    pub users: Vec<(String, String)>,
     /// Port accepting inbound route connections. Clustering is disabled
     /// when `None`.
     pub cluster_port: Option<u16>,
@@ -30,6 +33,7 @@ impl Default for Options {
             server_name: "rust-nats-server".to_string(),
             monitor_port: None,
             auth_token: None,
+            users: Vec::new(),
             cluster_port: None,
             cluster_name: "rust-nats-cluster".to_string(),
             routes: Vec::new(),

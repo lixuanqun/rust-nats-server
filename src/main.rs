@@ -16,6 +16,8 @@ OPTIONS:
     -m, --monitor <PORT>        Enable HTTP monitoring on PORT
                                 (/varz /connz /subsz /healthz)
         --auth <TOKEN>          Require TOKEN in the client's CONNECT
+        --user <NAME:PASS>      Add a user credential (repeatable); when
+                                set, CONNECT must carry user/pass
     -c, --cluster-port <PORT>   Accept route connections on PORT
         --cluster-name <NAME>   Cluster name (default: rust-nats-cluster)
         --route <URL>           Remote route to dial, e.g. nats://host:6222
@@ -88,6 +90,16 @@ fn parse_args() -> Result<Options> {
             }
             "--auth" => {
                 o.auth_token = Some(args.next().context("--auth requires a value")?);
+            }
+            "--user" => {
+                let v = args.next().context("--user requires a value")?;
+                let (name, pass) = v
+                    .split_once(':')
+                    .context("--user must be in NAME:PASS form")?;
+                if name.is_empty() {
+                    bail!("--user name must not be empty");
+                }
+                o.users.push((name.to_string(), pass.to_string()));
             }
             "-c" | "--cluster-port" => {
                 let v = args.next().context("--cluster-port requires a value")?;

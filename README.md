@@ -44,12 +44,13 @@ python tests/compat/nats_py_compat.py   # terminal 2
 | Slow consumer protection (bounded outbound queue) | ✅ |
 | Max payload enforcement | ✅ |
 | Monitoring (`/varz`, `/connz`, `/subsz`, `/healthz`) | ✅ |
-| Auth: connection token (`--auth`, constant-time compare) | ✅ |
+| Auth: connection token (`--auth`) + users (`--user`, constant-time compare) | ✅ |
 | Clustering (full-mesh routes, interest propagation, resync on reconnect) | ✅ |
 | Route wire-compat with Go `nats-server` (mixed clusters, CI-verified) | ✅ |
 | Gateways / Super Cluster | ⬜ Later |
 | Leaf nodes | ⬜ Later |
-| Auth: users / TLS / NKey / JWT accounts | ⬜ Phase 2 |
+| Auth: NKey / JWT accounts | ⬜ Phase 2 |
+| TLS (client + route) | ⬜ Phase 2 |
 | JetStream (streams, consumers, KV, object store) | ⬜ Phase 3 |
 | MQTT protocol support | ⬜ Phase 3 |
 
@@ -82,6 +83,9 @@ client.publish("foo.bar", "hello".into()).await?;
                             (/varz /connz /subsz /healthz)
     --auth <TOKEN>          Require TOKEN in the client's CONNECT
                             (auth_token or token field)
+    --user <NAME:PASS>      Add a user credential (repeatable); when set,
+                            CONNECT must carry user/pass (takes precedence
+                            over --auth, like the Go server)
 -c, --cluster-port <PORT>   Accept route connections on PORT
     --cluster-name <NAME>   Cluster name (default: rust-nats-cluster)
     --route <URL>           Remote route to dial, e.g. nats://host:6222
