@@ -23,6 +23,9 @@ pub struct Subscription {
     pub max_msgs: Option<u64>,
     /// Shared delivery counter so clones of a subscription observe updates.
     pub delivered: Arc<AtomicU64>,
+    /// Queue-group weight. Always 1 for client subscriptions; route
+    /// interest entries carry the peer's advertised member count.
+    pub weight: u64,
 }
 
 impl Subscription {
@@ -34,6 +37,7 @@ impl Subscription {
             queue,
             max_msgs: None,
             delivered: Arc::new(AtomicU64::new(0)),
+            weight: 1,
         }
     }
 }

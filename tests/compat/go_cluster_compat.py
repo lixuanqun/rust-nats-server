@@ -1,0 +1,217 @@
+"""Mixed-cluster compatibility test: real Go nats-server <-> rust-nats-server.
+
+Two scenarios are run:
+  A: rust-nats-server dials the Go server   (rust --route)
+  B: Go server dials rust-nats-server       (go routes + rust --cluster-port)
+
+Each scenario verifies: wildcard pub/sub in both directions, a cross-route
+queue group (members on each side), and request/reply across the route.
+
+Usage:
+    cargo build                                   # once
+    python tests/compat/go_cluster_compat.py [--go /path/to/nats-server]
+                                             [--rust /path/to/rust-nats-server]
+
+Requires: nats-py (pip install nats-py), a nats-server binary (build from
+source or download from https://github.com/nats-io/nats-server/releases).
+"""
+
+import argparse
+import asyncio
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+import nats
+
+CLUSTER_NAME = "compat-test"
+SETTLE = 0.6  # seconds to let RS+ interest propagate across the route
+
+
+def wait_port(port: int, timeout: float = 15.0) -> bool:
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            with socket.create_connection(("127.0.0.1", port), 0.5):
+                return True
+        except OSError:
+            time.sleep(0.1)
+    return False
+
+
+def wait_route(rust_monitor_port: int, timeout: float = 25.0) -> bool:
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            url = f"http://127.0.0.1:{rust_monitor_port}/varz"
+            with urllib.request.urlopen(url, timeout=2) as r:
+                v = json.load(r)
+                if v.get("routes", 0) >= 1:
+                    return True
+        except Exception:
+            pass
+        time.sleep(0.25)
+    return False
+
+
+async def count_queue(q, budget: float = 0.3) -> int:
+    n = 0
+    while True:
+        try:
+            await asyncio.wait_for(q.next_msg(), timeout=budget)
+            n += 1
+        except (asyncio.TimeoutError, TimeoutError):
+            return n
+
+
+async def scenario_tests(go_port: int, rust_port: int, label: str):
+    ok = []
+    go_nc = await nats.connect(f"nats://127.0.0.1:{go_port}")
+    rust_nc = await nats.connect(f"nats://127.0.0.1:{rust_port}")
+
+    # 1. sub on Go, pub on Rust (wildcard)
+    sub = await go_nc.subscribe("go.sub.>")
+    await go_nc.flush()
+    time.sleep(SETTLE)
+    await rust_nc.publish("go.sub.test", b"rust-to-go")
+    await rust_nc.flush()
+    m = await asyncio.wait_for(sub.next_msg(), timeout=3)
+    assert m.data == b"rust-to-go", m.data
+    ok.append(f"{label}: rust -> go  wildcard '>' pubsub")
+
+    # 2. sub on Rust, pub on Go (wildcard)
+    sub2 = await rust_nc.subscribe("rust.sub.*")
+    await rust_nc.flush()
+    time.sleep(SETTLE)
+    await go_nc.publish("rust.sub.x", b"go-to-rust")
+    await go_nc.flush()
+    m = await asyncio.wait_for(sub2.next_msg(), timeout=3)
+    assert m.data == b"go-to-rust", m.data
+    ok.append(f"{label}: go   -> rust wildcard '*' pubsub")
+
+    # 3. queue group members on Go, publisher on Rust
+    q1 = await go_nc.subscribe("q.tasks", queue="workers")
+    q2 = await go_nc.subscribe("q.tasks", queue="workers")
+    await go_nc.flush()
+    time.sleep(SETTLE)
+    for i in range(10):
+        await rust_nc.publish("q.tasks", str(i).encode())
+    await rust_nc.flush()
+    c1, c2 = await count_queue(q1), await count_queue(q2)
+    assert c1 + c2 == 10, (c1, c2)
+    ok.append(f"{label}: queue group on go, pub from rust: 10 msgs split {c1}/{c2}")
+
+    # 4. queue group members on Rust, publisher on Go
+    r1 = await rust_nc.subscribe("rq.tasks", queue="rw")
+    r2 = await rust_nc.subscribe("rq.tasks", queue="rw")
+    await rust_nc.flush()
+    time.sleep(SETTLE)
+    for i in range(10):
+        await go_nc.publish("rq.tasks", str(i).encode())
+    await go_nc.flush()
+    d1, d2 = await count_queue(r1), await count_queue(r2)
+    assert d1 + d2 == 10, (d1, d2)
+    ok.append(f"{label}: queue group on rust, pub from go: 10 msgs split {d1}/{d2}")
+
+    # 5. request/reply across the route (responder on Rust, requester on Go)
+    async def responder(msg):
+        await msg.respond(b"pong:" + msg.data)
+
+    await rust_nc.subscribe("svc.ping", cb=responder)
+    await rust_nc.flush()
+    time.sleep(SETTLE)
+    resp = await asyncio.wait_for(go_nc.request("svc.ping", b"ping", timeout=3), 5)
+    assert resp.data == b"pong:ping", resp.data
+    ok.append(f"{label}: request/reply across route (responder on rust)")
+
+    # 6. request/reply the other way (responder on Go, requester on Rust)
+    await go_nc.subscribe("svc.echo", cb=responder)
+    await go_nc.flush()
+    time.sleep(SETTLE)
+    resp = await asyncio.wait_for(rust_nc.request("svc.echo", b"hi", timeout=3), 5)
+    assert resp.data == b"pong:hi", resp.data
+    ok.append(f"{label}: request/reply across route (responder on go)")
+
+    await go_nc.close()
+    await rust_nc.close()
+    return ok
+
+
+def run_scenario(label: str, go_bin: str, rust_bin: str, base: int):
+    go_port, go_cluster = base, base + 2000
+    rust_port, rust_cluster, rust_mon = base + 1, base + 2001, base + 4001
+    go_dials = label.startswith("B")
+
+    conf = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)
+    routes = f'\n  routes: ["nats://127.0.0.1:{rust_cluster}"]' if go_dials else ""
+    conf.write(
+        f"""
+port: {go_port}
+cluster {{
+  name: "{CLUSTER_NAME}"
+  listen: 127.0.0.1:{go_cluster}
+  compression: disabled{routes}
+}}
+"""
+    )
+    conf.close()
+
+    go = subprocess.Popen([go_bin, "-c", conf.name],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    rust_cmd = [rust_bin, "--port", str(rust_port),
+                "--cluster-name", CLUSTER_NAME, "-m", str(rust_mon)]
+    if go_dials:
+        rust_cmd += ["--cluster-port", str(rust_cluster)]
+    else:
+        rust_cmd += ["--route", f"nats://127.0.0.1:{go_cluster}"]
+    rust = subprocess.Popen(rust_cmd,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    try:
+        assert wait_port(go_port), "go nats-server did not start"
+        assert wait_port(rust_port), "rust-nats-server did not start"
+        assert wait_route(rust_mon), "route not established (rust /varz routes==0)"
+        time.sleep(SETTLE)
+        return asyncio.run(scenario_tests(go_port, rust_port, label))
+    finally:
+        go.terminate()
+        rust.terminate()
+        go.wait(timeout=10)
+        rust.wait(timeout=10)
+        os.unlink(conf.name)
+
+
+def main() -> int:
+    here = os.path.dirname(os.path.abspath(__file__))
+    default_rust = os.path.join(
+        here, "..", "..", "target", "debug",
+        "rust-nats-server" + (".exe" if os.name == "nt" else ""),
+    )
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--go", default="nats-server", help="path to Go nats-server binary")
+    ap.add_argument("--rust", default=default_rust, help="path to rust-nats-server binary")
+    args = ap.parse_args()
+
+    all_ok = []
+    failures = 0
+    for label, base in (("A(rust-dials-go)", 24222), ("B(go-dials-rust)", 24444)):
+        print(f"--- Scenario {label} ---", flush=True)
+        try:
+            all_ok += run_scenario(label, args.go, args.rust, base)
+        except Exception as e:  # noqa: BLE001 - report and continue
+            failures += 1
+            print(f"FAIL  {label}: {type(e).__name__}: {e}", flush=True)
+
+    print()
+    for line in all_ok:
+        print(f"PASS  {line}")
+    print(f"\n{len(all_ok)} checks passed, {failures} scenario(s) failed")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

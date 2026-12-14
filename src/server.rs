@@ -42,9 +42,12 @@ pub struct Server {
     subs: RwLock<Sublist>,
     clients: RwLock<HashMap<u64, Arc<ClientState>>>,
     /// Every client subscription on this server, keyed by `cid:sid`.
-    /// Used to resynchronize routes after (re)connect and to broadcast
-    /// interest changes.
+    /// Used for cleanup and to recover subject/queue on unsubscribe.
     local_subs: RwLock<HashMap<String, Subscription>>,
+    /// Aggregated route interest: (subject, queue) -> local member count.
+    /// Mirrors the Go server's interest aggregation; drives RS+/RS- with
+    /// queue weights toward routes.
+    route_interest: RwLock<HashMap<(String, Option<String>), u64>>,
     /// Established routes by route id.
     routes: RwLock<HashMap<u64, Arc<Route>>>,
     next_client_id: AtomicU64,
@@ -73,6 +76,7 @@ impl Server {
             subs: RwLock::new(Sublist::new()),
             clients: RwLock::new(HashMap::new()),
             local_subs: RwLock::new(HashMap::new()),
+            route_interest: RwLock::new(HashMap::new()),
             routes: RwLock::new(HashMap::new()),
             next_client_id: AtomicU64::new(1),
             next_route_id: AtomicU64::new(1),
@@ -169,9 +173,14 @@ impl Server {
         self.routes.write().unwrap().remove(&route_id);
     }
 
-    /// Snapshot of every local client subscription (for route resync).
-    pub fn local_subs_snapshot(&self) -> Vec<Subscription> {
-        self.local_subs.read().unwrap().values().cloned().collect()
+    /// Snapshot of aggregated route interest: (subject, queue, weight).
+    pub fn route_interest_snapshot(&self) -> Vec<(String, Option<String>, u64)> {
+        self.route_interest
+            .read()
+            .unwrap()
+            .iter()
+            .map(|((s, q), c)| (s.clone(), q.clone(), *c))
+            .collect()
     }
 
     fn broadcast_route_frame(&self, frame: String) {
@@ -185,14 +194,44 @@ impl Server {
         }
     }
 
+    /// Update the aggregated (subject, queue) interest counter and
+    /// broadcast the resulting RS+/RS- change to all routes.
+    /// Queue interest re-advertises its weight on every change (Go
+    /// replaces the previous entry); plain interest only toggles.
+    fn update_route_interest(&self, subject: &str, queue: Option<&str>, delta: i64) {
+        let frame = {
+            let key = (subject.to_string(), queue.map(|q| q.to_string()));
+            let mut ri = self.route_interest.write().unwrap();
+            let count = ri.entry(key.clone()).or_insert(0);
+            let new = if delta >= 0 {
+                *count + delta as u64
+            } else {
+                count.saturating_sub((-delta) as u64)
+            };
+            *count = new;
+            if new == 0 {
+                ri.remove(&key);
+                Some(rs_minus_frame(subject, queue))
+            } else if queue.is_some() {
+                Some(rs_plus_frame(subject, queue, new))
+            } else if new == 1 {
+                Some(rs_plus_frame(subject, None, 1))
+            } else {
+                None // plain interest count changed; wire state unchanged
+            }
+        };
+        if let Some(frame) = frame {
+            self.broadcast_route_frame(frame);
+        }
+    }
+
     // ---- subscriptions ----
 
     pub fn subscribe(&self, sub: Subscription) -> Result<(), String> {
         self.subs.write().unwrap().insert(sub.clone())?;
         let key = sub_key(sub.client_id, &sub.sid);
-        let frame = rs_plus_frame(&key, &sub.subject, sub.queue.as_deref());
-        self.local_subs.write().unwrap().insert(key, sub);
-        self.broadcast_route_frame(frame);
+        self.local_subs.write().unwrap().insert(key, sub.clone());
+        self.update_route_interest(&sub.subject, sub.queue.as_deref(), 1);
         Ok(())
     }
 
@@ -200,16 +239,20 @@ impl Server {
         let removed = self.subs.write().unwrap().remove(subject, cid, sid);
         if removed {
             let key = sub_key(cid, sid);
-            self.local_subs.write().unwrap().remove(&key);
-            self.broadcast_route_frame(rs_minus_frame(&key));
+            let old = self.local_subs.write().unwrap().remove(&key);
+            if let Some(old) = old {
+                self.update_route_interest(&old.subject, old.queue.as_deref(), -1);
+            }
         }
         removed
     }
 
     // ---- publishing ----
 
-    /// Route a client-published message to local subscribers and forward a
-    /// single copy to every interested route. Returns local deliveries.
+    /// Route a client-published message: local plain subscribers always get
+    /// a copy; each queue group (local members + remote route weights) gets
+    /// exactly ONE cluster-wide delivery via weighted selection, matching
+    /// the Go server's semantics. Returns local deliveries.
     pub fn publish(&self, from: u64, subject: &str, reply: Option<&str>, payload: &[u8]) -> u64 {
         self.in_msgs.fetch_add(1, Ordering::Relaxed);
         self.in_bytes
@@ -221,67 +264,128 @@ impl Server {
                 .fetch_add(payload.len() as u64, Ordering::Relaxed);
         }
 
-        let delivered = self.deliver_local(subject, reply, payload);
-        self.forward_to_routes(subject, reply, payload);
+        let m: Match = self.subs.read().unwrap().match_subject(subject);
+        let routes = self.routes.read().unwrap();
+        let clients = self.clients.read().unwrap();
+
+        let mut delivered = 0u64;
+        let mut out_bytes = 0u64;
+
+        // Local plain subscribers always get a copy.
+        for s in &m.plain {
+            let n = deliver(&clients, s, subject, reply, payload);
+            delivered += (n > 0) as u64;
+            out_bytes += n;
+        }
+
+        if !m.queues.is_empty() || !routes.is_empty() {
+            // Per-route forwarding plan: (has_plain_interest, picked_queues).
+            let mut plan: HashMap<u64, (bool, Vec<String>)> = HashMap::new();
+            // Remote queue interest: queue name -> [(route_id, weight)].
+            let mut remote_q: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
+            let mut qnames: Vec<String> = Vec::new();
+            for r in routes.values() {
+                let ri = r.match_interest(subject);
+                if ri.has_plain {
+                    plan.entry(r.id).or_insert((false, Vec::new())).0 = true;
+                }
+                for (qname, w) in ri.queues {
+                    if !qnames.contains(&qname) {
+                        qnames.push(qname.clone());
+                    }
+                    remote_q.entry(qname).or_default().push((r.id, w));
+                }
+            }
+            for qname in m.queues.keys() {
+                if !qnames.contains(qname) {
+                    qnames.push(qname.clone());
+                }
+            }
+
+            // Weighted pick per queue group: local members weigh 1 each,
+            // routes weigh their advertised member counts.
+            for qname in &qnames {
+                let locals: &[Subscription] =
+                    m.queues.get(qname).map(|v| v.as_slice()).unwrap_or(&[]);
+                let remotes = remote_q.get(qname).map(|v| v.as_slice()).unwrap_or(&[]);
+                let total: u64 = locals.len() as u64 + remotes.iter().map(|(_, w)| *w).sum::<u64>();
+                if total == 0 {
+                    continue;
+                }
+                let pick = self.rr.fetch_add(1, Ordering::Relaxed) % total;
+                if (pick as usize) < locals.len() {
+                    let n = deliver(&clients, &locals[pick as usize], subject, reply, payload);
+                    delivered += (n > 0) as u64;
+                    out_bytes += n;
+                } else {
+                    let mut acc = locals.len() as u64;
+                    for (rid, w) in remotes {
+                        acc += *w;
+                        if pick < acc {
+                            plan.entry(*rid)
+                                .or_insert((false, Vec::new()))
+                                .1
+                                .push(qname.clone());
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // One RMSG per route with plain interest or a won queue pick;
+            // picked queue names travel as directed delivery guidance.
+            for (rid, (_, queues)) in plan.iter() {
+                if let Some(r) = routes.get(rid) {
+                    r.send(rmsg_frame(subject, reply, payload, queues));
+                }
+            }
+        }
+
+        self.out_msgs.fetch_add(delivered, Ordering::Relaxed);
+        self.out_bytes.fetch_add(out_bytes, Ordering::Relaxed);
         delivered
     }
 
-    /// Handle a message received from a route: local delivery only.
-    /// Full-mesh v0.1 never re-forwards to other routes.
+    /// Handle a message received from a route: local delivery only, never
+    /// re-forwarded (full-mesh v0.1). `queue_filter` is the sender's directed
+    /// guidance — queue groups receive the message only if named in it,
+    /// exactly like the Go server's `pa.queues` filter.
     pub fn route_publish(
         &self,
         _route_id: u64,
         subject: &str,
         reply: Option<&str>,
         payload: &[u8],
+        queue_filter: &[String],
     ) {
         self.in_msgs.fetch_add(1, Ordering::Relaxed);
         self.in_bytes
             .fetch_add(payload.len() as u64, Ordering::Relaxed);
-        self.deliver_local(subject, reply, payload);
-    }
-
-    fn deliver_local(&self, subject: &str, reply: Option<&str>, payload: &[u8]) -> u64 {
         let m: Match = self.subs.read().unwrap().match_subject(subject);
         if m.is_empty() {
-            return 0;
+            return;
         }
         let clients = self.clients.read().unwrap();
-        let rr = self.rr.fetch_add(1, Ordering::Relaxed) as usize;
         let mut delivered = 0u64;
         let mut out_bytes = 0u64;
-        // One delivery per queue group, round-robin across members.
-        for (qi, members) in m.queues.values().enumerate() {
-            if members.is_empty() {
-                continue;
-            }
-            let pick = &members[(rr + qi) % members.len()];
-            let n = deliver(&clients, pick, subject, reply, payload);
-            delivered += (n > 0) as u64;
-            out_bytes += n;
-        }
         for s in &m.plain {
             let n = deliver(&clients, s, subject, reply, payload);
             delivered += (n > 0) as u64;
             out_bytes += n;
         }
-        self.out_msgs.fetch_add(delivered, Ordering::Relaxed);
-        self.out_bytes.fetch_add(out_bytes, Ordering::Relaxed);
-        delivered
-    }
-
-    fn forward_to_routes(&self, subject: &str, reply: Option<&str>, payload: &[u8]) {
-        let routes = self.routes.read().unwrap();
-        if routes.is_empty() {
-            return;
-        }
-        let mut frame: Option<Bytes> = None;
-        for r in routes.values() {
-            if r.has_interest(subject) {
-                let f = frame.get_or_insert_with(|| rmsg_frame(subject, reply, payload));
-                r.send(f.clone());
+        if !queue_filter.is_empty() {
+            for (qname, members) in &m.queues {
+                if members.is_empty() || !queue_filter.iter().any(|q| q == qname) {
+                    continue;
+                }
+                let idx = (self.rr.fetch_add(1, Ordering::Relaxed) as usize) % members.len();
+                let n = deliver(&clients, &members[idx], subject, reply, payload);
+                delivered += (n > 0) as u64;
+                out_bytes += n;
             }
         }
+        self.out_msgs.fetch_add(delivered, Ordering::Relaxed);
+        self.out_bytes.fetch_add(out_bytes, Ordering::Relaxed);
     }
 
     pub async fn run(self: Arc<Self>) -> std::io::Result<()> {

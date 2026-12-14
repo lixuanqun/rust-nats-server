@@ -389,3 +389,50 @@ async fn varz_reports_routes() {
     assert_eq!(v["routes"], 1);
     assert_eq!(v["cluster"], CLUSTER);
 }
+
+#[tokio::test]
+async fn queue_group_spanning_servers_single_delivery() {
+    // One queue member on each server: the weighted cluster-wide pick must
+    // deliver exactly one copy per message, split across both servers.
+    let a = spawn_node(CLUSTER, true, vec![]).await;
+    let b = spawn_node(
+        CLUSTER,
+        false,
+        vec![format!("127.0.0.1:{}", a.cluster_port.unwrap())],
+    )
+    .await;
+    wait_routes(&a.server, &b.server).await;
+
+    let mut qa = Raw::connect(a.client_port).await;
+    let mut qb = Raw::connect(b.client_port).await;
+    let mut pub_a = Raw::connect(a.client_port).await;
+    qa.send("SUB span.q workers 1\r\n").await;
+    qb.send("SUB span.q workers 2\r\n").await;
+    qa.flush().await;
+    qb.flush().await;
+    // Let RS+ interest (with weights) propagate in both directions.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    const N: usize = 10;
+    for i in 0..N {
+        pub_a.send_pub("span.q", format!("{}", i).as_bytes()).await;
+    }
+
+    let t = Duration::from_millis(250);
+    let mut ca = 0;
+    let mut cb = 0;
+    while qa.next_msg_timeout(t).await.is_some() {
+        ca += 1;
+    }
+    while qb.next_msg_timeout(t).await.is_some() {
+        cb += 1;
+    }
+    assert_eq!(
+        ca + cb,
+        N,
+        "exactly one cluster-wide delivery per message: a={} b={}",
+        ca,
+        cb
+    );
+    assert!(ca > 0 && cb > 0, "split across servers: a={} b={}", ca, cb);
+}

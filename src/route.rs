@@ -1,22 +1,36 @@
-//! Route clustering: full-mesh server-to-server connections.
+//! Route clustering, wire-compatible with the Go `nats-server` route
+//! protocol (classic no-pool mode).
 //!
-//! Wire protocol (modeled on the NATS route protocol, text-based):
-//! - `INFO {json}`    — handshake, carries `server_id` and `cluster` name
-//! - `RS+ <rsid> <subject> [queue]` — remote subscription interest
-//! - `RS- <rsid>`     — interest withdrawn
-//! - `RMSG <subject> [reply] <#bytes>\r\n<payload>\r\n` — forwarded message
-//! - `PING` / `PONG`  — heartbeat
+//! Wire format (reverse-engineered from nats-server `server/route.go`):
+//! - Handshake: the soliciting side sends `CONNECT {json}` then `INFO {json}`;
+//!   the accepting side sends `INFO {json}` immediately. Modern Go servers
+//!   delay their solicited INFO until they receive ours — both orders work.
+//! - `RS+ $G <subject> [<queue> <weight>]` — aggregated interest: one entry
+//!   per (subject, queue) pair, weight = number of local queue members.
+//!   Re-sent on weight changes; the receiver replaces the previous entry.
+//! - `RS- $G <subject> [<queue>]` — interest withdrawn (count reached zero).
+//! - `RMSG $G <subject> [reply] <#bytes>\r\n<payload>\r\n` — forwarded
+//!   message. When queue groups on the receiving side should get the
+//!   message, the extended forms carry directed guidance (same as Go):
+//!   `RMSG $G <subject> + <reply> <q1> <q2> <#bytes>` or
+//!   `RMSG $G <subject> | <q1> <#bytes>`. A receiver delivers to plain
+//!   subscribers always, but to queue groups ONLY if named in the header.
+//! - `PING` / `PONG` — heartbeat.
+//!
+//! Our INFO omits `route_pool_size`, so a modern Go server treats us as a
+//! pre-pooling ("old") server and accepts a single unrouted connection —
+//! the official compatibility path. We advertise `headers: false` and no
+//! `lnoc`/`ln` capabilities, so peers never send us `LMSG`/`LS+`/`LS-`.
 //!
 //! Forwarding rules (v0.1, full mesh only):
-//! - A client `PUB` is delivered locally, then one `RMSG` copy is sent to
-//!   each route whose interest tree matches the subject. The receiving
-//!   server fans it out to its own local subscribers — messages received
+//! - A client `PUB` is delivered to local plain subscribers, then each
+//!   queue group (local members + per-route advertised weights) is
+//!   resolved with ONE weighted pick across the whole cluster — exactly
+//!   like the Go server. Routes whose plain interest matches, or that won
+//!   a queue-group pick, receive a single `RMSG` copy. Messages received
 //!   from a route are never re-forwarded to other routes.
-//! - Queue-group selection always happens on the server whose clients
-//!   subscribed, so a queue group spanning two servers still receives
-//!   exactly one copy per message.
 //!
-//! On (re)connect a route resynchronizes the full local subscription set,
+//! On (re)connect a route resynchronizes the full aggregated interest set,
 //! so dial retries after an outage converge without client involvement.
 
 use std::collections::HashMap;
@@ -31,6 +45,9 @@ use tokio::sync::mpsc;
 use crate::server::{Server, OUT_QUEUE};
 use crate::sublist::{subject_is_valid, Sublist, Subscription};
 
+/// The global account — the only account supported in v0.1.
+pub const GLOBAL_ACCOUNT: &str = "$G";
+
 /// Heartbeat interval for route connections.
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// Delay between outbound route (re)connect attempts.
@@ -43,7 +60,8 @@ pub struct Route {
     tx: mpsc::Sender<Bytes>,
     /// Interest advertised by the peer (its local subscriptions).
     interest: RwLock<Sublist>,
-    /// rsid -> subscription, so `RS-` can find what to remove.
+    /// Interest key -> subscription, so `RS-`/re-`RS+` can find what to
+    /// replace or remove.
     remote_subs: RwLock<HashMap<String, Subscription>>,
 }
 
@@ -68,6 +86,22 @@ impl Route {
             .is_empty()
     }
 
+    /// Detailed interest for weighted queue selection: does the peer have
+    /// plain subscribers, and which queue groups (with total weights)?
+    pub fn match_interest(&self, subject: &str) -> RouteInterest {
+        let m = self.interest.read().unwrap().match_subject(subject);
+        let has_plain = !m.plain.is_empty();
+        let mut agg: HashMap<String, u64> = HashMap::new();
+        for (qname, subs) in &m.queues {
+            let w: u64 = subs.iter().map(|s| s.weight).sum();
+            *agg.entry(qname.clone()).or_insert(0) += w;
+        }
+        RouteInterest {
+            has_plain,
+            queues: agg.into_iter().collect(),
+        }
+    }
+
     /// Queue a frame for the peer. Returns false on a slow/dead route.
     pub fn send(&self, frame: Bytes) -> bool {
         match self.tx.try_send(frame) {
@@ -80,27 +114,51 @@ impl Route {
         }
     }
 
-    pub fn apply_rs_plus(&self, rsid: &str, subject: String, queue: Option<String>) {
+    /// Record advertised interest. Re-advertisement (weight update) of the
+    /// same (subject, queue) replaces the previous entry.
+    pub fn apply_rs_plus(&self, subject: String, queue: Option<String>, weight: u64) {
         if !subject_is_valid(&subject) {
             return;
         }
+        let key = interest_key(&subject, queue.as_deref());
         // Lock order: remote_subs -> interest (never the reverse).
         let mut remote = self.remote_subs.write().unwrap();
-        if let Some(old) = remote.remove(rsid) {
-            self.interest.write().unwrap().remove(&old.subject, 0, rsid);
+        if let Some(old) = remote.remove(&key) {
+            self.interest.write().unwrap().remove(&old.subject, 0, &key);
         }
-        let sub = Subscription::new(0, rsid.to_string(), subject, queue);
+        let mut sub = Subscription::new(0, key.clone(), subject, queue);
+        sub.weight = weight.max(1);
         if self.interest.write().unwrap().insert(sub.clone()).is_ok() {
-            remote.insert(rsid.to_string(), sub);
+            remote.insert(key, sub);
         }
     }
 
-    pub fn apply_rs_minus(&self, rsid: &str) {
-        let old = self.remote_subs.write().unwrap().remove(rsid);
+    pub fn apply_rs_minus(&self, subject: &str, queue: Option<&str>) {
+        let key = interest_key(subject, queue);
+        let old = self.remote_subs.write().unwrap().remove(&key);
         if let Some(old) = old {
-            self.interest.write().unwrap().remove(&old.subject, 0, rsid);
+            self.interest.write().unwrap().remove(&old.subject, 0, &key);
         }
     }
+
+    pub fn num_interest(&self) -> u64 {
+        self.interest.read().unwrap().num_subs()
+    }
+}
+
+fn interest_key(subject: &str, queue: Option<&str>) -> String {
+    match queue {
+        Some(q) => format!("{}\u{0}{}", subject, q),
+        None => subject.to_string(),
+    }
+}
+
+/// What a route advertised for a concrete subject.
+#[derive(Debug, Default)]
+pub struct RouteInterest {
+    pub has_plain: bool,
+    /// (queue name, total advertised weight) pairs.
+    pub queues: Vec<(String, u64)>,
 }
 
 /// Start the clustering subsystem: accept inbound routes (if a cluster
@@ -150,7 +208,7 @@ pub async fn dial_loop(server: Arc<Server>, addr: String) {
         match TcpStream::connect(&addr).await {
             Ok(stream) => {
                 tracing::info!(%addr, "route connected (outbound)");
-                if let Err(e) = handle_route(Arc::clone(&server), stream).await {
+                if let Err(e) = handle_route(Arc::clone(&server), stream, true).await {
                     tracing::warn!(%addr, error = %e, "route closed");
                 }
             }
@@ -170,15 +228,19 @@ pub async fn accept_routes(server: Arc<Server>, listener: TcpListener) -> std::i
         let srv = Arc::clone(&server);
         tracing::debug!(%peer, "inbound route connection");
         tokio::spawn(async move {
-            if let Err(e) = handle_route(srv, stream).await {
-                tracing::warn!(%peer, error = %e, "route closed");
+            if let Err(e) = handle_route(srv, stream, false).await {
+                tracing::debug!(%peer, error = %e, "route closed");
             }
         });
     }
 }
 
 /// Drive one route connection through handshake and steady state.
-async fn handle_route(server: Arc<Server>, stream: TcpStream) -> Result<(), String> {
+async fn handle_route(
+    server: Arc<Server>,
+    stream: TcpStream,
+    did_solicit: bool,
+) -> Result<(), String> {
     let _ = stream.set_nodelay(true);
     let route_id = server.next_route_id();
     let (rd, wr) = stream.into_split();
@@ -186,23 +248,29 @@ async fn handle_route(server: Arc<Server>, stream: TcpStream) -> Result<(), Stri
     let (tx, rx) = mpsc::channel::<Bytes>(OUT_QUEUE);
     let writer = tokio::spawn(route_writer(wr, rx));
 
-    // Send our route INFO immediately; the peer does the same.
-    let info = format!(
-        "INFO {}\r\n",
-        serde_json::json!({
-            "server_id": server.server_id,
-            "cluster": server.opts.cluster_name,
-            "version": env!("CARGO_PKG_VERSION"),
-            "port": server.opts.cluster_port,
-        })
-    );
-    if tx.send(Bytes::from(info)).await.is_err() {
+    // Handshake. Soliciting side: CONNECT then INFO (matches the Go order).
+    // Accepting side: INFO immediately; the peer's CONNECT arrives first on
+    // modern Go servers (they delay their INFO until they see ours).
+    let handshake = if did_solicit {
+        format!(
+            "CONNECT {}\r\nINFO {}\r\n",
+            route_connect_json(&server),
+            route_info_json(&server)
+        )
+    } else {
+        format!("INFO {}\r\n", route_info_json(&server))
+    };
+    if tx.send(Bytes::from(handshake)).await.is_err() {
         return Err("route closed during handshake".into());
     }
 
     let mut parser = RouteParser::default();
     let mut buf = vec![0u8; 64 * 1024];
     let mut route: Option<Arc<Route>> = None;
+    // The soliciting side never receives a CONNECT (acceptors don't send
+    // one), so don't wait for it there.
+    let mut got_connect = did_solicit;
+    let mut pending_info: Option<serde_json::Value> = None;
     let heartbeat_tx = tx.clone();
 
     let result: Result<(), String> = async {
@@ -218,71 +286,98 @@ async fn handle_route(server: Arc<Server>, stream: TcpStream) -> Result<(), Stri
             for cmd in cmds {
                 match cmd {
                     RouteCommand::Info(json) => {
-                        if route.is_some() {
+                        if route.is_some() || pending_info.is_some() {
                             continue; // later INFO updates: ignored in v0.1
                         }
                         let v: serde_json::Value = serde_json::from_str(&json)
                             .map_err(|_| "bad route INFO json".to_string())?;
-                        let remote_id = v["server_id"]
-                            .as_str()
-                            .ok_or("route INFO missing server_id")?
-                            .to_string();
-                        let cluster = v["cluster"].as_str().unwrap_or("");
-                        if cluster != server.opts.cluster_name {
-                            return Err(format!(
-                                "cluster name mismatch: '{}' vs '{}'",
-                                cluster, server.opts.cluster_name
-                            ));
+                        pending_info = Some(v);
+                        if got_connect {
+                            route = Some(register_route(
+                                &server,
+                                route_id,
+                                &pending_info,
+                                &tx,
+                                &heartbeat_tx,
+                            )?);
                         }
-                        if remote_id == server.server_id {
-                            return Err("route to self detected".into());
-                        }
-                        let r = Arc::new(Route::new(route_id, remote_id, tx.clone()));
-                        server
-                            .register_route(Arc::clone(&r))
-                            .map_err(|e| format!("duplicate route: {}", e))?;
-                        resync_subs(&server, &r);
-                        // Periodic heartbeat; ends when the writer channel closes.
-                        let hb_tx = heartbeat_tx.clone();
-                        tokio::spawn(async move {
-                            let mut t = tokio::time::interval(PING_INTERVAL);
-                            t.tick().await;
-                            loop {
-                                t.tick().await;
-                                if hb_tx.send(Bytes::from_static(b"PING\r\n")).await.is_err() {
-                                    break;
+                    }
+                    RouteCommand::Connect(json) => {
+                        got_connect = true;
+                        // Validate the cluster name early, like the Go server.
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) {
+                            if let Some(c) = v.get("cluster").and_then(|c| c.as_str()) {
+                                if !c.is_empty() && c != server.opts.cluster_name {
+                                    return Err(format!(
+                                        "cluster name mismatch in CONNECT: '{}' vs '{}'",
+                                        c, server.opts.cluster_name
+                                    ));
                                 }
                             }
-                        });
-                        route = Some(r);
+                        }
+                        if let Some(info) = &pending_info {
+                            if route.is_none() {
+                                route = Some(register_route(
+                                    &server,
+                                    route_id,
+                                    &Some(info.clone()),
+                                    &tx,
+                                    &heartbeat_tx,
+                                )?);
+                            }
+                        }
                     }
-                    RouteCommand::Connect(_) => {} // accepted implicitly in v0.1
                     RouteCommand::RsPlus {
-                        rsid,
+                        account,
+                        subject,
+                        queue,
+                        weight,
+                    } => {
+                        let r = route.as_ref().ok_or("RS+ before route handshake")?;
+                        if account == GLOBAL_ACCOUNT {
+                            r.apply_rs_plus(subject, queue, weight);
+                        }
+                    }
+                    RouteCommand::RsMinus {
+                        account,
                         subject,
                         queue,
                     } => {
-                        let r = route.as_ref().ok_or("RS+ before INFO handshake")?;
-                        r.apply_rs_plus(&rsid, subject, queue);
-                    }
-                    RouteCommand::RsMinus { rsid } => {
-                        let r = route.as_ref().ok_or("RS- before INFO handshake")?;
-                        r.apply_rs_minus(&rsid);
+                        let r = route.as_ref().ok_or("RS- before route handshake")?;
+                        if account == GLOBAL_ACCOUNT {
+                            r.apply_rs_minus(&subject, queue.as_deref());
+                        }
                     }
                     RouteCommand::Rmsg {
+                        account,
                         subject,
                         reply,
+                        queues,
                         payload,
                     } => {
                         if route.is_none() {
-                            return Err("RMSG before INFO handshake".into());
+                            return Err("RMSG before route handshake".into());
                         }
-                        server.route_publish(route_id, &subject, reply.as_deref(), &payload);
+                        if account == GLOBAL_ACCOUNT {
+                            server.route_publish(
+                                route_id,
+                                &subject,
+                                reply.as_deref(),
+                                &payload,
+                                &queues,
+                            );
+                        }
                     }
                     RouteCommand::Ping => {
                         let _ = tx.try_send(Bytes::from_static(b"PONG\r\n"));
                     }
-                    RouteCommand::Pong => {}
+                    RouteCommand::Pong | RouteCommand::Ok => {}
+                    RouteCommand::Err(msg) => {
+                        return Err(format!("peer sent -ERR {}", msg));
+                    }
+                    RouteCommand::Kick => {
+                        return Ok(()); // peer asked us to close; do so cleanly
+                    }
                 }
             }
         }
@@ -297,6 +392,63 @@ async fn handle_route(server: Arc<Server>, stream: TcpStream) -> Result<(), Stri
     result
 }
 
+/// Validate the peer INFO and register + resynchronize the route.
+fn register_route(
+    server: &Server,
+    route_id: u64,
+    info: &Option<serde_json::Value>,
+    tx: &mpsc::Sender<Bytes>,
+    heartbeat_tx: &mpsc::Sender<Bytes>,
+) -> Result<Arc<Route>, String> {
+    let v = info.as_ref().ok_or("no peer INFO received")?;
+    let remote_id = v["server_id"]
+        .as_str()
+        .ok_or("route INFO missing server_id")?
+        .to_string();
+    let cluster = v["cluster"].as_str().unwrap_or("");
+    if cluster != server.opts.cluster_name {
+        return Err(format!(
+            "cluster name mismatch: '{}' vs '{}'",
+            cluster, server.opts.cluster_name
+        ));
+    }
+    if remote_id == server.server_id {
+        return Err("route to self detected".into());
+    }
+    // We only speak the plain-text route protocol; refuse compressed peers
+    // instead of silently failing. Wire values meaning "no compression":
+    // "off" and "not supported" (what modern Go sends when it detects a
+    // peer without compression support); "disabled" is a config alias.
+    if let Some(c) = v.get("compression").and_then(|c| c.as_str()) {
+        if !c.is_empty() && c != "disabled" && c != "off" && c != "not supported" {
+            return Err(format!("route compression '{}' not supported", c));
+        }
+    }
+    let r = Arc::new(Route::new(route_id, remote_id, tx.clone()));
+    server
+        .register_route(Arc::clone(&r))
+        .map_err(|e| format!("duplicate route: {}", e))?;
+    resync_interest(server, &r);
+    // Periodic heartbeat; ends when the writer channel closes.
+    let hb_tx = heartbeat_tx.clone();
+    tokio::spawn(async move {
+        let mut t = tokio::time::interval(PING_INTERVAL);
+        t.tick().await;
+        loop {
+            t.tick().await;
+            if hb_tx.send(Bytes::from_static(b"PING\r\n")).await.is_err() {
+                break;
+            }
+        }
+    });
+    tracing::info!(
+        route = route_id,
+        remote = %r.remote_server_id,
+        "route established"
+    );
+    Ok(r)
+}
+
 async fn route_writer(mut wr: tokio::net::tcp::OwnedWriteHalf, mut rx: mpsc::Receiver<Bytes>) {
     while let Some(data) = rx.recv().await {
         if wr.write_all(&data).await.is_err() {
@@ -306,15 +458,14 @@ async fn route_writer(mut wr: tokio::net::tcp::OwnedWriteHalf, mut rx: mpsc::Rec
     let _ = wr.shutdown().await;
 }
 
-/// Advertise every local subscription to a freshly registered route.
-fn resync_subs(server: &Server, route: &Route) {
-    for sub in server.local_subs_snapshot() {
-        let frame = rs_plus_frame(
-            &sub_key(sub.client_id, &sub.sid),
-            &sub.subject,
-            sub.queue.as_deref(),
-        );
-        route.send(Bytes::from(frame));
+/// Advertise all aggregated local interest to a freshly registered route.
+fn resync_interest(server: &Server, route: &Route) {
+    for (subject, queue, weight) in server.route_interest_snapshot() {
+        route.send(Bytes::from(rs_plus_frame(
+            &subject,
+            queue.as_deref(),
+            weight,
+        )));
     }
 }
 
@@ -323,22 +474,42 @@ pub fn sub_key(cid: u64, sid: &str) -> String {
     format!("{}:{}", cid, sid)
 }
 
-pub fn rs_plus_frame(rsid: &str, subject: &str, queue: Option<&str>) -> String {
+pub fn rs_plus_frame(subject: &str, queue: Option<&str>, weight: u64) -> String {
     match queue {
-        Some(q) => format!("RS+ {} {} {}\r\n", rsid, subject, q),
-        None => format!("RS+ {} {}\r\n", rsid, subject),
+        Some(q) => format!("RS+ {} {} {} {}\r\n", GLOBAL_ACCOUNT, subject, q, weight),
+        None => format!("RS+ {} {}\r\n", GLOBAL_ACCOUNT, subject),
     }
 }
 
-pub fn rs_minus_frame(rsid: &str) -> String {
-    format!("RS- {}\r\n", rsid)
+pub fn rs_minus_frame(subject: &str, queue: Option<&str>) -> String {
+    match queue {
+        Some(q) => format!("RS- {} {} {}\r\n", GLOBAL_ACCOUNT, subject, q),
+        None => format!("RS- {} {}\r\n", GLOBAL_ACCOUNT, subject),
+    }
 }
 
-pub fn rmsg_frame(subject: &str, reply: Option<&str>, payload: &[u8]) -> Bytes {
-    let mut head = format!("RMSG {}", subject);
-    if let Some(r) = reply {
-        head.push(' ');
+pub fn rmsg_frame(subject: &str, reply: Option<&str>, payload: &[u8], queues: &[String]) -> Bytes {
+    let mut head = format!("RMSG {} {}", GLOBAL_ACCOUNT, subject);
+    if queues.is_empty() {
+        if let Some(r) = reply {
+            head.push(' ');
+            head.push_str(r);
+        }
+    } else if let Some(r) = reply {
+        // '+' indicator: reply followed by the queue-group guidance list.
+        head.push_str(" + ");
         head.push_str(r);
+        for q in queues {
+            head.push(' ');
+            head.push_str(q);
+        }
+    } else {
+        // '|' indicator: no reply, queue-group guidance list only.
+        head.push_str(" |");
+        for q in queues {
+            head.push(' ');
+            head.push_str(q);
+        }
     }
     head.push_str(&format!(" {}\r\n", payload.len()));
     let mut frame = Vec::with_capacity(head.len() + payload.len() + 2);
@@ -346,6 +517,38 @@ pub fn rmsg_frame(subject: &str, reply: Option<&str>, payload: &[u8]) -> Bytes {
     frame.extend_from_slice(payload);
     frame.extend_from_slice(b"\r\n");
     Bytes::from(frame)
+}
+
+fn route_info_json(server: &Server) -> String {
+    serde_json::json!({
+        "server_id": server.server_id,
+        "server_name": server.opts.server_name,
+        "version": env!("CARGO_PKG_VERSION"),
+        "proto": 1,
+        "host": server.opts.host,
+        "port": server.opts.cluster_port.unwrap_or(0),
+        "headers": false,
+        "auth_required": false,
+        "tls_required": false,
+        "max_payload": server.opts.max_payload,
+        "cluster": server.opts.cluster_name,
+    })
+    .to_string()
+}
+
+fn route_connect_json(server: &Server) -> String {
+    // Must NOT contain "lang" (Go uses that to detect clients hitting the
+    // route port) and must not advertise lnoc/ln (leafnode origin support).
+    serde_json::json!({
+        "echo": true,
+        "verbose": false,
+        "pedantic": false,
+        "tls_required": false,
+        "headers": false,
+        "name": server.server_id,
+        "cluster": server.opts.cluster_name,
+    })
+    .to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -357,20 +560,30 @@ pub enum RouteCommand {
     Info(String),
     Connect(String),
     RsPlus {
-        rsid: String,
+        account: String,
+        subject: String,
+        queue: Option<String>,
+        weight: u64,
+    },
+    RsMinus {
+        account: String,
         subject: String,
         queue: Option<String>,
     },
-    RsMinus {
-        rsid: String,
-    },
     Rmsg {
+        account: String,
         subject: String,
         reply: Option<String>,
+        /// Queue groups the receiver should deliver to (directed guidance
+        /// from the sender's weighted pick). Empty = plain delivery only.
+        queues: Vec<String>,
         payload: Vec<u8>,
     },
     Ping,
     Pong,
+    Ok,
+    Err(String),
+    Kick,
 }
 
 #[derive(Debug, Default)]
@@ -378,8 +591,10 @@ enum RState {
     #[default]
     Op,
     Payload {
+        account: String,
         subject: String,
         reply: Option<String>,
+        queues: Vec<String>,
         total: usize,
     },
     Trailer {
@@ -391,8 +606,10 @@ enum RLineAction {
     None,
     Cmd(RouteCommand),
     Payload {
+        account: String,
         subject: String,
         reply: Option<String>,
+        queues: Vec<String>,
         total: usize,
     },
 }
@@ -416,11 +633,20 @@ impl RouteParser {
             if let RState::Payload { total, .. } = &self.state {
                 if self.payload.len() >= *total {
                     let st = std::mem::take(&mut self.state);
-                    if let RState::Payload { subject, reply, .. } = st {
+                    if let RState::Payload {
+                        account,
+                        subject,
+                        reply,
+                        queues,
+                        ..
+                    } = st
+                    {
                         let payload = std::mem::take(&mut self.payload);
                         out.push(RouteCommand::Rmsg {
+                            account,
                             subject,
                             reply,
+                            queues,
                             payload,
                         });
                         self.state = RState::Trailer { consumed: 0 };
@@ -438,21 +664,25 @@ impl RouteParser {
                         self.line.extend_from_slice(&data[i..i + pos]);
                         i += pos + 1;
                         let raw = std::mem::take(&mut self.line);
-                        match self.process_line(&raw)? {
+                        match process_line(&raw)? {
                             RLineAction::None => RState::Op,
                             RLineAction::Cmd(c) => {
                                 out.push(c);
                                 RState::Op
                             }
                             RLineAction::Payload {
+                                account,
                                 subject,
                                 reply,
+                                queues,
                                 total,
                             } => {
                                 self.payload.reserve(total);
                                 RState::Payload {
+                                    account,
                                     subject,
                                     reply,
+                                    queues,
                                     total,
                                 }
                             }
@@ -468,8 +698,10 @@ impl RouteParser {
                     }
                 },
                 RState::Payload {
+                    account,
                     subject,
                     reply,
+                    queues,
                     total,
                 } => {
                     let need = total - self.payload.len();
@@ -478,8 +710,10 @@ impl RouteParser {
                     self.payload.extend_from_slice(&data[i..i + take]);
                     i += take;
                     RState::Payload {
+                        account,
                         subject,
                         reply,
+                        queues,
                         total,
                     }
                 }
@@ -499,67 +733,115 @@ impl RouteParser {
         }
         Ok(out)
     }
+}
 
-    fn process_line(&mut self, raw: &[u8]) -> Result<RLineAction, String> {
-        let text = String::from_utf8_lossy(raw);
-        let text = text.trim_end_matches('\r').trim();
-        if text.is_empty() {
-            return Ok(RLineAction::None);
-        }
-        let mut it = text.split_whitespace();
-        let op = it.next().unwrap();
-        let action = match op.to_ascii_uppercase().as_str() {
-            "PING" => RLineAction::Cmd(RouteCommand::Ping),
-            "PONG" => RLineAction::Cmd(RouteCommand::Pong),
-            "INFO" => RLineAction::Cmd(RouteCommand::Info(text[op.len()..].trim().to_string())),
-            "CONNECT" => {
-                RLineAction::Cmd(RouteCommand::Connect(text[op.len()..].trim().to_string()))
-            }
-            "RS+" => {
-                let args: Vec<&str> = it.collect();
-                match args.len() {
-                    2 => RLineAction::Cmd(RouteCommand::RsPlus {
-                        rsid: args[0].to_string(),
-                        subject: args[1].to_string(),
-                        queue: None,
-                    }),
-                    3 => RLineAction::Cmd(RouteCommand::RsPlus {
-                        rsid: args[0].to_string(),
-                        subject: args[1].to_string(),
-                        queue: Some(args[2].to_string()),
-                    }),
-                    _ => return Err("RS+ takes rsid subject [queue]".into()),
-                }
-            }
-            "RS-" => {
-                let args: Vec<&str> = it.collect();
-                if args.len() != 1 {
-                    return Err("RS- takes exactly one rsid".into());
-                }
-                RLineAction::Cmd(RouteCommand::RsMinus {
-                    rsid: args[0].to_string(),
-                })
-            }
-            "RMSG" => {
-                let args: Vec<&str> = it.collect();
-                let (subject, reply, nbytes) = match args.len() {
-                    2 => (args[0], None, args[1]),
-                    3 => (args[0], Some(args[1]), args[2]),
-                    _ => return Err("RMSG takes subject [reply] bytes".into()),
-                };
-                let total: usize = nbytes
-                    .parse()
-                    .map_err(|_| "RMSG byte count must be a number".to_string())?;
-                RLineAction::Payload {
-                    subject: subject.to_string(),
-                    reply: reply.map(|s| s.to_string()),
-                    total,
-                }
-            }
-            other => return Err(format!("unknown route operation: {}", other)),
-        };
-        Ok(action)
+fn process_line(raw: &[u8]) -> Result<RLineAction, String> {
+    let text = String::from_utf8_lossy(raw);
+    let text = text.trim_end_matches('\r').trim();
+    if text.is_empty() {
+        return Ok(RLineAction::None);
     }
+    let mut it = text.split_whitespace();
+    let op = it.next().unwrap();
+    let action = match op.to_ascii_uppercase().as_str() {
+        "PING" => RLineAction::Cmd(RouteCommand::Ping),
+        "PONG" => RLineAction::Cmd(RouteCommand::Pong),
+        "+OK" => RLineAction::Cmd(RouteCommand::Ok),
+        "-ERR" => RLineAction::Cmd(RouteCommand::Err(text[op.len()..].trim().to_string())),
+        "KICK" => RLineAction::Cmd(RouteCommand::Kick),
+        "INFO" => RLineAction::Cmd(RouteCommand::Info(text[op.len()..].trim().to_string())),
+        "CONNECT" => RLineAction::Cmd(RouteCommand::Connect(text[op.len()..].trim().to_string())),
+        // Leafnode-origin interest ops: we never advertise support, but
+        // tolerate and ignore them instead of dropping the route.
+        "LS+" | "LS-" => RLineAction::None,
+        "RS+" => {
+            let args: Vec<&str> = it.collect();
+            match args.len() {
+                2 => RLineAction::Cmd(RouteCommand::RsPlus {
+                    account: args[0].to_string(),
+                    subject: args[1].to_string(),
+                    queue: None,
+                    weight: 1,
+                }),
+                4 => RLineAction::Cmd(RouteCommand::RsPlus {
+                    account: args[0].to_string(),
+                    subject: args[1].to_string(),
+                    queue: Some(args[2].to_string()),
+                    weight: args[3].parse().unwrap_or(1),
+                }),
+                _ => return Err("RS+ takes account subject [queue weight]".into()),
+            }
+        }
+        "RS-" => {
+            let args: Vec<&str> = it.collect();
+            match args.len() {
+                2 => RLineAction::Cmd(RouteCommand::RsMinus {
+                    account: args[0].to_string(),
+                    subject: args[1].to_string(),
+                    queue: None,
+                }),
+                3 => RLineAction::Cmd(RouteCommand::RsMinus {
+                    account: args[0].to_string(),
+                    subject: args[1].to_string(),
+                    queue: Some(args[2].to_string()),
+                }),
+                _ => return Err("RS- takes account subject [queue]".into()),
+            }
+        }
+        "RMSG" => {
+            let args: Vec<&str> = it.collect();
+            if args.len() < 3 {
+                return Err("RMSG takes account subject [reply] bytes".into());
+            }
+            let (account, subject) = (args[0].to_string(), args[1].to_string());
+            let (reply, queues, nbytes) = if args.len() == 3 {
+                (None, Vec::new(), args[2])
+            } else if args.len() == 4 {
+                (Some(args[2].to_string()), Vec::new(), args[3])
+            } else {
+                // Extended form: args[2] is a reply indicator ('+' or '|'),
+                // followed by an optional reply, queue names, and the size.
+                // The queue list is directed guidance: the sender already
+                // picked this route for those queue groups.
+                match args[2] {
+                    "+" => (
+                        Some(args[3].to_string()),
+                        args[4..args.len() - 1]
+                            .iter()
+                            .map(|s| s.to_string())
+                            .collect(),
+                        args[args.len() - 1],
+                    ),
+                    "|" => (
+                        None,
+                        args[3..args.len() - 1]
+                            .iter()
+                            .map(|s| s.to_string())
+                            .collect(),
+                        args[args.len() - 1],
+                    ),
+                    other => {
+                        return Err(format!("bad RMSG reply indicator: {}", other));
+                    }
+                }
+            };
+            let total: usize = nbytes
+                .parse()
+                .map_err(|_| "RMSG byte count must be a number".to_string())?;
+            RLineAction::Payload {
+                account,
+                subject,
+                reply,
+                queues,
+                total,
+            }
+        }
+        "LMSG" | "HMSG" => {
+            return Err("headers are not supported (peer ignored our headers:false)".into())
+        }
+        other => return Err(format!("unknown route operation: {}", other)),
+    };
+    Ok(action)
 }
 
 #[cfg(test)]
@@ -579,59 +861,143 @@ mod tests {
     }
 
     #[test]
+    fn frame_builders_match_go_format() {
+        assert_eq!(rs_plus_frame("foo.*", None, 1), "RS+ $G foo.*\r\n");
+        assert_eq!(rs_plus_frame("foo", Some("q1"), 3), "RS+ $G foo q1 3\r\n");
+        assert_eq!(rs_minus_frame("foo.*", None), "RS- $G foo.*\r\n");
+        assert_eq!(rs_minus_frame("foo", Some("q1")), "RS- $G foo q1\r\n");
+        // Simple and reply forms.
+        let f = rmsg_frame("foo", None, b"hi", &[]);
+        assert_eq!(&f[..], b"RMSG $G foo 2\r\nhi\r\n");
+        let f = rmsg_frame("foo", Some("_INBOX.1"), b"hi", &[]);
+        assert_eq!(&f[..], b"RMSG $G foo _INBOX.1 2\r\nhi\r\n");
+        // Directed queue guidance forms.
+        let q = vec!["q1".to_string(), "q2".to_string()];
+        let f = rmsg_frame("foo", None, b"x", &q);
+        assert_eq!(&f[..], b"RMSG $G foo | q1 q2 1\r\nx\r\n");
+        let f = rmsg_frame("foo", Some("_I.1"), b"x", &q);
+        assert_eq!(&f[..], b"RMSG $G foo + _I.1 q1 q2 1\r\nx\r\n");
+    }
+
+    #[test]
     fn parse_route_ops() {
         let mut p = RouteParser::default();
         let cmds = p
-            .parse(b"INFO {\"server_id\":\"X\"}\r\nRS+ 1:2 foo.* q1\r\nRS- 1:2\r\nPING\r\n")
+            .parse(b"INFO {\"server_id\":\"X\"}\r\nRS+ $G foo.* q1 3\r\nRS- $G foo.* q1\r\nPING\r\n+OK\r\n")
             .unwrap();
-        assert_eq!(cmds.len(), 4);
+        assert_eq!(cmds.len(), 5);
         assert!(matches!(&cmds[0], RouteCommand::Info(j) if j.contains("\"server_id\"")));
         assert_eq!(
             cmds[1],
             RouteCommand::RsPlus {
-                rsid: "1:2".into(),
+                account: "$G".into(),
+                subject: "foo.*".into(),
+                queue: Some("q1".into()),
+                weight: 3
+            }
+        );
+        assert_eq!(
+            cmds[2],
+            RouteCommand::RsMinus {
+                account: "$G".into(),
                 subject: "foo.*".into(),
                 queue: Some("q1".into())
             }
         );
-        assert_eq!(cmds[2], RouteCommand::RsMinus { rsid: "1:2".into() });
         assert_eq!(cmds[3], RouteCommand::Ping);
+        assert_eq!(cmds[4], RouteCommand::Ok);
+    }
+
+    #[test]
+    fn parse_rmsg_forms() {
+        let mut p = RouteParser::default();
+        let mut all = Vec::new();
+        for chunk in [
+            // simple, with reply, extended '+' with queues, extended '|'
+            &b"RMSG $G foo 2\r\nhi\r\n"[..],
+            &b"RMSG $G bar _INBOX.1 0\r\n\r\n"[..],
+            &b"RMSG $G baz + _INBOX.2 q1 q2 1\r\nx\r\n"[..],
+            &b"RMSG $G qux | q1 1\r\ny\r\n"[..],
+        ] {
+            all.extend(p.parse(chunk).unwrap());
+        }
+        assert_eq!(all.len(), 4);
+        assert_eq!(
+            all[0],
+            RouteCommand::Rmsg {
+                account: "$G".into(),
+                subject: "foo".into(),
+                reply: None,
+                queues: vec![],
+                payload: b"hi".to_vec()
+            }
+        );
+        assert_eq!(
+            all[1],
+            RouteCommand::Rmsg {
+                account: "$G".into(),
+                subject: "bar".into(),
+                reply: Some("_INBOX.1".into()),
+                queues: vec![],
+                payload: vec![]
+            }
+        );
+        match &all[2] {
+            RouteCommand::Rmsg {
+                subject,
+                reply,
+                queues,
+                payload,
+                ..
+            } => {
+                assert_eq!(subject, "baz");
+                assert_eq!(reply.as_deref(), Some("_INBOX.2"));
+                assert_eq!(queues, &["q1".to_string(), "q2".to_string()]);
+                assert_eq!(payload, b"x");
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+        match &all[3] {
+            RouteCommand::Rmsg {
+                subject,
+                reply,
+                queues,
+                payload,
+                ..
+            } => {
+                assert_eq!(subject, "qux");
+                assert_eq!(*reply, None);
+                assert_eq!(queues, &["q1".to_string()]);
+                assert_eq!(payload, b"y");
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
     }
 
     #[test]
     fn parse_rmsg_fragmented_with_crlf_payload() {
         let mut p = RouteParser::default();
         let mut all = Vec::new();
-        for chunk in [
-            &b"RMSG foo 4\r\n"[..],
-            &b"a\r"[..],
-            &b"\nb\r\n"[..],
-            &b"RMSG bar rep 0\r\n\r\n"[..],
-        ] {
+        for chunk in [&b"RMSG $G foo 4\r\n"[..], &b"a\r"[..], &b"\nb\r\n"[..]] {
             all.extend(p.parse(chunk).unwrap());
         }
-        assert_eq!(all.len(), 2);
+        assert_eq!(all.len(), 1);
         assert_eq!(
             all[0],
             RouteCommand::Rmsg {
+                account: "$G".into(),
                 subject: "foo".into(),
                 reply: None,
+                queues: vec![],
                 payload: b"a\r\nb".to_vec()
-            }
-        );
-        assert_eq!(
-            all[1],
-            RouteCommand::Rmsg {
-                subject: "bar".into(),
-                reply: Some("rep".into()),
-                payload: vec![]
             }
         );
     }
 
     #[test]
-    fn unknown_route_op_errors() {
+    fn lmsg_rejected_and_client_ops_rejected() {
         let mut p = RouteParser::default();
+        assert!(p.parse(b"LMSG $G foo 0 2\r\nhi\r\n".as_slice()).is_err());
         assert!(p.parse(b"SUB foo 1\r\n".as_slice()).is_err());
     }
 
@@ -640,16 +1006,26 @@ mod tests {
         let (tx, _rx) = mpsc::channel(16);
         let r = Route::new(1, "peer".into(), tx);
         assert!(!r.has_interest("foo.bar"));
-        r.apply_rs_plus("1:1", "foo.*".to_string(), None);
+        r.apply_rs_plus("foo.*".to_string(), None, 1);
         assert!(r.has_interest("foo.bar"));
         assert!(!r.has_interest("foo.bar.baz"));
-        r.apply_rs_plus("1:2", "foo.>".to_string(), Some("q".into()));
+        r.apply_rs_plus("foo.>".to_string(), Some("q".to_string()), 3);
         assert!(r.has_interest("foo.bar.baz"));
-        r.apply_rs_minus("1:2");
+        // Weighted queue interest is aggregated per queue name.
+        let ri = r.match_interest("foo.bar.baz");
+        assert!(!ri.has_plain);
+        assert_eq!(ri.queues.len(), 1);
+        assert_eq!(ri.queues[0], ("q".to_string(), 3));
+        let ri = r.match_interest("foo.bar");
+        assert!(ri.has_plain);
+        // "foo.>" also matches "foo.bar", so the queue interest shows up too.
+        assert_eq!(ri.queues.len(), 1);
+        assert_eq!(ri.queues[0], ("q".to_string(), 3));
+        r.apply_rs_minus("foo.>", Some("q"));
         assert!(!r.has_interest("foo.bar.baz"));
         assert!(r.has_interest("foo.bar"));
-        // Idempotent re-advertisement replaces instead of duplicating.
-        r.apply_rs_plus("1:1", "foo.*".to_string(), None);
-        assert_eq!(r.remote_subs.read().unwrap().len(), 1);
+        // Re-advertisement replaces instead of duplicating.
+        r.apply_rs_plus("foo.*".to_string(), None, 1);
+        assert_eq!(r.num_interest(), 1);
     }
 }

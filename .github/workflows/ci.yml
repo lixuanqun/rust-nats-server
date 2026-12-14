@@ -17,3 +17,24 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
+
+  # Mixed-cluster compatibility: cluster with the REAL Go nats-server,
+  # in both dial directions, driven by the official nats-py client.
+  go-compat:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install nats-py
+      - name: Download official nats-server
+        run: |
+          V=v2.15.3
+          curl -sfL "https://github.com/nats-io/nats-server/releases/download/${V}/nats-server-${V}-linux-amd64.tar.gz" | tar xz
+          echo "$PWD/nats-server-${V}-linux-amd64" >> "$GITHUB_PATH"
+      - run: cargo build
+      - run: nats-server --version
+      - run: python tests/compat/go_cluster_compat.py --go nats-server

@@ -46,7 +46,7 @@ python tests/compat/nats_py_compat.py   # terminal 2
 | Monitoring (`/varz`, `/connz`, `/subsz`, `/healthz`) | ✅ |
 | Auth: connection token (`--auth`, constant-time compare) | ✅ |
 | Clustering (full-mesh routes, interest propagation, resync on reconnect) | ✅ |
-| Route wire-compat with Go `nats-server` | ⬜ Phase 2 |
+| Route wire-compat with Go `nats-server` (mixed clusters, CI-verified) | ✅ |
 | Gateways / Super Cluster | ⬜ Later |
 | Leaf nodes | ⬜ Later |
 | Auth: users / TLS / NKey / JWT accounts | ⬜ Phase 2 |
@@ -121,8 +121,41 @@ on reconnect** — so dial retries converge after an outage without clients
 noticing. `curl :8222/varz | jq .routes` shows the route count.
 
 Current v0.1 semantics: full mesh only (messages from a route are never
-re-forwarded), and the route wire protocol is this project's own — joining a
-Go `nats-server` cluster as a route peer is on the roadmap.
+re-forwarded), single `$G` global account, no route compression/TLS.
+
+### Mixed clusters with the real Go nats-server
+
+The route protocol is **wire-compatible** with the official Go server
+(classic no-pool mode: our INFO omits `route_pool_size`, so modern Go
+servers accept us as a route peer). A rust-nats-server can join a Go
+cluster in either direction — Go dials us, or we dial Go:
+
+```bash
+# Go server (go.conf: cluster { name: "c1"  listen: 127.0.0.1:6222 })
+nats-server -c go.conf -p 4222
+# Rust server joins it
+cargo run -- --port 4223 --cluster-name c1 --route nats://127.0.0.1:6222
+```
+
+This is verified end-to-end in CI (`go-compat` job) and locally via
+[`tests/compat/go_cluster_compat.py`](tests/compat/go_cluster_compat.py),
+which drives both dial directions with the official `nats-py` client:
+
+```
+PASS  A(rust-dials-go): rust -> go  wildcard '>' pubsub
+PASS  A(rust-dials-go): go   -> rust wildcard '*' pubsub
+PASS  A(rust-dials-go): queue group on go, pub from rust: 10 msgs split 4/6
+PASS  A(rust-dials-go): queue group on rust, pub from go: 10 msgs split 5/5
+PASS  A(rust-dials-go): request/reply across route (responder on rust)
+PASS  A(rust-dials-go): request/reply across route (responder on go)
+PASS  B(go-dials-rust): ... (same 6 checks, Go soliciting)
+```
+
+```bash
+# run it yourself (needs nats-py and a nats-server binary)
+cargo build
+python tests/compat/go_cluster_compat.py --go /path/to/nats-server
+```
 
 ## Development
 
@@ -152,11 +185,11 @@ Design notes:
 - **Sublist** — subjects are split on `.` into a token tree with `pwc` (`*`) and `fwc` (`>`) branches, mirroring the Go server's structure. A `Match` separates plain subscribers from queue groups; each queue group receives exactly one delivery, picked round-robin.
 - **Parser** — a byte-level state machine (`Op` → `Payload` → `Trailer`) that survives arbitrary fragmentation and handles payloads containing `\r\n`. The route protocol reuses the same design.
 - **Backpressure** — every connection has a bounded outbound channel; a client that falls behind is treated as a slow consumer and its messages are dropped, preserving Core NATS at-most-once semantics.
-- **Clustering** — each route keeps its own interest tree built from the peer's `RS+`/`RS-` advertisements; a client publish is forwarded as a single `RMSG` per interested route, and the receiving server does the local fan-out (so cross-server queue groups still get exactly one delivery).
+- **Clustering** — routes speak the Go wire protocol: `RS+ $G <subject> [<queue> <weight>]` aggregated interest, `RMSG $G ...` forwarding with directed queue guidance (`+`/`|` reply indicators). Each queue group gets exactly one delivery **cluster-wide**: the publishing server makes a single weighted pick across local members (weight 1 each) and per-route advertised weights, exactly like the Go server. A receiver delivers routed messages to plain subscribers always, and to queue groups only when named in the header.
 
 ## Roadmap
 
-1. **Phase 2**: route wire-compat with the Go `nats-server`, users/NKey/JWT accounts, TLS.
+1. **Phase 2**: users/NKey/JWT accounts, TLS (client + route), route pooling.
 2. **Phase 3**: JetStream (WAL-based storage + Raft replicas via `openraft`), KV, object store.
 3. **Later**: MQTT support, leaf nodes, gateways.
 
