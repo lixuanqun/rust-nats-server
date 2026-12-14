@@ -16,6 +16,10 @@ OPTIONS:
     -m, --monitor <PORT>        Enable HTTP monitoring on PORT
                                 (/varz /connz /subsz /healthz)
         --auth <TOKEN>          Require TOKEN in the client's CONNECT
+    -c, --cluster-port <PORT>   Accept route connections on PORT
+        --cluster-name <NAME>   Cluster name (default: rust-nats-cluster)
+        --route <URL>           Remote route to dial, e.g. nats://host:6222
+                                (repeatable)
         --max-payload <BYTES>   Maximum payload size (default: 1048576)
         --name <NAME>           Server name reported in INFO
     -h, --help                  Print this help message
@@ -49,6 +53,12 @@ async fn main() -> Result<()> {
         });
     }
 
+    if server.opts.cluster_port.is_some() || !server.opts.routes.is_empty() {
+        rust_nats_server::route::start(Arc::clone(&server))
+            .await
+            .context("failed to start clustering")?;
+    }
+
     server.run().await.context("server failed")
 }
 
@@ -78,6 +88,21 @@ fn parse_args() -> Result<Options> {
             }
             "--auth" => {
                 o.auth_token = Some(args.next().context("--auth requires a value")?);
+            }
+            "-c" | "--cluster-port" => {
+                let v = args.next().context("--cluster-port requires a value")?;
+                o.cluster_port = Some(v.parse().context("invalid cluster port")?);
+            }
+            "--cluster-name" => {
+                o.cluster_name = args.next().context("--cluster-name requires a value")?;
+            }
+            "--route" => {
+                let v = args.next().context("--route requires a value")?;
+                o.routes.extend(
+                    v.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                );
             }
             "--max-payload" => {
                 let v = args.next().context("--max-payload requires a value")?;

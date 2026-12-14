@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 
 use crate::client;
 use crate::opts::Options;
+use crate::route::{rmsg_frame, rs_minus_frame, rs_plus_frame, sub_key, Route};
 use crate::sublist::{Match, Sublist, Subscription};
 
 /// Size of the per-connection outbound queue. Clients that cannot keep up
@@ -40,7 +41,14 @@ pub struct Server {
     pub started_at: i64,
     subs: RwLock<Sublist>,
     clients: RwLock<HashMap<u64, Arc<ClientState>>>,
+    /// Every client subscription on this server, keyed by `cid:sid`.
+    /// Used to resynchronize routes after (re)connect and to broadcast
+    /// interest changes.
+    local_subs: RwLock<HashMap<String, Subscription>>,
+    /// Established routes by route id.
+    routes: RwLock<HashMap<u64, Arc<Route>>>,
     next_client_id: AtomicU64,
+    next_route_id: AtomicU64,
     /// Global round-robin counter used to pick queue-group members.
     rr: AtomicU64,
     pub total_connections: AtomicU64,
@@ -64,7 +72,10 @@ impl Server {
             started_at: (nanos / 1_000_000_000) as i64,
             subs: RwLock::new(Sublist::new()),
             clients: RwLock::new(HashMap::new()),
+            local_subs: RwLock::new(HashMap::new()),
+            routes: RwLock::new(HashMap::new()),
             next_client_id: AtomicU64::new(1),
+            next_route_id: AtomicU64::new(1),
             rr: AtomicU64::new(0),
             total_connections: AtomicU64::new(0),
             in_msgs: AtomicU64::new(0),
@@ -77,6 +88,10 @@ impl Server {
 
     pub fn next_client_id(&self) -> u64 {
         self.next_client_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn next_route_id(&self) -> u64 {
+        self.next_route_id.fetch_add(1, Ordering::Relaxed)
     }
 
     pub fn info_json(&self, cid: u64) -> String {
@@ -101,6 +116,10 @@ impl Server {
 
     pub fn num_clients(&self) -> usize {
         self.clients.read().unwrap().len()
+    }
+
+    pub fn num_routes(&self) -> usize {
+        self.routes.read().unwrap().len()
     }
 
     /// Register a new connection and return its shared state.
@@ -131,33 +150,103 @@ impl Server {
         self.clients.write().unwrap().remove(&cid);
     }
 
+    // ---- routes ----
+
+    /// Register a route, rejecting duplicates by remote server id.
+    pub fn register_route(&self, route: Arc<Route>) -> Result<(), String> {
+        let mut routes = self.routes.write().unwrap();
+        if routes
+            .values()
+            .any(|r| r.remote_server_id == route.remote_server_id)
+        {
+            return Err(route.remote_server_id.clone());
+        }
+        routes.insert(route.id, route);
+        Ok(())
+    }
+
+    pub fn unregister_route(&self, route_id: u64) {
+        self.routes.write().unwrap().remove(&route_id);
+    }
+
+    /// Snapshot of every local client subscription (for route resync).
+    pub fn local_subs_snapshot(&self) -> Vec<Subscription> {
+        self.local_subs.read().unwrap().values().cloned().collect()
+    }
+
+    fn broadcast_route_frame(&self, frame: String) {
+        let routes = self.routes.read().unwrap();
+        if routes.is_empty() {
+            return;
+        }
+        let b = Bytes::from(frame);
+        for r in routes.values() {
+            r.send(b.clone());
+        }
+    }
+
+    // ---- subscriptions ----
+
     pub fn subscribe(&self, sub: Subscription) -> Result<(), String> {
-        self.subs.write().unwrap().insert(sub)
+        self.subs.write().unwrap().insert(sub.clone())?;
+        let key = sub_key(sub.client_id, &sub.sid);
+        let frame = rs_plus_frame(&key, &sub.subject, sub.queue.as_deref());
+        self.local_subs.write().unwrap().insert(key, sub);
+        self.broadcast_route_frame(frame);
+        Ok(())
     }
 
     pub fn unsubscribe(&self, subject: &str, cid: u64, sid: &str) -> bool {
-        self.subs.write().unwrap().remove(subject, cid, sid)
+        let removed = self.subs.write().unwrap().remove(subject, cid, sid);
+        if removed {
+            let key = sub_key(cid, sid);
+            self.local_subs.write().unwrap().remove(&key);
+            self.broadcast_route_frame(rs_minus_frame(&key));
+        }
+        removed
     }
 
-    /// Route a published message from client `from` to all matching
-    /// subscriptions. Returns the number of deliveries made.
+    // ---- publishing ----
+
+    /// Route a client-published message to local subscribers and forward a
+    /// single copy to every interested route. Returns local deliveries.
     pub fn publish(&self, from: u64, subject: &str, reply: Option<&str>, payload: &[u8]) -> u64 {
         self.in_msgs.fetch_add(1, Ordering::Relaxed);
         self.in_bytes
             .fetch_add(payload.len() as u64, Ordering::Relaxed);
-
-        let m: Match = self.subs.read().unwrap().match_subject(subject);
-        let clients = self.clients.read().unwrap();
-        if let Some(sender) = clients.get(&from) {
+        if let Some(sender) = self.clients.read().unwrap().get(&from) {
             sender.in_msgs.fetch_add(1, Ordering::Relaxed);
             sender
                 .in_bytes
                 .fetch_add(payload.len() as u64, Ordering::Relaxed);
         }
+
+        let delivered = self.deliver_local(subject, reply, payload);
+        self.forward_to_routes(subject, reply, payload);
+        delivered
+    }
+
+    /// Handle a message received from a route: local delivery only.
+    /// Full-mesh v0.1 never re-forwards to other routes.
+    pub fn route_publish(
+        &self,
+        _route_id: u64,
+        subject: &str,
+        reply: Option<&str>,
+        payload: &[u8],
+    ) {
+        self.in_msgs.fetch_add(1, Ordering::Relaxed);
+        self.in_bytes
+            .fetch_add(payload.len() as u64, Ordering::Relaxed);
+        self.deliver_local(subject, reply, payload);
+    }
+
+    fn deliver_local(&self, subject: &str, reply: Option<&str>, payload: &[u8]) -> u64 {
+        let m: Match = self.subs.read().unwrap().match_subject(subject);
         if m.is_empty() {
             return 0;
         }
-
+        let clients = self.clients.read().unwrap();
         let rr = self.rr.fetch_add(1, Ordering::Relaxed) as usize;
         let mut delivered = 0u64;
         let mut out_bytes = 0u64;
@@ -179,6 +268,20 @@ impl Server {
         self.out_msgs.fetch_add(delivered, Ordering::Relaxed);
         self.out_bytes.fetch_add(out_bytes, Ordering::Relaxed);
         delivered
+    }
+
+    fn forward_to_routes(&self, subject: &str, reply: Option<&str>, payload: &[u8]) {
+        let routes = self.routes.read().unwrap();
+        if routes.is_empty() {
+            return;
+        }
+        let mut frame: Option<Bytes> = None;
+        for r in routes.values() {
+            if r.has_interest(subject) {
+                let f = frame.get_or_insert_with(|| rmsg_frame(subject, reply, payload));
+                r.send(f.clone());
+            }
+        }
     }
 
     pub async fn run(self: Arc<Self>) -> std::io::Result<()> {
@@ -217,11 +320,13 @@ impl Server {
             "host": self.opts.host,
             "port": self.opts.port,
             "http_port": self.opts.monitor_port,
+            "cluster": self.opts.cluster_name,
             "max_payload": self.opts.max_payload,
             "start": self.started_at,
             "uptime": fmt_uptime(self.start.elapsed()),
             "connections": self.num_clients(),
             "total_connections": self.total_connections.load(Ordering::Relaxed),
+            "routes": self.num_routes(),
             "subscriptions": self.num_subs(),
             "slow_consumers": self.slow_consumers.load(Ordering::Relaxed),
             "in_msgs": self.in_msgs.load(Ordering::Relaxed),

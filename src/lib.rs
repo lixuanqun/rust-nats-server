@@ -2,6 +2,7 @@ pub mod client;
 pub mod monitor;
 pub mod opts;
 pub mod proto;
+pub mod route;
 pub mod server;
 pub mod sublist;
 

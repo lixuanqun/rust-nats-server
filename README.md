@@ -45,9 +45,10 @@ python tests/compat/nats_py_compat.py   # terminal 2
 | Max payload enforcement | ✅ |
 | Monitoring (`/varz`, `/connz`, `/subsz`, `/healthz`) | ✅ |
 | Auth: connection token (`--auth`, constant-time compare) | ✅ |
-| Clustering (routes, full mesh) | ⬜ Phase 2 |
-| Gateways / Super Cluster | ⬜ Phase 2 |
-| Leaf nodes | ⬜ Phase 2 |
+| Clustering (full-mesh routes, interest propagation, resync on reconnect) | ✅ |
+| Route wire-compat with Go `nats-server` | ⬜ Phase 2 |
+| Gateways / Super Cluster | ⬜ Later |
+| Leaf nodes | ⬜ Later |
 | Auth: users / TLS / NKey / JWT accounts | ⬜ Phase 2 |
 | JetStream (streams, consumers, KV, object store) | ⬜ Phase 3 |
 | MQTT protocol support | ⬜ Phase 3 |
@@ -81,6 +82,10 @@ client.publish("foo.bar", "hello".into()).await?;
                             (/varz /connz /subsz /healthz)
     --auth <TOKEN>          Require TOKEN in the client's CONNECT
                             (auth_token or token field)
+-c, --cluster-port <PORT>   Accept route connections on PORT
+    --cluster-name <NAME>   Cluster name (default: rust-nats-cluster)
+    --route <URL>           Remote route to dial, e.g. nats://host:6222
+                            (repeatable, comma-separated)
     --max-payload <BYTES>   Maximum payload size (default: 1048576)
     --name <NAME>           Server name reported in INFO
 ```
@@ -96,6 +101,28 @@ curl localhost:8222/connz    # per-connection stats
 curl localhost:8222/subsz    # subscription summary
 curl localhost:8222/healthz  # liveness probe → "ok"
 ```
+
+## Clustering
+
+Two-server mesh (each node accepts routes and dials the other):
+
+```bash
+# node A
+cargo run -- --port 4222 -c 6222 --route nats://127.0.0.1:6223
+# node B
+cargo run -- --port 4223 -c 6223 --route nats://127.0.0.1:6222
+```
+
+A subscriber on A and a publisher on B now communicate transparently. Routes
+exchange subscription interest (`RS+`/`RS-`), forward one message copy per
+interested route (`RMSG`), heartbeat with `PING`/`PONG`, reject mismatched
+cluster names, deduplicate by server id, and **resync all local subscriptions
+on reconnect** — so dial retries converge after an outage without clients
+noticing. `curl :8222/varz | jq .routes` shows the route count.
+
+Current v0.1 semantics: full mesh only (messages from a route are never
+re-forwarded), and the route wire protocol is this project's own — joining a
+Go `nats-server` cluster as a route peer is on the roadmap.
 
 ## Development
 
@@ -116,18 +143,20 @@ src/
 ├── sublist.rs  subject tree: wildcards, queue groups, matching
 ├── server.rs   routing core: registry, publish fan-out, stats
 ├── client.rs   per-connection read loop + writer task (tokio)
+├── route.rs    clustering: route handshake, interest propagation, RMSG forwarding
 └── monitor.rs  hand-rolled HTTP server for /varz /connz /subsz /healthz
 ```
 
 Design notes:
 
 - **Sublist** — subjects are split on `.` into a token tree with `pwc` (`*`) and `fwc` (`>`) branches, mirroring the Go server's structure. A `Match` separates plain subscribers from queue groups; each queue group receives exactly one delivery, picked round-robin.
-- **Parser** — a byte-level state machine (`Op` → `Payload` → `Trailer`) that survives arbitrary fragmentation and handles payloads containing `\r\n`.
+- **Parser** — a byte-level state machine (`Op` → `Payload` → `Trailer`) that survives arbitrary fragmentation and handles payloads containing `\r\n`. The route protocol reuses the same design.
 - **Backpressure** — every connection has a bounded outbound channel; a client that falls behind is treated as a slow consumer and its messages are dropped, preserving Core NATS at-most-once semantics.
+- **Clustering** — each route keeps its own interest tree built from the peer's `RS+`/`RS-` advertisements; a client publish is forwarded as a single `RMSG` per interested route, and the receiving server does the local fan-out (so cross-server queue groups still get exactly one delivery).
 
 ## Roadmap
 
-1. **Phase 2**: route-based clustering, accounts/JWT security, TLS — goal: join a mixed cluster with the Go `nats-server` as a route peer.
+1. **Phase 2**: route wire-compat with the Go `nats-server`, users/NKey/JWT accounts, TLS.
 2. **Phase 3**: JetStream (WAL-based storage + Raft replicas via `openraft`), KV, object store.
 3. **Later**: MQTT support, leaf nodes, gateways.
 

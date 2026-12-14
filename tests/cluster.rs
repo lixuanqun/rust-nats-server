@@ -1,0 +1,391 @@
+//! Integration tests for route clustering: two in-process servers forming
+//! a full mesh, clients on each side, cross-server routing.
+
+use std::time::Duration;
+
+use rust_nats_server::route::{accept_routes, dial_loop, normalize_url};
+use rust_nats_server::server::Server;
+use rust_nats_server::Options;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+
+const CLUSTER: &str = "test-cluster";
+
+struct Node {
+    server: Arc<Server>,
+    client_port: u16,
+    cluster_port: Option<u16>,
+}
+
+/// Spawn a server node. `cluster_port: Some(0)` picks a free port;
+/// `routes` are dialed in the background with automatic retry.
+async fn spawn_node(cluster_name: &str, want_cluster: bool, routes: Vec<String>) -> Node {
+    let cl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client_port = cl.local_addr().unwrap().port();
+
+    let (cluster_listener, cport) = if want_cluster {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p = l.local_addr().unwrap().port();
+        (Some(l), Some(p))
+    } else {
+        (None, None)
+    };
+
+    let opts = Options {
+        cluster_port: cport,
+        cluster_name: cluster_name.to_string(),
+        routes,
+        ..Default::default()
+    };
+    let server = Server::new(opts);
+
+    let s = Arc::clone(&server);
+    tokio::spawn(async move {
+        let _ = s.serve(cl).await;
+    });
+    if let Some(l) = cluster_listener {
+        let s = Arc::clone(&server);
+        tokio::spawn(async move {
+            let _ = accept_routes(s, l).await;
+        });
+    }
+    for url in &server.opts.routes {
+        let addr = normalize_url(url).unwrap();
+        let s = Arc::clone(&server);
+        tokio::spawn(async move {
+            dial_loop(s, addr).await;
+        });
+    }
+    Node {
+        server,
+        client_port,
+        cluster_port: cport,
+    }
+}
+
+async fn wait_routes(a: &Server, b: &Server) {
+    for _ in 0..100 {
+        if a.num_routes() == 1 && b.num_routes() == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!(
+        "route did not establish: a={} b={}",
+        a.num_routes(),
+        b.num_routes()
+    );
+}
+
+/// Compact raw NATS client.
+struct Raw {
+    r: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    w: tokio::net::tcp::OwnedWriteHalf,
+}
+
+#[derive(Debug)]
+struct Msg {
+    subject: String,
+    payload: Vec<u8>,
+}
+
+impl Raw {
+    async fn connect(port: u16) -> Self {
+        let mut s = None;
+        for _ in 0..50 {
+            if let Ok(st) = TcpStream::connect(("127.0.0.1", port)).await {
+                s = Some(st);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let st = s.expect("server did not come up");
+        st.set_nodelay(true).unwrap();
+        let (r, mut w) = st.into_split();
+        let mut r = BufReader::new(r);
+        let mut info = String::new();
+        r.read_line(&mut info).await.unwrap();
+        assert!(info.starts_with("INFO "), "expected INFO, got {}", info);
+        w.write_all(b"CONNECT {\"verbose\":false}\r\n")
+            .await
+            .unwrap();
+        w.flush().await.unwrap();
+        Self { r, w }
+    }
+
+    async fn send(&mut self, data: &str) {
+        self.w.write_all(data.as_bytes()).await.unwrap();
+        self.w.flush().await.unwrap();
+    }
+
+    async fn send_pub(&mut self, subject: &str, payload: &[u8]) {
+        let head = format!("PUB {} {}\r\n", subject, payload.len());
+        self.w.write_all(head.as_bytes()).await.unwrap();
+        self.w.write_all(payload).await.unwrap();
+        self.w.write_all(b"\r\n").await.unwrap();
+        self.w.flush().await.unwrap();
+    }
+
+    /// PING/PONG barrier: proves all previously sent commands were applied.
+    async fn flush(&mut self) {
+        self.send("PING\r\n").await;
+        let mut line = String::new();
+        loop {
+            line.clear();
+            tokio::time::timeout(Duration::from_secs(5), self.r.read_line(&mut line))
+                .await
+                .expect("flush timed out")
+                .unwrap();
+            if line.trim_end() == "PONG" {
+                break;
+            }
+        }
+    }
+
+    async fn next_msg(&mut self) -> Msg {
+        loop {
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(5), self.r.read_line(&mut line))
+                .await
+                .expect("next_msg timed out")
+                .unwrap();
+            let line = line.trim_end().to_string();
+            if !line.starts_with("MSG ") {
+                continue;
+            }
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let (subject, nbytes) = match parts.len() {
+                4 => (parts[1].to_string(), parts[3].parse::<usize>().unwrap()),
+                5 => (parts[1].to_string(), parts[4].parse::<usize>().unwrap()),
+                _ => panic!("malformed MSG: {}", line),
+            };
+            let mut payload = vec![0u8; nbytes + 2];
+            self.r.read_exact(&mut payload).await.unwrap();
+            payload.truncate(nbytes);
+            return Msg { subject, payload };
+        }
+    }
+
+    async fn next_msg_timeout(&mut self, d: Duration) -> Option<Msg> {
+        tokio::time::timeout(d, self.next_msg()).await.ok()
+    }
+}
+
+#[tokio::test]
+async fn cross_server_pubsub_both_directions() {
+    let a = spawn_node(CLUSTER, true, vec![]).await;
+    let b = spawn_node(
+        CLUSTER,
+        false,
+        vec![format!("127.0.0.1:{}", a.cluster_port.unwrap())],
+    )
+    .await;
+    wait_routes(&a.server, &b.server).await;
+
+    // A subscribes, B publishes.
+    let mut sub_a = Raw::connect(a.client_port).await;
+    let mut pub_b = Raw::connect(b.client_port).await;
+    sub_a.send("SUB cross.test 1\r\n").await;
+    sub_a.flush().await;
+    pub_b.send_pub("cross.test", b"b-to-a").await;
+    let m = sub_a.next_msg().await;
+    assert_eq!(m.subject, "cross.test");
+    assert_eq!(m.payload, b"b-to-a");
+
+    // B subscribes, A publishes.
+    let mut sub_b = Raw::connect(b.client_port).await;
+    let mut pub_a = Raw::connect(a.client_port).await;
+    sub_b.send("SUB back.test 1\r\n").await;
+    sub_b.flush().await;
+    pub_a.send_pub("back.test", b"a-to-b").await;
+    let m = sub_b.next_msg().await;
+    assert_eq!(m.payload, b"a-to-b");
+}
+
+#[tokio::test]
+async fn cross_server_wildcards() {
+    let a = spawn_node(CLUSTER, true, vec![]).await;
+    let b = spawn_node(
+        CLUSTER,
+        false,
+        vec![format!("127.0.0.1:{}", a.cluster_port.unwrap())],
+    )
+    .await;
+    wait_routes(&a.server, &b.server).await;
+
+    let mut sub_a = Raw::connect(a.client_port).await;
+    let mut pub_b = Raw::connect(b.client_port).await;
+    sub_a.send("SUB x.*.z 1\r\n").await;
+    sub_a.send("SUB y.> 2\r\n").await;
+    sub_a.flush().await;
+
+    pub_b.send_pub("x.mid.z", b"1").await;
+    pub_b.send_pub("y.deep.deeper", b"2").await;
+    pub_b.send_pub("nomatch.any", b"3").await;
+
+    let m1 = sub_a.next_msg().await;
+    assert_eq!(m1.subject, "x.mid.z");
+    let m2 = sub_a.next_msg().await;
+    assert_eq!(m2.subject, "y.deep.deeper");
+    assert!(
+        sub_a
+            .next_msg_timeout(Duration::from_millis(300))
+            .await
+            .is_none(),
+        "wildcard interest must not over-match across the route"
+    );
+}
+
+#[tokio::test]
+async fn queue_group_across_route() {
+    let a = spawn_node(CLUSTER, true, vec![]).await;
+    let b = spawn_node(
+        CLUSTER,
+        false,
+        vec![format!("127.0.0.1:{}", a.cluster_port.unwrap())],
+    )
+    .await;
+    wait_routes(&a.server, &b.server).await;
+
+    // Two queue-group members on A, publisher on B.
+    let mut q1 = Raw::connect(a.client_port).await;
+    let mut q2 = Raw::connect(a.client_port).await;
+    let mut pub_b = Raw::connect(b.client_port).await;
+    q1.send("SUB tasks workers 1\r\n").await;
+    q2.send("SUB tasks workers 2\r\n").await;
+    q1.flush().await;
+    q2.flush().await;
+
+    const N: usize = 10;
+    for i in 0..N {
+        pub_b.send_pub("tasks", format!("{}", i).as_bytes()).await;
+    }
+
+    let t = Duration::from_millis(200);
+    let mut c1 = 0;
+    let mut c2 = 0;
+    while q1.next_msg_timeout(t).await.is_some() {
+        c1 += 1;
+    }
+    while q2.next_msg_timeout(t).await.is_some() {
+        c2 += 1;
+    }
+    assert_eq!(c1 + c2, N, "exactly one queue member per message");
+    assert!(c1 > 0 && c2 > 0, "load spread: c1={} c2={}", c1, c2);
+}
+
+#[tokio::test]
+async fn unsub_propagates_to_route() {
+    let a = spawn_node(CLUSTER, true, vec![]).await;
+    let b = spawn_node(
+        CLUSTER,
+        false,
+        vec![format!("127.0.0.1:{}", a.cluster_port.unwrap())],
+    )
+    .await;
+    wait_routes(&a.server, &b.server).await;
+
+    let mut sub_a = Raw::connect(a.client_port).await;
+    let mut pub_b = Raw::connect(b.client_port).await;
+    sub_a.send("SUB gone.route 1\r\n").await;
+    sub_a.flush().await;
+    pub_b.send_pub("gone.route", b"before").await;
+    let m = sub_a.next_msg().await;
+    assert_eq!(m.payload, b"before");
+
+    sub_a.send("UNSUB 1\r\n").await;
+    sub_a.flush().await;
+    // Give the RS- a moment to cross the route.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    pub_b.send_pub("gone.route", b"after").await;
+    assert!(
+        sub_a
+            .next_msg_timeout(Duration::from_millis(300))
+            .await
+            .is_none(),
+        "no delivery after RS- propagation"
+    );
+}
+
+#[tokio::test]
+async fn resync_on_delayed_route_connect() {
+    // Reserve a free port, start B dialing it before A exists, subscribe on
+    // B, then bring A up: the dial retry must connect and the resync must
+    // advertise B's existing subscription.
+    let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let free_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let b = spawn_node(CLUSTER, false, vec![format!("127.0.0.1:{}", free_port)]).await;
+    let mut sub_b = Raw::connect(b.client_port).await;
+    sub_b.send("SUB resync.test 1\r\n").await;
+    sub_b.flush().await;
+
+    let a = spawn_node_on(CLUSTER, free_port).await;
+    wait_routes(&a.server, &b.server).await;
+
+    let mut pub_a = Raw::connect(a.client_port).await;
+    pub_a.send_pub("resync.test", b"after-reconnect").await;
+    let m = sub_b.next_msg().await;
+    assert_eq!(m.payload, b"after-reconnect");
+}
+
+/// Spawn a node with the cluster listener on a specific port.
+async fn spawn_node_on(cluster_name: &str, cluster_port: u16) -> Node {
+    let cl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client_port = cl.local_addr().unwrap().port();
+    let listener = TcpListener::bind(("127.0.0.1", cluster_port))
+        .await
+        .unwrap();
+
+    let opts = Options {
+        cluster_port: Some(cluster_port),
+        cluster_name: cluster_name.to_string(),
+        ..Default::default()
+    };
+    let server = Server::new(opts);
+    let s = Arc::clone(&server);
+    tokio::spawn(async move {
+        let _ = s.serve(cl).await;
+    });
+    let s = Arc::clone(&server);
+    tokio::spawn(async move {
+        let _ = accept_routes(s, listener).await;
+    });
+    Node {
+        server,
+        client_port,
+        cluster_port: Some(cluster_port),
+    }
+}
+
+#[tokio::test]
+async fn cluster_name_mismatch_rejected() {
+    let a = spawn_node(CLUSTER, true, vec![]).await;
+    let b = spawn_node(
+        "other-cluster",
+        false,
+        vec![format!("127.0.0.1:{}", a.cluster_port.unwrap())],
+    )
+    .await;
+    // The handshake must fail and no route must register on either side.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(a.server.num_routes(), 0, "A must reject foreign cluster");
+    assert_eq!(b.server.num_routes(), 0, "B must reject foreign cluster");
+}
+
+#[tokio::test]
+async fn varz_reports_routes() {
+    let a = spawn_node(CLUSTER, true, vec![]).await;
+    let b = spawn_node(
+        CLUSTER,
+        false,
+        vec![format!("127.0.0.1:{}", a.cluster_port.unwrap())],
+    )
+    .await;
+    wait_routes(&a.server, &b.server).await;
+    let v: serde_json::Value = serde_json::from_str(&a.server.varz_json()).unwrap();
+    assert_eq!(v["routes"], 1);
+    assert_eq!(v["cluster"], CLUSTER);
+}
