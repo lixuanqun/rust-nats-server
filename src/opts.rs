@@ -15,6 +15,11 @@ pub struct Options {
     /// User/password credentials. When non-empty, CONNECT must carry a
     /// matching `user`/`pass` pair (takes precedence over `auth_token`).
     pub users: Vec<(String, String)>,
+    /// PEM certificate chain file. When set (with `tls_key`), client
+    /// connections are upgraded to TLS after the initial plaintext INFO.
+    pub tls_cert: Option<String>,
+    /// PEM private key file for `tls_cert`.
+    pub tls_key: Option<String>,
     /// Port accepting inbound route connections. Clustering is disabled
     /// when `None`.
     pub cluster_port: Option<u16>,
@@ -34,6 +39,8 @@ impl Default for Options {
             monitor_port: None,
             auth_token: None,
             users: Vec::new(),
+            tls_cert: None,
+            tls_key: None,
             cluster_port: None,
             cluster_name: "rust-nats-cluster".to_string(),
             routes: Vec::new(),

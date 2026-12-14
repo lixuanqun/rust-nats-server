@@ -39,6 +39,8 @@ pub struct Server {
     pub start: Instant,
     /// Unix seconds at which the server started.
     pub started_at: i64,
+    /// TLS acceptor for client connections (None = plaintext only).
+    pub tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
     subs: RwLock<Sublist>,
     clients: RwLock<HashMap<u64, Arc<ClientState>>>,
     /// Every client subscription on this server, keyed by `cid:sid`.
@@ -68,11 +70,13 @@ impl Server {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
+        let tls_acceptor = build_tls_acceptor(&opts);
         Arc::new(Self {
             opts,
             server_id: format!("NR{:X}", nanos),
             start: Instant::now(),
             started_at: (nanos / 1_000_000_000) as i64,
+            tls_acceptor,
             subs: RwLock::new(Sublist::new()),
             clients: RwLock::new(HashMap::new()),
             local_subs: RwLock::new(HashMap::new()),
@@ -109,6 +113,7 @@ impl Server {
             "max_payload": self.opts.max_payload,
             "client_id": cid,
             "auth_required": self.opts.auth_token.is_some() || !self.opts.users.is_empty(),
+            "tls_required": self.tls_acceptor.is_some(),
             "headers": false,
         })
         .to_string()
@@ -536,4 +541,42 @@ fn fmt_uptime(d: Duration) -> String {
     } else {
         format!("{}s", sec)
     }
+}
+
+/// Build the client TLS acceptor from PEM cert/key paths, if configured.
+/// Fails fast at startup on invalid configuration.
+fn build_tls_acceptor(opts: &Options) -> Option<tokio_rustls::TlsAcceptor> {
+    let (cert_path, key_path) = match (&opts.tls_cert, &opts.tls_key) {
+        (Some(c), Some(k)) => (c, k),
+        (None, None) => return None,
+        _ => panic!("--tls-cert and --tls-key must be specified together"),
+    };
+    let cert_file = std::fs::File::open(cert_path)
+        .unwrap_or_else(|e| panic!("cannot open TLS cert file {}: {}", cert_path, e));
+    let key_file = std::fs::File::open(key_path)
+        .unwrap_or_else(|e| panic!("cannot open TLS key file {}: {}", key_path, e));
+    let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut std::io::BufReader::new(cert_file))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap_or_else(|e| panic!("invalid certificate PEM: {}", e));
+    if certs.is_empty() {
+        panic!("no certificates found in {}", cert_path);
+    }
+    let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(key_file))
+        .unwrap_or_else(|e| panic!("invalid private key PEM: {}", e))
+        .unwrap_or_else(|| panic!("no private key found in {}", key_path));
+    // The ring provider is deprecated in recent rustls 0.23.x (it lacks
+    // post-quantum algorithms), but unlike aws-lc-rs it builds cleanly on
+    // every toolchain we target — notably windows-gnu without cmake/nasm.
+    // Revisit when rustls offers a pure-Rust PQ provider.
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("rustls protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .unwrap_or_else(|e| panic!("invalid TLS cert/key pair: {}", e));
+    tracing::info!(cert = %cert_path, "client TLS enabled");
+    Some(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
 }

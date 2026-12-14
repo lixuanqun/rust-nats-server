@@ -1,4 +1,9 @@
 //! Per-connection client handling: read loop, command dispatch and writer task.
+//!
+//! When TLS is configured, the connection follows the NATS flow: the
+//! server sends the INFO line in plaintext (with `tls_required: true`),
+//! the client then initiates the TLS handshake on the same socket, and the
+//! protocol continues inside the tunnel.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -6,7 +11,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
@@ -21,16 +26,48 @@ pub async fn handle(server: Arc<Server>, stream: TcpStream, cid: u64) {
     let addr = stream
         .peer_addr()
         .unwrap_or_else(|_| "0.0.0.0:0".parse::<SocketAddr>().unwrap());
-    let (rd, wr) = stream.into_split();
+
+    match &server.tls_acceptor {
+        Some(acceptor) => {
+            // INFO goes out in plaintext; the client sees tls_required and
+            // starts the handshake on the same connection. Split to write
+            // the INFO, then reunite for the TLS upgrade.
+            let info = format!("INFO {}\r\n", server.info_json(cid));
+            let (rd, mut wr) = stream.into_split();
+            if wr.write_all(info.as_bytes()).await.is_err() || wr.flush().await.is_err() {
+                return;
+            }
+            let stream = match rd.reunite(wr) {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+            match acceptor.accept(stream).await {
+                Ok(tls) => run_session(server, tls, cid, addr, true).await,
+                Err(e) => {
+                    tracing::debug!(cid, error = %e, "TLS handshake failed");
+                }
+            }
+        }
+        None => run_session(server, stream, cid, addr, false).await,
+    }
+}
+
+async fn run_session<S>(server: Arc<Server>, stream: S, cid: u64, addr: SocketAddr, info_sent: bool)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (rd, wr) = tokio::io::split(stream);
     let mut reader = tokio::io::BufReader::new(rd);
     let (tx, rx) = mpsc::channel::<Bytes>(OUT_QUEUE);
 
-    // The INFO line is sent immediately on connect, per protocol.
-    let info = format!("INFO {}\r\n", server.info_json(cid));
     let cs = server.register_client(cid, addr, tx.clone());
-    if cs.tx.send(Bytes::from(info)).await.is_err() {
-        server.unregister_client(cid);
-        return;
+    if !info_sent {
+        // The INFO line is sent immediately on connect, per protocol.
+        let info = format!("INFO {}\r\n", server.info_json(cid));
+        if cs.tx.send(Bytes::from(info)).await.is_err() {
+            server.unregister_client(cid);
+            return;
+        }
     }
 
     let writer = tokio::spawn(writer_task(wr, rx));
@@ -196,7 +233,10 @@ pub async fn handle(server: Arc<Server>, stream: TcpStream, cid: u64) {
     tracing::debug!(cid, "client disconnected");
 }
 
-async fn writer_task(mut wr: tokio::net::tcp::OwnedWriteHalf, mut rx: mpsc::Receiver<Bytes>) {
+async fn writer_task<W>(mut wr: W, mut rx: mpsc::Receiver<Bytes>)
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     while let Some(data) = rx.recv().await {
         if wr.write_all(&data).await.is_err() {
             break;
@@ -211,7 +251,7 @@ fn send_ok(tx: &mpsc::Sender<Bytes>, verbose: bool) {
     }
 }
 
-/// Constant-time string equality, to avoid leaking token contents
+/// Constant-time string equality, to avoid leaking credential contents
 /// through comparison timing.
 fn ct_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());

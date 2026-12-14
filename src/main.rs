@@ -22,6 +22,8 @@ OPTIONS:
         --cluster-name <NAME>   Cluster name (default: rust-nats-cluster)
         --route <URL>           Remote route to dial, e.g. nats://host:6222
                                 (repeatable)
+        --tls-cert <FILE>       PEM certificate chain (enables client TLS)
+        --tls-key <FILE>        PEM private key (with --tls-cert)
         --max-payload <BYTES>   Maximum payload size (default: 1048576)
         --name <NAME>           Server name reported in INFO
     -h, --help                  Print this help message
@@ -42,6 +44,9 @@ async fn main() -> Result<()> {
         .init();
 
     let opts = parse_args()?;
+    if opts.tls_cert.is_some() != opts.tls_key.is_some() {
+        bail!("--tls-cert and --tls-key must be specified together");
+    }
     let server = Server::new(opts);
 
     if let Some(mport) = server.opts.monitor_port {
@@ -119,6 +124,12 @@ fn parse_args() -> Result<Options> {
             "--max-payload" => {
                 let v = args.next().context("--max-payload requires a value")?;
                 o.max_payload = v.parse().context("invalid max payload")?;
+            }
+            "--tls-cert" => {
+                o.tls_cert = Some(args.next().context("--tls-cert requires a value")?);
+            }
+            "--tls-key" => {
+                o.tls_key = Some(args.next().context("--tls-key requires a value")?);
             }
             "--name" => {
                 o.server_name = args.next().context("--name requires a value")?;

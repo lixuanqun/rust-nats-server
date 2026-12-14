@@ -50,7 +50,8 @@ python tests/compat/nats_py_compat.py   # terminal 2
 | Gateways / Super Cluster | ⬜ Later |
 | Leaf nodes | ⬜ Later |
 | Auth: NKey / JWT accounts | ⬜ Phase 2 |
-| TLS (client + route) | ⬜ Phase 2 |
+| TLS for client connections (`--tls-cert/--tls-key`, rustls/ring) | ✅ |
+| TLS for routes | ⬜ Phase 2 |
 | JetStream (streams, consumers, KV, object store) | ⬜ Phase 3 |
 | MQTT protocol support | ⬜ Phase 3 |
 
@@ -86,6 +87,8 @@ client.publish("foo.bar", "hello".into()).await?;
     --user <NAME:PASS>      Add a user credential (repeatable); when set,
                             CONNECT must carry user/pass (takes precedence
                             over --auth, like the Go server)
+    --tls-cert <FILE>       PEM certificate chain (enables client TLS)
+    --tls-key <FILE>        PEM private key (with --tls-cert)
 -c, --cluster-port <PORT>   Accept route connections on PORT
     --cluster-name <NAME>   Cluster name (default: rust-nats-cluster)
     --route <URL>           Remote route to dial, e.g. nats://host:6222
@@ -93,6 +96,23 @@ client.publish("foo.bar", "hello".into()).await?;
     --max-payload <BYTES>   Maximum payload size (default: 1048576)
     --name <NAME>           Server name reported in INFO
 ```
+
+## TLS
+
+Enable client TLS with a PEM cert/key pair. The server sends the initial
+`INFO` line in plaintext with `"tls_required": true`; clients then upgrade
+the same socket with a standard TLS handshake — the exact NATS flow, so
+official clients (`tls://` URLs) work as-is:
+
+```bash
+cargo run -- --port 4222 --tls-cert cert.pem --tls-key key.pem
+nats pub -s tls://localhost:4222 foo bar     # official CLI
+```
+
+Backed by [rustls](https://github.com/rustls/rustls) with the `ring`
+provider (TLS 1.2/1.3). Verified with a raw rustls client in
+[`tests/tls.rs`](tests/tls.rs) and with the official `nats-py` client over
+`tls://`. Route TLS is on the roadmap.
 
 ## Monitoring
 
@@ -193,7 +213,7 @@ Design notes:
 
 ## Roadmap
 
-1. **Phase 2**: users/NKey/JWT accounts, TLS (client + route), route pooling.
+1. **Phase 2**: NKey/JWT accounts, route TLS, route pooling.
 2. **Phase 3**: JetStream (WAL-based storage + Raft replicas via `openraft`), KV, object store.
 3. **Later**: MQTT support, leaf nodes, gateways.
 
