@@ -37,7 +37,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
@@ -52,6 +52,8 @@ pub const GLOBAL_ACCOUNT: &str = "$G";
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// Delay between outbound route (re)connect attempts.
 const REDIAL_DELAY: Duration = Duration::from_secs(2);
+/// Upper bound for one coalesced route-writer flush (4 MiB).
+const MAX_ROUTE_WRITE_BATCH: usize = 4 * 1024 * 1024;
 
 /// One established route to a peer server.
 pub struct Route {
@@ -450,10 +452,23 @@ fn register_route(
 }
 
 async fn route_writer(mut wr: tokio::net::tcp::OwnedWriteHalf, mut rx: mpsc::Receiver<Bytes>) {
-    while let Some(data) = rx.recv().await {
-        if wr.write_all(&data).await.is_err() {
+    // Burst coalescing, same as the client writer: one syscall per batch.
+    let mut buf = BytesMut::with_capacity(64 * 1024);
+    loop {
+        match rx.recv().await {
+            Some(data) => buf.extend_from_slice(&data),
+            None => break,
+        }
+        while buf.len() < MAX_ROUTE_WRITE_BATCH {
+            match rx.try_recv() {
+                Ok(data) => buf.extend_from_slice(&data),
+                Err(_) => break,
+            }
+        }
+        if wr.write_all(&buf).await.is_err() {
             break;
         }
+        buf.clear();
     }
     let _ = wr.shutdown().await;
 }

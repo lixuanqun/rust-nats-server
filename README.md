@@ -30,6 +30,26 @@ pip install nats-py                 # once
 python tests/compat/nats_py_compat.py   # terminal 2
 ```
 
+## Benchmarks
+
+Same machine, same official `async-nats` client, back-to-back runs
+(Windows 11, localhost TCP; reproduce with
+`cargo run --release --example bench -- nats://host:port`):
+
+| Metric | rust-nats-server | Go nats-server v2.16-dev |
+|---|---|---|
+| Throughput, 128B pub→sub | 942k msgs/s | **1.74M msgs/s** |
+| Throughput, 1KB pub→sub | 475k msgs/s (464 MB/s) | 468k msgs/s (457 MB/s) |
+| Request/reply avg | **90 µs** | 101 µs |
+| Request/reply p50 | **83 µs** | 93 µs |
+| Request/reply p99 | **184 µs** | 190 µs |
+
+Takeaways: ~10% lower round-trip latency, parity at 1KB payloads, and Go's
+mature write path still leads on small-message fanout. The known gap is our
+per-delivery frame allocation (two copies per message); vectored writes and
+zero-copy framing are the next optimization targets. Numbers vary with
+environment — treat these as a baseline, not a verdict.
+
 ## Status: Phase 1 — Core NATS ✅ (basic)
 
 | Feature | Status |

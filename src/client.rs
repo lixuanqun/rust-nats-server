@@ -10,7 +10,7 @@ use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
@@ -20,6 +20,8 @@ use crate::server::{Server, OUT_QUEUE};
 use crate::sublist::{subject_is_valid, Subscription};
 
 const READ_BUF: usize = 64 * 1024;
+/// Upper bound for one coalesced writer flush (4 MiB).
+const MAX_WRITE_BATCH: usize = 4 * 1024 * 1024;
 
 pub async fn handle(server: Arc<Server>, stream: TcpStream, cid: u64) {
     let _ = stream.set_nodelay(true);
@@ -278,10 +280,26 @@ async fn writer_task<W>(mut wr: W, mut rx: mpsc::Receiver<Bytes>)
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    while let Some(data) = rx.recv().await {
-        if wr.write_all(&data).await.is_err() {
+    // Burst coalescing: block for the first frame, then drain everything
+    // already queued and write it in a single syscall. One write per
+    // message caps throughput at syscall speed under load; the Go server
+    // batches the same way.
+    let mut buf = BytesMut::with_capacity(64 * 1024);
+    loop {
+        match rx.recv().await {
+            Some(data) => buf.extend_from_slice(&data),
+            None => break,
+        }
+        while buf.len() < MAX_WRITE_BATCH {
+            match rx.try_recv() {
+                Ok(data) => buf.extend_from_slice(&data),
+                Err(_) => break,
+            }
+        }
+        if wr.write_all(&buf).await.is_err() {
             break;
         }
+        buf.clear();
     }
     let _ = wr.shutdown().await;
 }
