@@ -1,0 +1,16 @@
+pub mod client;
+pub mod opts;
+pub mod proto;
+pub mod server;
+pub mod sublist;
+
+pub use opts::Options;
+
+use tokio::net::TcpListener;
+
+/// Convenience entrypoint: run a server on an already-bound listener.
+/// Used by tests and embedders.
+pub async fn start(opts: opts::Options, listener: TcpListener) -> std::io::Result<()> {
+    let server = server::Server::new(opts);
+    server.serve(listener).await
+}

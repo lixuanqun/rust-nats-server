@@ -1,0 +1,30 @@
+[package]
+name = "rust-nats-server"
+version = "0.1.0"
+edition = "2021"
+description = "A Rust implementation of the NATS core protocol server"
+license = "Apache-2.0"
+repository = "https://github.com/lixuanqun/rust-nats-server"
+readme = "README.md"
+keywords = ["nats", "messaging", "pubsub", "microservices"]
+categories = ["network-programming"]
+
+[lib]
+name = "rust_nats_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rust-nats-server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+bytes = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

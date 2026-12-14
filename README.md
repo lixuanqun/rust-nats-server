@@ -1,0 +1,92 @@
+# rust-nats-server
+
+A from-scratch **Rust implementation of the NATS core protocol server** — an experiment in rebuilding the [NATS](https://nats.io) messaging system's "smart client, dumb server" architecture with `tokio`, targeting zero-GC tail latency and a minimal footprint.
+
+> Not affiliated with Synadia or the NATS project. The goal is wire-level compatibility with the [NATS client protocol](https://github.com/nats-io/nats-protocol), so official NATS clients can connect unmodified.
+
+## Status: Phase 1 — Core NATS ✅ (basic)
+
+| Feature | Status |
+|---|---|
+| Client protocol (`CONNECT` / `SUB` / `UNSUB` / `PUB` / `MSG` / `PING` / `PONG`) | ✅ |
+| Incremental stream parser (fragmentation-safe, binary payloads) | ✅ |
+| Subject tree with `*` / `>` wildcards | ✅ |
+| Queue groups (round-robin load balancing) | ✅ |
+| Request/Reply (reply-to subjects) | ✅ |
+| `UNSUB sid max_msgs` auto-unsubscribe | ✅ |
+| Verbose / silent modes, `-ERR` handling | ✅ |
+| Slow consumer protection (bounded outbound queue) | ✅ |
+| Max payload enforcement | ✅ |
+| Clustering (routes, full mesh) | ⬜ Phase 2 |
+| Gateways / Super Cluster | ⬜ Phase 2 |
+| Leaf nodes | ⬜ Phase 2 |
+| Auth: tokens / users / TLS / NKey / JWT accounts | ⬜ Phase 2 |
+| Monitoring (`/varz`, `/connz`, `/subsz`) | ⬜ Phase 2 |
+| JetStream (streams, consumers, KV, object store) | ⬜ Phase 3 |
+| MQTT protocol support | ⬜ Phase 3 |
+
+## Quickstart
+
+```bash
+cargo run --release -- --port 4222
+```
+
+Then connect with any NATS client:
+
+```bash
+# Using the official nats CLI
+nats pub foo.bar "hello from rust"
+nats sub "foo.>"
+```
+
+```rust
+// Using the official async-nats client
+let client = async_nats::connect("nats://127.0.0.1:4222").await?;
+client.publish("foo.bar", "hello".into()).await?;
+```
+
+## Options
+
+```
+-p, --port <PORT>           Port to listen on (default: 4222)
+-H, --host <HOST>           Bind address (default: 0.0.0.0)
+    --max-payload <BYTES>   Maximum payload size (default: 1048576)
+    --name <NAME>           Server name reported in INFO
+```
+
+## Development
+
+```bash
+cargo test          # unit + integration tests (raw TCP protocol tests)
+cargo clippy --all-targets -- -D warnings
+cargo fmt --check
+```
+
+### Architecture
+
+```
+src/
+├── main.rs     CLI + tracing setup
+├── lib.rs      library entrypoint
+├── opts.rs     server options
+├── proto.rs    incremental NATS protocol parser (state machine)
+├── sublist.rs  subject tree: wildcards, queue groups, matching
+├── server.rs   routing core: registry, publish fan-out, stats
+└── client.rs   per-connection read loop + writer task (tokio)
+```
+
+Design notes:
+
+- **Sublist** — subjects are split on `.` into a token tree with `pwc` (`*`) and `fwc` (`>`) branches, mirroring the Go server's structure. A `Match` separates plain subscribers from queue groups; each queue group receives exactly one delivery, picked round-robin.
+- **Parser** — a byte-level state machine (`Op` → `Payload` → `Trailer`) that survives arbitrary fragmentation and handles payloads containing `\r\n`.
+- **Backpressure** — every connection has a bounded outbound channel; a client that falls behind is treated as a slow consumer and its messages are dropped, preserving Core NATS at-most-once semantics.
+
+## Roadmap
+
+1. **Phase 2**: route-based clustering, accounts/JWT security, TLS, monitoring endpoints — goal: join a mixed cluster with the Go `nats-server` as a route peer.
+2. **Phase 3**: JetStream (WAL-based storage + Raft replicas via `openraft`), KV, object store.
+3. **Later**: MQTT support, leaf nodes, gateways.
+
+## License
+
+Apache-2.0 (same as the official NATS server).

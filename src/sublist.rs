@@ -1,0 +1,304 @@
+//! Subject-tree routing (the NATS "sublist").
+//!
+//! Subjects are dot-delimited token trees supporting two wildcards:
+//! - `*` matches exactly one token (`orders.*` matches `orders.created`)
+//! - `>` matches one or more remaining tokens (`orders.>` matches `orders.created.us`)
+//!
+//! Subscriptions may belong to a queue group; on publish, every plain
+//! subscriber receives the message while each queue group receives it
+//! exactly once (load balanced across its members).
+
+use std::collections::HashMap;
+use std::sync::atomic::AtomicU64;
+use std::sync::Arc;
+
+/// A single subscription registered in the tree.
+#[derive(Clone, Debug)]
+pub struct Subscription {
+    pub client_id: u64,
+    pub sid: String,
+    pub subject: String,
+    pub queue: Option<String>,
+    /// Optional auto-unsubscribe threshold (set by `UNSUB sid max_msgs`).
+    pub max_msgs: Option<u64>,
+    /// Shared delivery counter so clones of a subscription observe updates.
+    pub delivered: Arc<AtomicU64>,
+}
+
+impl Subscription {
+    pub fn new(client_id: u64, sid: String, subject: String, queue: Option<String>) -> Self {
+        Self {
+            client_id,
+            sid,
+            subject,
+            queue,
+            max_msgs: None,
+            delivered: Arc::new(AtomicU64::new(0)),
+        }
+    }
+}
+
+/// Split and validate a subject, returning its tokens.
+pub fn subject_tokens(subject: &str) -> Result<Vec<&str>, String> {
+    if subject.is_empty() || subject.len() > 65536 {
+        return Err("Invalid Subject".to_string());
+    }
+    if subject.contains(char::is_whitespace) {
+        return Err("Invalid Subject".to_string());
+    }
+    let tokens: Vec<&str> = subject.split('.').collect();
+    for (i, t) in tokens.iter().enumerate() {
+        if t.is_empty() {
+            return Err("Invalid Subject".to_string());
+        }
+        if *t == ">" && i != tokens.len() - 1 {
+            return Err("Invalid Subject".to_string());
+        }
+    }
+    Ok(tokens)
+}
+
+pub fn subject_is_valid(subject: &str) -> bool {
+    subject_tokens(subject).is_ok()
+}
+
+/// Result of matching a concrete subject against the tree.
+#[derive(Debug, Default)]
+pub struct Match {
+    pub plain: Vec<Subscription>,
+    pub queues: HashMap<String, Vec<Subscription>>,
+}
+
+impl Match {
+    pub fn is_empty(&self) -> bool {
+        self.plain.is_empty() && self.queues.is_empty()
+    }
+
+    pub fn num_subs(&self) -> usize {
+        self.plain.len() + self.queues.values().map(|v| v.len()).sum::<usize>()
+    }
+}
+
+#[derive(Debug, Default)]
+struct Level {
+    nodes: HashMap<String, Level>,
+    pwc: Option<Box<Level>>,
+    fwc: Option<Box<Level>>,
+    subs: Vec<Subscription>,
+}
+
+/// The subscription tree.
+#[derive(Debug, Default)]
+pub struct Sublist {
+    root: Level,
+    count: u64,
+}
+
+impl Sublist {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, sub: Subscription) -> Result<(), String> {
+        let tokens = subject_tokens(&sub.subject)?;
+        let mut level = &mut self.root;
+        for tok in tokens {
+            level = match tok {
+                ">" => level.fwc.get_or_insert_with(Default::default),
+                "*" => level.pwc.get_or_insert_with(Default::default),
+                t => level.nodes.entry(t.to_string()).or_default(),
+            };
+        }
+        level.subs.push(sub);
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Remove the subscription identified by `(client_id, sid)` stored under
+    /// the exact subject it was inserted with.
+    pub fn remove(&mut self, subject: &str, client_id: u64, sid: &str) -> bool {
+        let tokens = match subject_tokens(subject) {
+            Ok(t) => t,
+            Err(_) => return false,
+        };
+        let mut level = &mut self.root;
+        for tok in tokens {
+            level = match tok {
+                ">" => match level.fwc.as_deref_mut() {
+                    Some(l) => l,
+                    None => return false,
+                },
+                "*" => match level.pwc.as_deref_mut() {
+                    Some(l) => l,
+                    None => return false,
+                },
+                t => match level.nodes.get_mut(t) {
+                    Some(l) => l,
+                    None => return false,
+                },
+            };
+        }
+        let before = level.subs.len();
+        level
+            .subs
+            .retain(|s| !(s.client_id == client_id && s.sid == sid));
+        let removed = before != level.subs.len();
+        if removed {
+            self.count -= 1;
+        }
+        removed
+    }
+
+    /// Match a concrete (wildcard-free) publish subject against the tree.
+    pub fn match_subject(&self, subject: &str) -> Match {
+        let mut m = Match::default();
+        let tokens: Vec<&str> = subject.split('.').collect();
+        if tokens.iter().any(|t| t.is_empty()) {
+            return m;
+        }
+        match_level(&self.root, &tokens, &mut m);
+        m
+    }
+
+    pub fn num_subs(&self) -> u64 {
+        self.count
+    }
+}
+
+fn match_level(level: &Level, tokens: &[&str], m: &mut Match) {
+    if tokens.is_empty() {
+        add_subs(level, m);
+        // `foo.>` also matches `foo` alone in NATS.
+        if let Some(fwc) = &level.fwc {
+            collect_all(fwc, m);
+        }
+        return;
+    }
+    let (tok, rest) = tokens.split_first().unwrap();
+    if let Some(n) = level.nodes.get(*tok) {
+        match_level(n, rest, m);
+    }
+    if let Some(p) = &level.pwc {
+        match_level(p, rest, m);
+    }
+    if let Some(f) = &level.fwc {
+        collect_all(f, m);
+    }
+}
+
+fn add_subs(level: &Level, m: &mut Match) {
+    for s in &level.subs {
+        match &s.queue {
+            Some(q) => m.queues.entry(q.clone()).or_default().push(s.clone()),
+            None => m.plain.push(s.clone()),
+        }
+    }
+}
+
+fn collect_all(level: &Level, m: &mut Match) {
+    add_subs(level, m);
+    for n in level.nodes.values() {
+        collect_all(n, m);
+    }
+    if let Some(p) = &level.pwc {
+        collect_all(p, m);
+    }
+    if let Some(f) = &level.fwc {
+        collect_all(f, m);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sub(cid: u64, sid: &str, subject: &str) -> Subscription {
+        Subscription::new(cid, sid.to_string(), subject.to_string(), None)
+    }
+
+    fn qsub(cid: u64, sid: &str, subject: &str, queue: &str) -> Subscription {
+        let mut s = sub(cid, sid, subject);
+        s.queue = Some(queue.to_string());
+        s
+    }
+
+    #[test]
+    fn literal_match() {
+        let mut sl = Sublist::new();
+        sl.insert(sub(1, "a", "foo.bar")).unwrap();
+        let m = sl.match_subject("foo.bar");
+        assert_eq!(m.plain.len(), 1);
+        assert!(sl.match_subject("foo.baz").is_empty());
+        assert!(sl.match_subject("foo").is_empty());
+    }
+
+    #[test]
+    fn partial_wildcard() {
+        let mut sl = Sublist::new();
+        sl.insert(sub(1, "a", "foo.*")).unwrap();
+        assert_eq!(sl.match_subject("foo.bar").plain.len(), 1);
+        assert!(sl.match_subject("foo.bar.baz").is_empty());
+        assert!(sl.match_subject("foo").is_empty());
+    }
+
+    #[test]
+    fn full_wildcard() {
+        let mut sl = Sublist::new();
+        sl.insert(sub(1, "a", "foo.>")).unwrap();
+        assert_eq!(sl.match_subject("foo.bar").plain.len(), 1);
+        assert_eq!(sl.match_subject("foo.bar.baz").plain.len(), 1);
+        assert!(sl.match_subject("baz").is_empty());
+    }
+
+    #[test]
+    fn wildcard_only_subjects() {
+        let mut sl = Sublist::new();
+        sl.insert(sub(1, "a", ">")).unwrap();
+        sl.insert(sub(2, "b", "*")).unwrap();
+        sl.insert(sub(3, "c", "*.*")).unwrap();
+        assert_eq!(sl.match_subject("any.thing.here").plain.len(), 1); // only `>`
+        let m = sl.match_subject("one.two");
+        assert_eq!(m.plain.len(), 2); // `>` and `*.*`
+        let m = sl.match_subject("one");
+        assert_eq!(m.plain.len(), 2); // `>` and `*`
+    }
+
+    #[test]
+    fn queue_groups_separate_from_plain() {
+        let mut sl = Sublist::new();
+        sl.insert(sub(1, "a", "foo")).unwrap();
+        sl.insert(qsub(2, "b", "foo", "workers")).unwrap();
+        sl.insert(qsub(3, "c", "foo", "workers")).unwrap();
+        sl.insert(qsub(4, "d", "foo", "others")).unwrap();
+        let m = sl.match_subject("foo");
+        assert_eq!(m.plain.len(), 1);
+        assert_eq!(m.queues.len(), 2);
+        assert_eq!(m.queues["workers"].len(), 2);
+        assert_eq!(m.queues["others"].len(), 1);
+        assert_eq!(m.num_subs(), 4);
+    }
+
+    #[test]
+    fn remove_sub() {
+        let mut sl = Sublist::new();
+        sl.insert(sub(1, "a", "foo.*.baz")).unwrap();
+        assert_eq!(sl.match_subject("foo.bar.baz").plain.len(), 1);
+        assert!(sl.remove("foo.*.baz", 1, "a"));
+        assert!(sl.match_subject("foo.bar.baz").is_empty());
+        assert!(!sl.remove("foo.*.baz", 1, "a"));
+        assert_eq!(sl.num_subs(), 0);
+    }
+
+    #[test]
+    fn invalid_subjects_rejected() {
+        assert!(!subject_is_valid(""));
+        assert!(!subject_is_valid("foo..bar"));
+        assert!(!subject_is_valid(".foo"));
+        assert!(!subject_is_valid("foo."));
+        assert!(!subject_is_valid("foo.>.bar"));
+        assert!(!subject_is_valid("foo bar"));
+        assert!(subject_is_valid("foo.>"));
+        assert!(subject_is_valid(">"));
+        assert!(subject_is_valid("*.bar"));
+    }
+}

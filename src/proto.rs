@@ -1,0 +1,416 @@
+//! Incremental parser for the NATS client protocol.
+//!
+//! Handles arbitrary stream fragmentation: an operation line or a `PUB`
+//! payload may be split across reads in any way. Payloads are binary and
+//! may themselves contain `\r\n` sequences, so they are framed strictly by
+//! the byte count in the `PUB` header.
+
+const MAX_LINE: usize = 32 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    /// Raw JSON of the CONNECT operation.
+    Connect(String),
+    Sub {
+        subject: String,
+        queue: Option<String>,
+        sid: String,
+    },
+    Unsub {
+        sid: String,
+        max_msgs: Option<u64>,
+    },
+    Pub {
+        subject: String,
+        reply: Option<String>,
+        payload: Vec<u8>,
+    },
+    Ping,
+    Pong,
+}
+
+#[derive(Debug)]
+pub enum ProtoError {
+    InvalidOp(String),
+    BadArgs(&'static str),
+    MaxPayload,
+}
+
+impl ProtoError {
+    pub fn err_msg(&self) -> String {
+        match self {
+            ProtoError::InvalidOp(op) => format!("Unknown Protocol Operation: {}", op),
+            ProtoError::BadArgs(m) => format!("Invalid protocol args: {}", m),
+            ProtoError::MaxPayload => "Maximum Payload Violation".to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+enum State {
+    #[default]
+    Op,
+    Payload {
+        subject: String,
+        reply: Option<String>,
+        total: usize,
+    },
+    /// Consuming the trailing CRLF after a complete payload.
+    Trailer { consumed: u8 },
+}
+
+enum LineAction {
+    None,
+    Cmd(Command),
+    Payload {
+        subject: String,
+        reply: Option<String>,
+        total: usize,
+    },
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    state: State,
+    line: Vec<u8>,
+    payload: Vec<u8>,
+}
+
+/// Streaming protocol parser. Feed it raw bytes as they arrive.
+#[derive(Debug, Default)]
+pub struct Parser {
+    inner: Inner,
+}
+
+impl Parser {
+    pub fn parse(&mut self, data: &[u8], max_payload: usize) -> Result<Vec<Command>, ProtoError> {
+        self.inner.parse(data, max_payload)
+    }
+}
+
+impl Inner {
+    fn parse(&mut self, data: &[u8], max_payload: usize) -> Result<Vec<Command>, ProtoError> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        loop {
+            // A payload can already be complete without consuming new input
+            // (e.g. zero-byte PUB at the end of the previous chunk).
+            if let State::Payload { total, .. } = &self.state {
+                if self.payload.len() >= *total {
+                    let st = std::mem::take(&mut self.state);
+                    if let State::Payload { subject, reply, .. } = st {
+                        let payload = std::mem::take(&mut self.payload);
+                        out.push(Command::Pub {
+                            subject,
+                            reply,
+                            payload,
+                        });
+                        self.state = State::Trailer { consumed: 0 };
+                        continue;
+                    }
+                }
+            }
+            if i >= data.len() {
+                break;
+            }
+            let state = std::mem::take(&mut self.state);
+            self.state = match state {
+                State::Op => match data[i..].iter().position(|&b| b == b'\n') {
+                    Some(pos) => {
+                        self.line.extend_from_slice(&data[i..i + pos]);
+                        i += pos + 1;
+                        let raw = std::mem::take(&mut self.line);
+                        match process_line(&raw, max_payload)? {
+                            LineAction::None => State::Op,
+                            LineAction::Cmd(c) => {
+                                out.push(c);
+                                State::Op
+                            }
+                            LineAction::Payload {
+                                subject,
+                                reply,
+                                total,
+                            } => {
+                                self.payload.reserve(total);
+                                State::Payload {
+                                    subject,
+                                    reply,
+                                    total,
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        self.line.extend_from_slice(&data[i..]);
+                        if self.line.len() > MAX_LINE {
+                            return Err(ProtoError::BadArgs("protocol line too long"));
+                        }
+                        i = data.len();
+                        State::Op
+                    }
+                },
+                State::Payload {
+                    subject,
+                    reply,
+                    total,
+                } => {
+                    let need = total - self.payload.len();
+                    let avail = data.len() - i;
+                    let take = need.min(avail);
+                    self.payload.extend_from_slice(&data[i..i + take]);
+                    i += take;
+                    State::Payload {
+                        subject,
+                        reply,
+                        total,
+                    }
+                }
+                State::Trailer { consumed } => {
+                    let b = data[i];
+                    if b == b'\n' {
+                        i += 1;
+                        State::Op
+                    } else if b == b'\r' && consumed == 0 {
+                        i += 1;
+                        State::Trailer { consumed: 1 }
+                    } else {
+                        return Err(ProtoError::BadArgs("expected CRLF after payload"));
+                    }
+                }
+            };
+        }
+        Ok(out)
+    }
+}
+
+fn process_line(raw: &[u8], max_payload: usize) -> Result<LineAction, ProtoError> {
+    let text = String::from_utf8_lossy(raw);
+    let text = text.trim_end_matches('\r').trim();
+    if text.is_empty() {
+        return Ok(LineAction::None);
+    }
+    let mut it = text.split_whitespace();
+    let op = it.next().unwrap();
+    let action = match op.to_ascii_uppercase().as_str() {
+        "PING" => LineAction::Cmd(Command::Ping),
+        "PONG" => LineAction::Cmd(Command::Pong),
+        "CONNECT" => LineAction::Cmd(Command::Connect(text[op.len()..].trim().to_string())),
+        "SUB" => {
+            let args: Vec<&str> = it.collect();
+            match args.len() {
+                2 => LineAction::Cmd(Command::Sub {
+                    subject: args[0].to_string(),
+                    queue: None,
+                    sid: args[1].to_string(),
+                }),
+                3 => LineAction::Cmd(Command::Sub {
+                    subject: args[0].to_string(),
+                    queue: Some(args[1].to_string()),
+                    sid: args[2].to_string(),
+                }),
+                _ => return Err(ProtoError::BadArgs("SUB takes subject [queue] sid")),
+            }
+        }
+        "UNSUB" => {
+            let args: Vec<&str> = it.collect();
+            match args.len() {
+                1 => LineAction::Cmd(Command::Unsub {
+                    sid: args[0].to_string(),
+                    max_msgs: None,
+                }),
+                2 => {
+                    let m: u64 = args[1]
+                        .parse()
+                        .map_err(|_| ProtoError::BadArgs("UNSUB max_msgs must be a number"))?;
+                    LineAction::Cmd(Command::Unsub {
+                        sid: args[0].to_string(),
+                        max_msgs: Some(m),
+                    })
+                }
+                _ => return Err(ProtoError::BadArgs("UNSUB takes sid [max_msgs]")),
+            }
+        }
+        "PUB" => {
+            let args: Vec<&str> = it.collect();
+            let (subject, reply, nbytes) = match args.len() {
+                2 => (args[0], None, args[1]),
+                3 => (args[0], Some(args[1]), args[2]),
+                _ => return Err(ProtoError::BadArgs("PUB takes subject [reply] bytes")),
+            };
+            let total: usize = nbytes
+                .parse()
+                .map_err(|_| ProtoError::BadArgs("PUB byte count must be a number"))?;
+            if total > max_payload {
+                return Err(ProtoError::MaxPayload);
+            }
+            LineAction::Payload {
+                subject: subject.to_string(),
+                reply: reply.map(|s| s.to_string()),
+                total,
+            }
+        }
+        other => return Err(ProtoError::InvalidOp(other.to_string())),
+    };
+    Ok(action)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAX: usize = 1024 * 1024;
+
+    fn parse_all(p: &mut Parser, data: &[u8]) -> Vec<Command> {
+        p.parse(data, MAX).unwrap()
+    }
+
+    #[test]
+    fn simple_ops() {
+        let mut p = Parser::default();
+        let cmds = parse_all(&mut p, b"PING\r\nPONG\r\n");
+        assert_eq!(cmds, vec![Command::Ping, Command::Pong]);
+    }
+
+    #[test]
+    fn sub_with_and_without_queue() {
+        let mut p = Parser::default();
+        let cmds = parse_all(&mut p, b"SUB foo 1\r\nSUB bar workers 2\r\n");
+        assert_eq!(
+            cmds,
+            vec![
+                Command::Sub {
+                    subject: "foo".into(),
+                    queue: None,
+                    sid: "1".into()
+                },
+                Command::Sub {
+                    subject: "bar".into(),
+                    queue: Some("workers".into()),
+                    sid: "2".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn connect_json_preserved() {
+        let mut p = Parser::default();
+        let cmds = parse_all(&mut p, b"CONNECT {\"verbose\":false,\"name\":\"x\"}\r\n");
+        assert_eq!(cmds.len(), 1);
+        match &cmds[0] {
+            Command::Connect(j) => {
+                let v: serde_json::Value = serde_json::from_str(j).unwrap();
+                assert_eq!(v["verbose"], false);
+                assert_eq!(v["name"], "x");
+            }
+            _ => panic!("expected Connect"),
+        }
+    }
+
+    #[test]
+    fn pub_basic_and_reply() {
+        let mut p = Parser::default();
+        let cmds = parse_all(&mut p, b"PUB foo 5\r\nhello\r\nPUB bar _INBOX.1 0\r\n\r\n");
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            cmds[0],
+            Command::Pub {
+                subject: "foo".into(),
+                reply: None,
+                payload: b"hello".to_vec()
+            }
+        );
+        assert_eq!(
+            cmds[1],
+            Command::Pub {
+                subject: "bar".into(),
+                reply: Some("_INBOX.1".into()),
+                payload: vec![]
+            }
+        );
+    }
+
+    #[test]
+    fn payload_with_embedded_crlf() {
+        let mut p = Parser::default();
+        let cmds = parse_all(&mut p, b"PUB foo 7\r\nhe\r\nlo!\r\n");
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(
+            cmds[0],
+            Command::Pub {
+                subject: "foo".into(),
+                reply: None,
+                payload: b"he\r\nlo!".to_vec()
+            }
+        );
+    }
+
+    #[test]
+    fn byte_at_a_time_fragmentation() {
+        let mut p = Parser::default();
+        let data = b"SUB foo 1\r\nPUB foo 5\r\nhello\r\nPING\r\n";
+        let mut all = Vec::new();
+        for b in data {
+            all.extend(parse_all(&mut p, std::slice::from_ref(b)));
+        }
+        assert_eq!(all.len(), 3);
+        assert!(matches!(all[0], Command::Sub { .. }));
+        assert!(matches!(all[1], Command::Pub { .. }));
+        assert_eq!(all[2], Command::Ping);
+    }
+
+    #[test]
+    fn zero_byte_pub_at_chunk_end_emitted_immediately() {
+        let mut p = Parser::default();
+        // No trailing CRLF yet: the command must still be produced because
+        // the payload is already complete.
+        let cmds = parse_all(&mut p, b"PUB foo 0\r\n");
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(
+            cmds[0],
+            Command::Pub {
+                subject: "foo".into(),
+                reply: None,
+                payload: vec![]
+            }
+        );
+    }
+
+    #[test]
+    fn lf_only_line_endings_accepted() {
+        let mut p = Parser::default();
+        let cmds = parse_all(&mut p, b"PING\nPUB foo 2\nhi\n");
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[0], Command::Ping);
+        assert!(matches!(cmds[1], Command::Pub { .. }));
+    }
+
+    #[test]
+    fn case_insensitive_ops() {
+        let mut p = Parser::default();
+        let cmds = parse_all(&mut p, b"ping\r\nsub foo 1\r\n");
+        assert_eq!(cmds.len(), 2);
+    }
+
+    #[test]
+    fn unknown_op_errors() {
+        let mut p = Parser::default();
+        let err = p.parse(b"BOGUS arg\r\n", MAX).unwrap_err();
+        assert!(matches!(err, ProtoError::InvalidOp(_)));
+        assert!(err.err_msg().contains("BOGUS"));
+    }
+
+    #[test]
+    fn max_payload_violation() {
+        let mut p = Parser::default();
+        let err = p.parse(b"PUB foo 100\r\n", 10).unwrap_err();
+        assert!(matches!(err, ProtoError::MaxPayload));
+    }
+
+    #[test]
+    fn garbage_after_payload_errors() {
+        let mut p = Parser::default();
+        let err = p.parse(b"PUB foo 2\r\nhiXY", MAX).unwrap_err();
+        assert!(matches!(err, ProtoError::BadArgs(_)));
+    }
+}

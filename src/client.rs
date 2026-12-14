@@ -1,0 +1,157 @@
+//! Per-connection client handling: read loop, command dispatch and writer task.
+
+use std::collections::HashMap;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+use bytes::Bytes;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+
+use crate::proto::{Command, Parser};
+use crate::server::{Server, OUT_QUEUE};
+use crate::sublist::{subject_is_valid, Subscription};
+
+const READ_BUF: usize = 64 * 1024;
+
+pub async fn handle(server: Arc<Server>, stream: TcpStream, cid: u64) {
+    let _ = stream.set_nodelay(true);
+    let (rd, wr) = stream.into_split();
+    let mut reader = tokio::io::BufReader::new(rd);
+    let (tx, rx) = mpsc::channel::<Bytes>(OUT_QUEUE);
+
+    // The INFO line is sent immediately on connect, per protocol.
+    let info = format!("INFO {}\r\n", server.info_json(cid));
+    server.register_client(cid, tx.clone());
+    if tx.send(Bytes::from(info)).await.is_err() {
+        server.unregister_client(cid);
+        return;
+    }
+
+    let writer = tokio::spawn(writer_task(wr, rx));
+
+    let mut parser = Parser::default();
+    let mut verbose = true;
+    let mut subs: HashMap<String, Subscription> = HashMap::new();
+    let mut buf = vec![0u8; READ_BUF];
+
+    loop {
+        let n = match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let cmds = match parser.parse(&buf[..n], server.opts.max_payload) {
+            Ok(c) => c,
+            Err(e) => {
+                send_err(&tx, &e.err_msg());
+                break;
+            }
+        };
+        for cmd in cmds {
+            match cmd {
+                Command::Connect(json) => {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) {
+                        verbose = v.get("verbose").and_then(|b| b.as_bool()).unwrap_or(true);
+                    }
+                    send_ok(&tx, verbose);
+                }
+                Command::Sub {
+                    subject,
+                    queue,
+                    sid,
+                } => {
+                    if !subject_is_valid(&subject) {
+                        send_err(&tx, "Invalid Subject");
+                        continue;
+                    }
+                    if queue
+                        .as_ref()
+                        .is_some_and(|q| q.contains(char::is_whitespace))
+                    {
+                        send_err(&tx, "Invalid Queue Group");
+                        continue;
+                    }
+                    if let Some(old) = subs.remove(&sid) {
+                        server.unsubscribe(&old.subject, cid, &sid);
+                    }
+                    let sub = Subscription::new(cid, sid.clone(), subject, queue);
+                    match server.subscribe(sub.clone()) {
+                        Ok(()) => {
+                            subs.insert(sid, sub);
+                            send_ok(&tx, verbose);
+                        }
+                        Err(e) => send_err(&tx, &e),
+                    }
+                }
+                Command::Unsub { sid, max_msgs } => {
+                    if let Some(sub) = subs.remove(&sid) {
+                        server.unsubscribe(&sub.subject, cid, &sid);
+                        if let Some(m) = max_msgs {
+                            if m > 0 {
+                                // Re-register with an auto-unsubscribe limit
+                                // `m` messages beyond those already delivered.
+                                let mut ns = sub.clone();
+                                ns.max_msgs = Some(ns.delivered.load(Ordering::Relaxed) + m);
+                                if server.subscribe(ns.clone()).is_ok() {
+                                    subs.insert(sid, ns);
+                                }
+                            }
+                        }
+                    }
+                    send_ok(&tx, verbose);
+                }
+                Command::Pub {
+                    subject,
+                    reply,
+                    payload,
+                } => {
+                    if !subject_is_valid(&subject) {
+                        send_err(&tx, "Invalid Subject");
+                        continue;
+                    }
+                    if let Some(r) = &reply {
+                        if !subject_is_valid(r) {
+                            send_err(&tx, "Invalid Subject");
+                            continue;
+                        }
+                    }
+                    server.publish(&subject, reply.as_deref(), &payload);
+                    send_ok(&tx, verbose);
+                }
+                Command::Ping => {
+                    let _ = tx.try_send(Bytes::from_static(b"PONG\r\n"));
+                }
+                Command::Pong => {}
+            }
+        }
+    }
+
+    // Cleanup: drop this client's subscriptions, then close the writer.
+    for (sid, sub) in &subs {
+        server.unsubscribe(&sub.subject, cid, sid);
+    }
+    server.unregister_client(cid);
+    drop(tx);
+    let _ = writer.await;
+    tracing::debug!(cid, "client disconnected");
+}
+
+async fn writer_task(mut wr: tokio::net::tcp::OwnedWriteHalf, mut rx: mpsc::Receiver<Bytes>) {
+    while let Some(data) = rx.recv().await {
+        if wr.write_all(&data).await.is_err() {
+            break;
+        }
+    }
+    let _ = wr.shutdown().await;
+}
+
+fn send_ok(tx: &mpsc::Sender<Bytes>, verbose: bool) {
+    if verbose {
+        let _ = tx.try_send(Bytes::from_static(b"+OK\r\n"));
+    }
+}
+
+fn send_err(tx: &mpsc::Sender<Bytes>, msg: &str) {
+    let _ = tx.try_send(Bytes::from(format!("-ERR '{}'\r\n", msg)));
+}
