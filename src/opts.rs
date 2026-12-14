@@ -6,6 +6,9 @@ pub struct Options {
     /// Maximum payload size in bytes accepted for a single `PUB`.
     pub max_payload: usize,
     pub server_name: String,
+    /// HTTP monitoring port (`/varz`, `/connz`, `/subsz`, `/healthz`).
+    /// Disabled when `None`, matching the Go server's `-m` behavior.
+    pub monitor_port: Option<u16>,
 }
 
 impl Default for Options {
@@ -15,6 +18,7 @@ impl Default for Options {
             port: 4222,
             max_payload: 1024 * 1024,
             server_name: "rust-nats-server".to_string(),
+            monitor_port: None,
         }
     }
 }

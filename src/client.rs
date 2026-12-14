@@ -1,6 +1,7 @@
 //! Per-connection client handling: read loop, command dispatch and writer task.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -17,14 +18,17 @@ const READ_BUF: usize = 64 * 1024;
 
 pub async fn handle(server: Arc<Server>, stream: TcpStream, cid: u64) {
     let _ = stream.set_nodelay(true);
+    let addr = stream
+        .peer_addr()
+        .unwrap_or_else(|_| "0.0.0.0:0".parse::<SocketAddr>().unwrap());
     let (rd, wr) = stream.into_split();
     let mut reader = tokio::io::BufReader::new(rd);
     let (tx, rx) = mpsc::channel::<Bytes>(OUT_QUEUE);
 
     // The INFO line is sent immediately on connect, per protocol.
     let info = format!("INFO {}\r\n", server.info_json(cid));
-    server.register_client(cid, tx.clone());
-    if tx.send(Bytes::from(info)).await.is_err() {
+    let cs = server.register_client(cid, addr, tx.clone());
+    if cs.tx.send(Bytes::from(info)).await.is_err() {
         server.unregister_client(cid);
         return;
     }
@@ -74,10 +78,12 @@ pub async fn handle(server: Arc<Server>, stream: TcpStream, cid: u64) {
                     }
                     if let Some(old) = subs.remove(&sid) {
                         server.unsubscribe(&old.subject, cid, &sid);
+                        cs.num_subs.fetch_sub(1, Ordering::Relaxed);
                     }
                     let sub = Subscription::new(cid, sid.clone(), subject, queue);
                     match server.subscribe(sub.clone()) {
                         Ok(()) => {
+                            cs.num_subs.fetch_add(1, Ordering::Relaxed);
                             subs.insert(sid, sub);
                             send_ok(&tx, verbose);
                         }
@@ -87,6 +93,7 @@ pub async fn handle(server: Arc<Server>, stream: TcpStream, cid: u64) {
                 Command::Unsub { sid, max_msgs } => {
                     if let Some(sub) = subs.remove(&sid) {
                         server.unsubscribe(&sub.subject, cid, &sid);
+                        cs.num_subs.fetch_sub(1, Ordering::Relaxed);
                         if let Some(m) = max_msgs {
                             if m > 0 {
                                 // Re-register with an auto-unsubscribe limit
@@ -94,6 +101,7 @@ pub async fn handle(server: Arc<Server>, stream: TcpStream, cid: u64) {
                                 let mut ns = sub.clone();
                                 ns.max_msgs = Some(ns.delivered.load(Ordering::Relaxed) + m);
                                 if server.subscribe(ns.clone()).is_ok() {
+                                    cs.num_subs.fetch_add(1, Ordering::Relaxed);
                                     subs.insert(sid, ns);
                                 }
                             }
@@ -116,7 +124,7 @@ pub async fn handle(server: Arc<Server>, stream: TcpStream, cid: u64) {
                             continue;
                         }
                     }
-                    server.publish(&subject, reply.as_deref(), &payload);
+                    server.publish(cid, &subject, reply.as_deref(), &payload);
                     send_ok(&tx, verbose);
                 }
                 Command::Ping => {

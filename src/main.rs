@@ -1,6 +1,8 @@
 use anyhow::{bail, Context, Result};
 use rust_nats_server::opts::Options;
 use rust_nats_server::server::Server;
+use std::sync::Arc;
+use tokio::net::TcpListener;
 
 const HELP: &str = "\
 rust-nats-server — a Rust implementation of the NATS core protocol
@@ -11,6 +13,8 @@ USAGE:
 OPTIONS:
     -p, --port <PORT>           Port to listen on (default: 4222)
     -H, --host <HOST>           Host/address to bind (default: 0.0.0.0)
+    -m, --monitor <PORT>        Enable HTTP monitoring on PORT
+                                (/varz /connz /subsz /healthz)
         --max-payload <BYTES>   Maximum payload size (default: 1048576)
         --name <NAME>           Server name reported in INFO
     -h, --help                  Print this help message
@@ -32,6 +36,18 @@ async fn main() -> Result<()> {
 
     let opts = parse_args()?;
     let server = Server::new(opts);
+
+    if let Some(mport) = server.opts.monitor_port {
+        let addr = format!("{}:{}", server.opts.host, mport);
+        let listener = TcpListener::bind(&addr)
+            .await
+            .with_context(|| format!("failed to bind monitor address {}", addr))?;
+        let srv = Arc::clone(&server);
+        tokio::spawn(async move {
+            let _ = rust_nats_server::monitor::serve_http(srv, listener).await;
+        });
+    }
+
     server.run().await.context("server failed")
 }
 
@@ -54,6 +70,10 @@ fn parse_args() -> Result<Options> {
             }
             "-H" | "--host" => {
                 o.host = args.next().context("--host requires a value")?;
+            }
+            "-m" | "--monitor" => {
+                let v = args.next().context("--monitor requires a value")?;
+                o.monitor_port = Some(v.parse().context("invalid monitor port")?);
             }
             "--max-payload" => {
                 let v = args.next().context("--max-payload requires a value")?;

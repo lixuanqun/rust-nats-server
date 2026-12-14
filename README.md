@@ -43,11 +43,11 @@ python tests/compat/nats_py_compat.py   # terminal 2
 | Verbose / silent modes, `-ERR` handling | ✅ |
 | Slow consumer protection (bounded outbound queue) | ✅ |
 | Max payload enforcement | ✅ |
+| Monitoring (`/varz`, `/connz`, `/subsz`, `/healthz`) | ✅ |
 | Clustering (routes, full mesh) | ⬜ Phase 2 |
 | Gateways / Super Cluster | ⬜ Phase 2 |
 | Leaf nodes | ⬜ Phase 2 |
 | Auth: tokens / users / TLS / NKey / JWT accounts | ⬜ Phase 2 |
-| Monitoring (`/varz`, `/connz`, `/subsz`) | ⬜ Phase 2 |
 | JetStream (streams, consumers, KV, object store) | ⬜ Phase 3 |
 | MQTT protocol support | ⬜ Phase 3 |
 
@@ -76,8 +76,22 @@ client.publish("foo.bar", "hello".into()).await?;
 ```
 -p, --port <PORT>           Port to listen on (default: 4222)
 -H, --host <HOST>           Bind address (default: 0.0.0.0)
+-m, --monitor <PORT>        Enable HTTP monitoring on PORT
+                            (/varz /connz /subsz /healthz)
     --max-payload <BYTES>   Maximum payload size (default: 1048576)
     --name <NAME>           Server name reported in INFO
+```
+
+## Monitoring
+
+Start with `-m` to enable the HTTP monitoring endpoints (same paths as the Go server):
+
+```bash
+cargo run -- --port 4222 -m 8222
+curl localhost:8222/varz     # uptime, connections, subscriptions, in/out msgs+bytes
+curl localhost:8222/connz    # per-connection stats
+curl localhost:8222/subsz    # subscription summary
+curl localhost:8222/healthz  # liveness probe → "ok"
 ```
 
 ## Development
@@ -98,7 +112,8 @@ src/
 ├── proto.rs    incremental NATS protocol parser (state machine)
 ├── sublist.rs  subject tree: wildcards, queue groups, matching
 ├── server.rs   routing core: registry, publish fan-out, stats
-└── client.rs   per-connection read loop + writer task (tokio)
+├── client.rs   per-connection read loop + writer task (tokio)
+└── monitor.rs  hand-rolled HTTP server for /varz /connz /subsz /healthz
 ```
 
 Design notes:
@@ -109,7 +124,7 @@ Design notes:
 
 ## Roadmap
 
-1. **Phase 2**: route-based clustering, accounts/JWT security, TLS, monitoring endpoints — goal: join a mixed cluster with the Go `nats-server` as a route peer.
+1. **Phase 2**: route-based clustering, accounts/JWT security, TLS — goal: join a mixed cluster with the Go `nats-server` as a route peer.
 2. **Phase 3**: JetStream (WAL-based storage + Raft replicas via `openraft`), KV, object store.
 3. **Later**: MQTT support, leaf nodes, gateways.
 
