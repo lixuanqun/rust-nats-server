@@ -1,8 +1,34 @@
 # rust-nats-server
 
+[![CI](https://github.com/lixuanqun/rust-nats-server/actions/workflows/ci.yml/badge.svg)](https://github.com/lixuanqun/rust-nats-server/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+![Rust](https://img.shields.io/badge/rust-1.75%2B-orange.svg)
+[![NATS protocol](https://img.shields.io/badge/NATS%20protocol-v1-27aa57.svg)](https://github.com/nats-io/nats-protocol)
+
 A from-scratch **Rust implementation of the NATS core protocol server** — an experiment in rebuilding the [NATS](https://nats.io) messaging system's "smart client, dumb server" architecture with `tokio`, targeting zero-GC tail latency and a minimal footprint.
 
 > Not affiliated with Synadia or the NATS project. The goal is wire-level compatibility with the [NATS client protocol](https://github.com/nats-io/nats-protocol), so official NATS clients can connect unmodified.
+
+## Verified compatibility
+
+Official NATS clients connect **unmodified** and pass the full compatibility suite
+([`tests/compat/nats_py_compat.py`](tests/compat/nats_py_compat.py), run against a live server):
+
+```
+PASS  connect + INFO handshake
+PASS  wildcard '>' pubsub
+PASS  request/reply
+PASS  queue group: 10 msgs split 5/5 across 2 members
+PASS  unsubscribe stops delivery
+```
+
+Try it yourself:
+
+```bash
+cargo run -- --port 4222            # terminal 1
+pip install nats-py                 # once
+python tests/compat/nats_py_compat.py   # terminal 2
+```
 
 ## Status: Phase 1 — Core NATS ✅ (basic)
 
