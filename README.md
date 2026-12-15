@@ -76,7 +76,7 @@ with environment — treat these as a baseline, not a verdict.
 | Route wire-compat with Go `nats-server` (mixed clusters, HMSG headers, CI-verified) | ✅ |
 | Gateways / Super Cluster | ⬜ Later |
 | Leaf nodes | ⬜ Later |
-| Auth: NKey / JWT accounts | ⬜ Phase 2 |
+| Auth: JWT accounts (operator-signed, decentralized) | ⬜ Phase 2 |
 | TLS for client connections (`--tls-cert/--tls-key`, rustls/ring) | ✅ |
 | TLS for routes (`--cluster-tls-cert/--cluster-tls-key`, Go-interop verified) | ✅ |
 | JetStream: file-backed streams, pull consumers, replay, ack/nak | ✅ |
