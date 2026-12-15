@@ -29,8 +29,8 @@ pub async fn handle(server: Arc<Server>, stream: TcpStream, cid: u64) {
         .peer_addr()
         .unwrap_or_else(|_| "0.0.0.0:0".parse::<SocketAddr>().unwrap());
 
-    // Fresh per-connection challenge for NKey auth (like the Go server).
-    let nonce = if server.opts.nkeys.is_empty() {
+    // Fresh per-connection challenge for NKey/JWT auth (like the Go server).
+    let nonce = if server.opts.nkeys.is_empty() && server.opts.trusted_operators.is_empty() {
         None
     } else {
         Some(crate::nkeys::generate_nonce())
@@ -93,11 +93,14 @@ async fn run_session<S>(
     let mut buf = vec![0u8; READ_BUF];
     let auth_required = server.opts.auth_token.is_some()
         || !server.opts.users.is_empty()
-        || !server.opts.nkeys.is_empty();
+        || !server.opts.nkeys.is_empty()
+        || !server.opts.trusted_operators.is_empty();
     let mut authed = !auth_required;
     let mut closed = false;
     // Account this connection operates in; resolved during CONNECT auth.
     let mut account = crate::opts::GLOBAL_ACCOUNT.to_string();
+    // JWT user permissions (None = unrestricted); enforced on SUB/PUB.
+    let mut jwt_perms: Option<crate::jwt::JwtPermissions> = None;
 
     loop {
         let n = match reader.read(&mut buf).await {
@@ -125,6 +128,32 @@ async fn run_session<S>(
                         verbose = v.get("verbose").and_then(|b| b.as_bool()).unwrap_or(true);
                     }
                     if auth_required {
+                        // A CONNECT carrying a user JWT takes precedence
+                        // (NATS 2.0 decentralized auth); otherwise the
+                        // precedence mirrors the Go server: users > nkeys >
+                        // token.
+                        let jwt_token = v
+                            .as_ref()
+                            .and_then(|v| v.get("jwt"))
+                            .and_then(|s| s.as_str())
+                            .filter(|s| !s.is_empty());
+                        if let Some(tok) = jwt_token {
+                            match authenticate_jwt(&server, tok, v.as_ref(), nonce.as_deref()) {
+                                Ok((acct_name, perms)) => {
+                                    account = acct_name;
+                                    *cs.account.write().unwrap() = account.clone();
+                                    jwt_perms = Some(perms);
+                                }
+                                Err(e) => {
+                                    send_err(&tx, &e);
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                            authed = true;
+                            send_ok(&tx, verbose);
+                            continue;
+                        }
                         // Precedence mirrors the Go server: users > nkeys > token.
                         let authorized = if !server.opts.users.is_empty() {
                             let user = v
@@ -208,6 +237,17 @@ async fn run_session<S>(
                         send_err(&tx, "Invalid Subject");
                         continue;
                     }
+                    if let Some(p) = &jwt_perms {
+                        if !p.can_subscribe(&subject) {
+                            // Go closes the connection on a violation.
+                            send_err(
+                                &tx,
+                                &format!("Permissions Violation for Subscription to {:?}", subject),
+                            );
+                            closed = true;
+                            break;
+                        }
+                    }
                     if queue
                         .as_ref()
                         .is_some_and(|q| q.contains(char::is_whitespace))
@@ -263,6 +303,29 @@ async fn run_session<S>(
                             continue;
                         }
                     }
+                    if let Some(p) = &jwt_perms {
+                        if !p.can_publish(&subject) {
+                            send_err(
+                                &tx,
+                                &format!("Permissions Violation for Publish to {:?}", subject),
+                            );
+                            closed = true;
+                            break;
+                        }
+                        if let Some(r) = &reply {
+                            if !p.can_publish(r) {
+                                send_err(
+                                    &tx,
+                                    &format!(
+                                        "Permissions Violation for Publish with Reply of {:?}",
+                                        r
+                                    ),
+                                );
+                                closed = true;
+                                break;
+                            }
+                        }
+                    }
                     server.publish(cid, &account, &subject, reply.as_deref(), None, &payload);
                     send_ok(&tx, verbose);
                 }
@@ -280,6 +343,29 @@ async fn run_session<S>(
                         if !subject_is_valid(r) {
                             send_err(&tx, "Invalid Subject");
                             continue;
+                        }
+                    }
+                    if let Some(p) = &jwt_perms {
+                        if !p.can_publish(&subject) {
+                            send_err(
+                                &tx,
+                                &format!("Permissions Violation for Publish to {:?}", subject),
+                            );
+                            closed = true;
+                            break;
+                        }
+                        if let Some(r) = &reply {
+                            if !p.can_publish(r) {
+                                send_err(
+                                    &tx,
+                                    &format!(
+                                        "Permissions Violation for Publish with Reply of {:?}",
+                                        r
+                                    ),
+                                );
+                                closed = true;
+                                break;
+                            }
                         }
                     }
                     server.publish(
@@ -359,6 +445,55 @@ fn ct_eq(a: &str, b: &str) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+/// Authenticate a CONNECT carrying a user JWT (NATS 2.0 decentralized
+/// auth). Verifies the user -> account -> operator chain against the
+/// preloaded accounts, checks the INFO nonce signature with the user's
+/// nkey (bearer tokens are exempt, matching Go), and returns the account
+/// name to bind plus the user's pub/sub permissions.
+fn authenticate_jwt(
+    server: &Server,
+    token: &str,
+    connect: Option<&serde_json::Value>,
+    nonce: Option<&str>,
+) -> Result<(String, crate::jwt::JwtPermissions), String> {
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let d = crate::jwt::DecodedJwt::decode(token)
+        .map_err(|e| format!("Authorization Violation: {}", e))?;
+    // Resolve the issuing account, then look it up among the preloaded,
+    // operator-verified accounts.
+    let acct_key = crate::jwt::resolve_account_key(&d)
+        .ok_or("Authorization Violation: cannot resolve account from JWT")?;
+    let acct = {
+        let accounts = server.jwt_accounts.read().unwrap();
+        accounts.get(&acct_key).cloned()
+    };
+    let Some(acct) = acct else {
+        return Err("Account Not Found".into());
+    };
+    // Full chain verification: self-signature, issuer relationship, times,
+    // permissions extraction.
+    let user = crate::jwt::verify_user(&d, &acct, now_unix)
+        .map_err(|e| format!("Authorization Violation: {}", e))?;
+    // Nonce challenge-response with the user's nkey.
+    if !user.bearer {
+        let sig_b64 = connect
+            .and_then(|v| v.get("sig"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("");
+        let (_, pk) = crate::nkeys::decode_pubkey_any(&user.public_key)
+            .map_err(|_| "Authorization Violation: bad user key".to_string())?;
+        let sig = crate::nkeys::decode_sig(sig_b64)
+            .map_err(|_| "Authorization Violation: bad signature encoding".to_string())?;
+        if !crate::nkeys::verify_sig(&pk, nonce.unwrap_or("").as_bytes(), &sig) {
+            return Err("Authorization Violation".into());
+        }
+    }
+    Ok((acct.name.clone(), user.permissions))
 }
 
 fn send_err(tx: &mpsc::Sender<Bytes>, msg: &str) {

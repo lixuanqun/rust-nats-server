@@ -23,6 +23,12 @@ OPTIONS:
         --nkey <PUBKEY>         Allow a user NKey (U..., repeatable);
                                 clients sign the INFO nonce (Ed25519
                                 challenge-response)
+        --trusted <KEY|FILE>    Trusted operator public key (O...) or file
+                                holding it / an operator JWT (repeatable);
+                                enables JWT-based accounts
+        --account-jwt <F|DIR>   Account JWT file (or directory of *.jwt) to
+                                preload, verified against --trusted
+                                (repeatable)
     -c, --cluster-port <PORT>   Accept route connections on PORT
         --cluster-name <NAME>   Cluster name (default: rust-nats-cluster)
         --route <URL>           Remote route to dial, e.g. nats://host:6222
@@ -157,6 +163,14 @@ fn parse_args() -> Result<Options> {
                 }
                 o.nkeys.push(v);
             }
+            "--trusted" => {
+                let v = args.next().context("--trusted requires a value")?;
+                o.trusted_operators.push(resolve_operator_key(&v)?);
+            }
+            "--account-jwt" => {
+                let v = args.next().context("--account-jwt requires a value")?;
+                o.account_jwt_paths.push(v);
+            }
             "-c" | "--cluster-port" => {
                 let v = args.next().context("--cluster-port requires a value")?;
                 o.cluster_port = Some(v.parse().context("invalid cluster port")?);
@@ -206,4 +220,39 @@ fn parse_args() -> Result<Options> {
         }
     }
     Ok(o)
+}
+
+/// Resolve a `--trusted` value to an operator public key ("O..."):
+/// an inline key, a file containing one, or an operator JWT (verified
+/// self-signature, like Go's --trusted accepting a JWT).
+fn resolve_operator_key(spec: &str) -> Result<String> {
+    use rust_nats_server::jwt::DecodedJwt;
+    let s = spec.trim();
+    if s.starts_with('O') && !s.contains('.') {
+        return Ok(s.to_string());
+    }
+    // File: either a bare public key or an operator JWT.
+    let content =
+        std::fs::read_to_string(s).with_context(|| format!("cannot read --trusted file {}", s))?;
+    let content = content.trim();
+    if content.contains('.') {
+        let d = DecodedJwt::decode(content)
+            .map_err(anyhow::Error::msg)
+            .context("invalid operator JWT")?;
+        if d.nats_type() != Some("operator") {
+            bail!("--trusted JWT is not an operator claim");
+        }
+        let sub = d.sub().context("operator JWT has no subject")?.to_string();
+        d.verify_sig(&sub)
+            .map_err(anyhow::Error::msg)
+            .context("operator JWT signature is invalid")?;
+        Ok(sub)
+    } else if content.starts_with('O') {
+        Ok(content.to_string())
+    } else {
+        bail!(
+            "--trusted file {} contains neither an O... key nor a JWT",
+            s
+        );
+    }
 }

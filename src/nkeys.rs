@@ -16,6 +16,10 @@ use base64::Engine;
 
 /// Prefix byte for user public keys (base32-encodes to 'U').
 pub const USER_PREFIX: u8 = 20 << 3;
+/// Prefix byte for account public keys (base32-encodes to 'A').
+pub const ACCOUNT_PREFIX: u8 = 0;
+/// Prefix byte for operator public keys (base32-encodes to 'O').
+pub const OPERATOR_PREFIX: u8 = 14 << 3;
 /// Raw nonce length; base64 RawURL of this is 15 chars.
 pub const NONCE_RAW_LEN: usize = 11;
 
@@ -37,7 +41,8 @@ pub fn crc16(data: &[u8]) -> u16 {
     crc
 }
 
-fn base32_decode(input: &str) -> Result<Vec<u8>, String> {
+/// Decode an unpadded base32 (RFC 4648 standard alphabet) strkey body.
+pub fn base32_decode(input: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::with_capacity(input.len() * 5 / 8);
     let mut buffer: u64 = 0;
     let mut bits: u32 = 0;
@@ -94,6 +99,22 @@ pub fn decode_user_pubkey(s: &str) -> Result<[u8; 32], String> {
     let mut out = [0u8; 32];
     out.copy_from_slice(&raw[1..33]);
     Ok(out)
+}
+
+/// Decode any public-key strkey ('O'/'A'/'U'/...) into its prefix byte and
+/// raw 32 bytes. Used by JWT chain verification.
+pub fn decode_pubkey_any(s: &str) -> Result<(u8, [u8; 32]), String> {
+    let raw = base32_decode(s)?;
+    if raw.len() != 35 {
+        return Err(format!("invalid nkey length: {}", raw.len()));
+    }
+    let expected = u16::from_le_bytes([raw[33], raw[34]]);
+    if crc16(&raw[..33]) != expected {
+        return Err("invalid nkey checksum".into());
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&raw[1..33]);
+    Ok((raw[0], out))
 }
 
 /// Encode raw 32 public key bytes as a user strkey ("U...").

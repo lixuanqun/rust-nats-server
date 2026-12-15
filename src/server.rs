@@ -54,6 +54,9 @@ pub struct Server {
     pub route_tls_connector: Option<tokio_rustls::TlsConnector>,
     /// JetStream subsystem (None = disabled).
     pub js: Option<Arc<crate::jetstream::JetStream>>,
+    /// Preloaded JWT accounts keyed by account public key (decentralized
+    /// auth via --trusted/--account-jwt). Empty in static-auth modes.
+    pub jwt_accounts: RwLock<HashMap<String, Arc<crate::jwt::JwtAccount>>>,
     /// Per-account subject trees: account name -> sublist. Accounts are
     /// fully isolated subject namespaces (a publish in one account never
     /// matches subscriptions in another).
@@ -88,6 +91,7 @@ impl Server {
             .unwrap_or(0);
         let tls_acceptor = build_tls_acceptor(&opts);
         let (route_tls_acceptor, route_tls_connector) = build_route_tls(&opts);
+        let jwt_accounts = load_jwt_accounts(&opts);
         // JetStream fails fast on invalid storage configuration.
         let js = if opts.jetstream {
             let dir = std::path::PathBuf::from(&opts.store_dir);
@@ -110,6 +114,7 @@ impl Server {
             route_tls_acceptor,
             route_tls_connector,
             js,
+            jwt_accounts,
             subs: RwLock::new(HashMap::new()),
             clients: RwLock::new(HashMap::new()),
             local_subs: RwLock::new(HashMap::new()),
@@ -170,7 +175,8 @@ impl Server {
             "client_id": cid,
             "auth_required": self.opts.auth_token.is_some()
                 || !self.opts.users.is_empty()
-                || !self.opts.nkeys.is_empty(),
+                || !self.opts.nkeys.is_empty()
+                || !self.opts.trusted_operators.is_empty(),
             "tls_required": self.tls_acceptor.is_some(),
             "headers": true,
         });
@@ -785,6 +791,65 @@ fn fmt_uptime(d: Duration) -> String {
     } else {
         format!("{}s", sec)
     }
+}
+
+/// Load and verify preloaded account JWTs (`--account-jwt` files or
+/// directories of `*.jwt`) against the trusted operator keys. Fails fast
+/// at startup on any invalid token, matching Go's preload resolver.
+fn load_jwt_accounts(opts: &Options) -> RwLock<HashMap<String, Arc<crate::jwt::JwtAccount>>> {
+    let mut map = HashMap::new();
+    if !opts.account_jwt_paths.is_empty() && opts.trusted_operators.is_empty() {
+        panic!("--account-jwt requires at least one --trusted operator key");
+    }
+    if opts.trusted_operators.is_empty() {
+        return RwLock::new(map);
+    }
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    for path in &opts.account_jwt_paths {
+        let p = std::path::Path::new(path);
+        let is_dir = p.is_dir();
+        let files: Vec<std::path::PathBuf> = if is_dir {
+            let mut v: Vec<std::path::PathBuf> = std::fs::read_dir(p)
+                .unwrap_or_else(|e| panic!("cannot read account jwt dir {}: {}", path, e))
+                .flatten()
+                .map(|e| e.path())
+                .filter(|f| f.extension().is_some_and(|x| x == "jwt"))
+                .collect();
+            v.sort();
+            v
+        } else {
+            vec![p.to_path_buf()]
+        };
+        for f in files {
+            let token = std::fs::read_to_string(&f)
+                .unwrap_or_else(|e| panic!("cannot read account jwt {}: {}", f.display(), e));
+            // Directory scans may contain operator/user tokens alongside
+            // account tokens: skip anything that is not an account claim.
+            if is_dir {
+                if let Ok(d) = crate::jwt::DecodedJwt::decode(&token) {
+                    if d.nats_type() != Some("account") {
+                        tracing::debug!(file = %f.display(), "skipping non-account JWT");
+                        continue;
+                    }
+                }
+            }
+            match crate::jwt::decode_account(&token, &opts.trusted_operators, now_unix) {
+                Ok(acct) => {
+                    tracing::info!(
+                        account = %acct.name,
+                        key = %acct.public_key,
+                        "loaded JWT account"
+                    );
+                    map.insert(acct.public_key.clone(), acct);
+                }
+                Err(e) => panic!("invalid account JWT {}: {}", f.display(), e),
+            }
+        }
+    }
+    RwLock::new(map)
 }
 
 /// Build the client TLS acceptor from PEM cert/key paths, if configured.

@@ -52,6 +52,14 @@ pub struct Options {
     /// a matching `nkey` + `sig` (Ed25519 signature of the nonce).
     /// Checked after `users`, before `auth_token`.
     pub nkeys: Vec<String>,
+    /// Trusted operator public keys ("O...") for JWT-based accounts. When
+    /// non-empty, CONNECT may carry a `jwt` (user claims) + `sig`; the
+    /// user->account->operator chain is verified and the connection is
+    /// bound to the resolved account with the claims' permissions.
+    pub trusted_operators: Vec<String>,
+    /// Account JWT files (or directories of *.jwt) to preload; each is
+    /// verified against `trusted_operators` at startup.
+    pub account_jwt_paths: Vec<String>,
     /// PEM certificate chain file. When set (with `tls_key`), client
     /// connections are upgraded to TLS after the initial plaintext INFO.
     pub tls_cert: Option<String>,
@@ -94,6 +102,8 @@ impl Default for Options {
             auth_token: None,
             users: Vec::new(),
             nkeys: Vec::new(),
+            trusted_operators: Vec::new(),
+            account_jwt_paths: Vec::new(),
             tls_cert: None,
             tls_key: None,
             jetstream: false,

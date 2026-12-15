@@ -65,3 +65,15 @@ jobs:
           python tests/compat/nats_py_jetstream.py 4222
           python tests/compat/nats_py_kv.py 4222
           python tests/compat/nats_py_objectstore.py 4222
+      - name: Run nats-py JWT accounts compatibility
+        run: |
+          ./target/debug/rust-nats-server -p 4223 \
+            --trusted tests/compat/jwt-fixtures/operator.pub \
+            --account-jwt tests/compat/jwt-fixtures &
+          SRV=$!
+          trap 'kill $SRV 2>/dev/null || true' EXIT
+          for _ in $(seq 1 50); do
+            python -c "import socket,sys; s=socket.socket(); s.settimeout(0.2); sys.exit(0 if s.connect_ex(('127.0.0.1',4223))==0 else 1)" && break
+            sleep 0.2
+          done
+          python tests/compat/nats_py_jwt.py 4223
