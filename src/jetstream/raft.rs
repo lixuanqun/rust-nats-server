@@ -35,14 +35,16 @@ use openraft::errors::{RPCError, RaftError, ReplicationClosed, StreamingError, U
 use openraft::network::v2::RaftNetworkV2;
 use openraft::network::{RPCOption, RaftNetworkFactory};
 use openraft::raft::{
-    AppendEntriesRequest, AppendResult, SnapshotResponse, TransferLeaderRequest,
-    TransferLeaderResponse, VoteRequest, VoteResponse,
+    AppendEntriesRequest, AppendError, AppendResult, ConflictHint, SnapshotResponse,
+    TransferLeaderRequest, TransferLeaderResponse, VoteRequest, VoteResponse,
 };
 use openraft::storage::{
     EntryResponder, IOFlushed, RaftLogReader, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine,
 };
 use openraft::{BasicNode, EntryPayload, LogState, OptionalSend, RaftTypeConfig};
 use serde::{Deserialize, Serialize};
+
+use crate::server::Server;
 
 // ---------------------------------------------------------------------------
 // Type configuration
@@ -555,6 +557,38 @@ pub async fn spawn_mem_cluster(n: u64) -> (RaftRegistry, Vec<RaftNode>) {
     (registry, nodes)
 }
 
+/// Spawn one raft node whose RPCs travel over the server's NATS fabric
+/// (routes/leaves). The caller registers it with [`register_raft_node`]
+/// so inbound RPC subjects are advertised and dispatched.
+pub async fn spawn_raft_node(
+    server: Arc<Server>,
+    group: String,
+    node_id: NodeId,
+    config: openraft::Config,
+) -> RaftNode {
+    let config = Arc::new(config.validate().unwrap());
+    let sm = StateMachineStore::<JsTypeConfig>::default();
+    let network = NatsNetworkFactory {
+        server,
+        group,
+        node_id,
+    };
+    let raft = openraft::Raft::new(
+        node_id,
+        config,
+        network,
+        LogStore::<JsTypeConfig>::default(),
+        sm.clone(),
+    )
+    .await
+    .expect("raft node construction");
+    RaftNode {
+        id: node_id,
+        raft,
+        sm,
+    }
+}
+
 /// Initialize a single-group membership (all voters known up front).
 pub async fn init_membership(
     raft: &JsRaft,
@@ -625,6 +659,348 @@ async fn wait_leader_inner_ref(
         if tokio::time::Instant::now() >= deadline {
             return None;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NATS-subject transport (Phase B2a)
+//
+// Raft RPCs ride the existing cluster fabric as internal messages:
+//   request:  $RNS.RAFT.<group>.<node>.req   (reply-to = resp subject)
+//   response: $RNS.RAFT.<group>.<node>.resp.<corr>
+// Each registered raft node advertises both subjects as cluster interest
+// (RS+ to routes, LS+ to leaves), so requests/responses route through the
+// normal path and are intercepted at every ingress. Same-node RPCs take a
+// local shortcut but still round-trip through serde so both paths stay
+// wire-identical.
+// ---------------------------------------------------------------------------
+
+/// Internal subject prefix for all raft transport traffic. Never captured
+/// by streams, never forwarded across gateways.
+pub const RAFT_PREFIX: &str = "$RNS.RAFT.";
+
+/// `AppendResult` does not implement serde (openraft leaves the wire format
+/// to the application), so replies travel in this serializable form — the
+/// openraft examples' `AppendReply` verbatim: it preserves the accepted log
+/// id and the conflict hint so the leader's backoff/binary-search behavior
+/// is identical to the in-process transport.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(bound = "")]
+pub enum AppendReply<C>
+where
+    C: RaftTypeConfig,
+{
+    /// The follower accepted the entries up to this log id.
+    Accepted(Option<LogIdOf<C>>),
+    /// The follower's log does not hold the request's `prev_log_id`.
+    Conflict {
+        log_id: LogIdOf<C>,
+        hint: Option<Vec<LogIdOf<C>>>,
+    },
+    /// The follower has a higher vote than the leader.
+    HigherVote(VoteOf<C>),
+}
+
+impl<C> From<AppendResult<C>> for AppendReply<C>
+where
+    C: RaftTypeConfig,
+{
+    fn from(result: AppendResult<C>) -> Self {
+        match result {
+            Ok(log_id) => AppendReply::Accepted(log_id),
+            Err(AppendError::Conflict { log_id, hint }) => AppendReply::Conflict {
+                log_id,
+                hint: hint.map(|hint| hint.log_ids),
+            },
+            Err(AppendError::HigherVote(vote)) => AppendReply::HigherVote(vote),
+        }
+    }
+}
+
+impl<C> From<AppendReply<C>> for AppendResult<C>
+where
+    C: RaftTypeConfig,
+{
+    fn from(reply: AppendReply<C>) -> Self {
+        match reply {
+            AppendReply::Accepted(log_id) => Ok(log_id),
+            AppendReply::Conflict { log_id, hint } => Err(AppendError::Conflict {
+                log_id,
+                hint: hint.map(ConflictHint::new),
+            }),
+            AppendReply::HigherVote(vote) => Err(AppendError::HigherVote(vote)),
+        }
+    }
+}
+
+pub fn raft_req_subject(group: &str, node: NodeId) -> String {
+    format!("{}{}.{}.req", RAFT_PREFIX, group, node)
+}
+
+pub fn raft_resp_wildcard(group: &str, node: NodeId) -> String {
+    format!("{}{}.{}.resp.>", RAFT_PREFIX, group, node)
+}
+
+pub fn raft_resp_subject(group: &str, node: NodeId, corr: u64) -> String {
+    format!("{}{}.{}.resp.{}", RAFT_PREFIX, group, node, corr)
+}
+
+/// A local raft node that can receive dispatched RPCs. Server-side
+/// interception stays transport-agnostic through this trait (keeps
+/// openraft generics out of server.rs).
+pub trait RaftEndpoint: Send + Sync {
+    /// Handle one inbound RPC envelope; the implementation must arrange
+    /// for the response bytes to reach `reply` (via
+    /// `Server::route_raft_reply`) when present.
+    fn dispatch(&self, reply: Option<String>, payload: Vec<u8>);
+}
+
+/// Endpoint bridging NATS-subject RPCs to a local openraft instance.
+pub struct JsRaftEndpoint {
+    raft: JsRaft,
+    server: std::sync::Weak<Server>,
+}
+
+impl RaftEndpoint for JsRaftEndpoint {
+    fn dispatch(&self, reply: Option<String>, payload: Vec<u8>) {
+        let Some(server) = self.server.upgrade() else {
+            return;
+        };
+        let raft = self.raft.clone();
+        tokio::spawn(async move {
+            let resp = handle_rpc_envelope(&raft, &payload).await;
+            if let (Some(reply), Some(resp)) = (reply, resp) {
+                server.route_raft_reply(&reply, &resp);
+            }
+        });
+    }
+}
+
+/// Decode one RPC envelope, invoke the local raft instance, and encode the
+/// response. Snapshot RPCs travel as (vote, meta, bytes) — the Snapshot
+/// struct itself is not serde (the openraft HTTP example does the same).
+async fn handle_rpc_envelope(raft: &JsRaft, payload: &[u8]) -> Option<Vec<u8>> {
+    let env = serde_json::from_slice::<serde_json::Value>(payload).ok()?;
+    let kind = env.get("kind").and_then(|k| k.as_str())?;
+    let p = env.get("payload").cloned()?;
+    match kind {
+        "append_entries" => {
+            let rpc: AppendEntriesRequest<JsTypeConfig> = serde_json::from_value(p).ok()?;
+            // AppendResult isn't serde; travel as AppendReply.
+            let wire = raft.append_entries(rpc).await.map(AppendReply::from);
+            serde_json::to_vec(&wire).ok()
+        }
+        "vote" => {
+            let rpc: VoteRequest<JsTypeConfig> = serde_json::from_value(p).ok()?;
+            serde_json::to_vec(&raft.vote(rpc).await).ok()
+        }
+        "pre_vote" => {
+            let rpc: VoteRequest<JsTypeConfig> = serde_json::from_value(p).ok()?;
+            serde_json::to_vec(&raft.pre_vote(rpc).await).ok()
+        }
+        "transfer_leader" => {
+            let rpc: TransferLeaderRequest<JsTypeConfig> = serde_json::from_value(p).ok()?;
+            serde_json::to_vec(&raft.handle_transfer_leader(rpc).await).ok()
+        }
+        "snapshot" => {
+            let vote: VoteOf<JsTypeConfig> = serde_json::from_value(p.get("vote")?.clone()).ok()?;
+            let meta: SnapshotMetaOf<JsTypeConfig> =
+                serde_json::from_value(p.get("meta")?.clone()).ok()?;
+            let data: Vec<u8> = serde_json::from_value(p.get("data")?.clone()).ok()?;
+            let snap = SnapshotOf::<JsTypeConfig, Cursor<Vec<u8>>> {
+                meta,
+                snapshot: Cursor::new(data),
+            };
+            let r: Result<SnapshotResponse<JsTypeConfig>, RaftError<JsTypeConfig>> = raft
+                .install_full_snapshot(vote, snap)
+                .await
+                .map_err(RaftError::Fatal);
+            serde_json::to_vec(&r).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Register a raft node on this server: installs the dispatch endpoint and
+/// advertises its request/response subjects as cluster interest.
+pub fn register_raft_node(
+    server: &Arc<Server>,
+    group: &str,
+    node_id: NodeId,
+    raft: JsRaft,
+) -> Arc<JsRaftEndpoint> {
+    let ep = Arc::new(JsRaftEndpoint {
+        raft,
+        server: Arc::downgrade(server),
+    });
+    server.register_raft_endpoint(group, node_id, Arc::clone(&ep) as Arc<dyn RaftEndpoint>);
+    ep
+}
+
+/// Network factory routing raft RPCs over the server's NATS fabric.
+#[derive(Clone)]
+pub struct NatsNetworkFactory {
+    pub server: Arc<Server>,
+    pub group: String,
+    pub node_id: NodeId,
+}
+
+impl RaftNetworkFactory<JsTypeConfig> for NatsNetworkFactory {
+    type Network = NatsNetwork;
+
+    async fn new_client(&mut self, target: NodeId, _node: &BasicNode) -> Self::Network {
+        NatsNetwork {
+            server: self.server.clone(),
+            group: self.group.clone(),
+            from: self.node_id,
+            target,
+        }
+    }
+}
+
+pub struct NatsNetwork {
+    server: Arc<Server>,
+    group: String,
+    from: NodeId,
+    target: NodeId,
+}
+
+/// PROCESS-WIDE correlation counter. openraft creates a fresh network
+/// client per replication stream, so a per-client counter would repeat
+/// correlation ids across concurrent RPCs of the same node — reply
+/// subjects would collide and responses cross (observed as openraft
+/// debug_asserts firing during leader failover). A global counter makes
+/// every reply subject unique for the process lifetime.
+static CORR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl NatsNetwork {
+    fn next_reply(&self) -> String {
+        let corr = CORR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        raft_resp_subject(&self.group, self.from, corr)
+    }
+
+    /// Send one RPC envelope and await the correlated response.
+    async fn request<Req, Resp>(
+        &self,
+        kind: &str,
+        req: &Req,
+        option: &RPCOption,
+    ) -> Result<Resp, RPCError<JsTypeConfig>>
+    where
+        Req: Serialize,
+        Resp: serde::de::DeserializeOwned,
+    {
+        let reply = self.next_reply();
+        let env = serde_json::json!({ "kind": kind, "payload": req });
+        let bytes =
+            serde_json::to_vec(&env).map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))?;
+
+        let (tx, rx) = tokio::sync::oneshot::channel::<Vec<u8>>();
+        self.server.register_raft_pending(&reply, tx);
+
+        // Local shortcut when the target lives on this server; otherwise
+        // route over the fabric (peers advertise the req subject).
+        if let Some(ep) = self.server.local_raft_endpoint(&self.group, self.target) {
+            ep.dispatch(Some(reply.clone()), bytes);
+        } else {
+            let req_subj = raft_req_subject(&self.group, self.target);
+            self.server.deliver_internal(
+                crate::opts::GLOBAL_ACCOUNT,
+                &req_subj,
+                Some(&reply),
+                None,
+                &bytes,
+            );
+        }
+
+        let ttl = option.soft_ttl().max(std::time::Duration::from_millis(50));
+        match tokio::time::timeout(ttl, rx).await {
+            Ok(Ok(resp_bytes)) => serde_json::from_slice(&resp_bytes)
+                .map_err(|e| RPCError::Network(openraft::errors::NetworkError::new(&e))),
+            Ok(Err(_)) => Err(RPCError::Unreachable(Unreachable::from_string(
+                "raft rpc response channel closed",
+            ))),
+            Err(_) => {
+                self.server.remove_raft_pending(&reply);
+                Err(RPCError::Unreachable(Unreachable::from_string(format!(
+                    "raft rpc {} to node {} timed out",
+                    kind, self.target
+                ))))
+            }
+        }
+    }
+}
+
+impl RaftNetworkV2<JsTypeConfig> for NatsNetwork {
+    type SnapshotData = Cursor<Vec<u8>>;
+
+    async fn append_entries(
+        &mut self,
+        rpc: AppendEntriesRequest<JsTypeConfig>,
+        option: RPCOption,
+    ) -> Result<AppendResult<JsTypeConfig>, RPCError<JsTypeConfig>> {
+        let resp: Result<AppendReply<JsTypeConfig>, RaftError<JsTypeConfig>> =
+            self.request("append_entries", &rpc, &option).await?;
+        match resp {
+            Ok(reply) => Ok(reply.into()),
+            Err(e) => Err(RPCError::Unreachable(Unreachable::new(&e))),
+        }
+    }
+
+    async fn vote(
+        &mut self,
+        rpc: VoteRequest<JsTypeConfig>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<JsTypeConfig>, RPCError<JsTypeConfig>> {
+        let resp: Result<VoteResponse<JsTypeConfig>, RaftError<JsTypeConfig>> =
+            self.request("vote", &rpc, &option).await?;
+        resp.map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))
+    }
+
+    async fn pre_vote(
+        &mut self,
+        rpc: VoteRequest<JsTypeConfig>,
+        option: RPCOption,
+    ) -> Result<VoteResponse<JsTypeConfig>, RPCError<JsTypeConfig>> {
+        let resp: Result<VoteResponse<JsTypeConfig>, RaftError<JsTypeConfig>> =
+            self.request("pre_vote", &rpc, &option).await?;
+        resp.map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))
+    }
+
+    async fn full_snapshot(
+        &mut self,
+        vote: VoteOf<JsTypeConfig>,
+        snapshot: SnapshotOf<JsTypeConfig, Self::SnapshotData>,
+        cancel: impl std::future::Future<Output = ReplicationClosed> + OptionalSend + 'static,
+        option: RPCOption,
+    ) -> Result<SnapshotResponse<JsTypeConfig>, StreamingError<JsTypeConfig>> {
+        // Snapshot travels as (vote, meta, bytes) — the Snapshot struct
+        // itself is not serde (same encoding as the openraft HTTP example).
+        let req = serde_json::json!({
+            "vote": vote,
+            "meta": snapshot.meta,
+            "data": snapshot.snapshot.into_inner(),
+        });
+        tokio::pin!(cancel);
+        let fut = async {
+            let resp: Result<SnapshotResponse<JsTypeConfig>, RaftError<JsTypeConfig>> =
+                self.request("snapshot", &req, &option).await?;
+            resp.map_err(|e| StreamingError::Unreachable(Unreachable::new(&e)))
+        };
+        tokio::select! {
+            closed = &mut cancel => Err(StreamingError::Closed(closed)),
+            res = fut => res,
+        }
+    }
+
+    async fn transfer_leader(
+        &mut self,
+        rpc: TransferLeaderRequest<JsTypeConfig>,
+        option: RPCOption,
+    ) -> Result<TransferLeaderResponse<JsTypeConfig>, RPCError<JsTypeConfig>> {
+        let resp: Result<TransferLeaderResponse<JsTypeConfig>, RaftError<JsTypeConfig>> =
+            self.request("transfer_leader", &rpc, &option).await?;
+        resp.map_err(|e| RPCError::Unreachable(Unreachable::new(&e)))
     }
 }
 

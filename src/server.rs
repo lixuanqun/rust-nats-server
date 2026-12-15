@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
@@ -92,6 +92,11 @@ pub struct Server {
     /// Inbound gateway connections by connection id: the remote cluster
     /// sends messages through these; we advertise our interest on them.
     gateways_in: RwLock<HashMap<u64, Arc<Gateway>>>,
+    /// Local raft endpoints keyed `<group>\x00<node_id>` — targets of
+    /// `$RNS.RAFT.*.req` dispatch (see jetstream::raft).
+    raft_endpoints: RwLock<HashMap<String, Arc<dyn crate::jetstream::raft::RaftEndpoint>>>,
+    /// Pending raft RPC responses keyed by reply subject.
+    raft_pending: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Vec<u8>>>>,
     next_client_id: AtomicU64,
     next_route_id: AtomicU64,
     next_leaf_id: AtomicU64,
@@ -184,6 +189,8 @@ impl Server {
             leaves: RwLock::new(HashMap::new()),
             gateways_out: RwLock::new(HashMap::new()),
             gateways_in: RwLock::new(HashMap::new()),
+            raft_endpoints: RwLock::new(HashMap::new()),
+            raft_pending: Mutex::new(HashMap::new()),
             next_client_id: AtomicU64::new(1),
             next_route_id: AtomicU64::new(1),
             next_leaf_id: AtomicU64::new(1),
@@ -330,6 +337,113 @@ impl Server {
     /// Do we already have an outbound gateway to the named cluster?
     pub fn has_outbound_gateway(&self, name: &str) -> bool {
         self.gateways_out.read().unwrap().contains_key(name)
+    }
+
+    // ---- raft transport (see jetstream::raft) ----
+
+    /// Register a local raft endpoint and advertise its RPC subjects as
+    /// cluster interest so peers route requests (and our own responses
+    /// route back) through the normal fabric.
+    pub fn register_raft_endpoint(
+        &self,
+        group: &str,
+        node_id: u64,
+        ep: Arc<dyn crate::jetstream::raft::RaftEndpoint>,
+    ) {
+        use crate::jetstream::raft::{raft_req_subject, raft_resp_wildcard};
+        let key = format!("{}\u{0}{}", group, node_id);
+        self.raft_endpoints.write().unwrap().insert(key, ep);
+        self.update_cluster_interest(
+            GLOBAL_ACCOUNT,
+            &raft_req_subject(group, node_id),
+            None,
+            1,
+            None,
+        );
+        self.update_cluster_interest(
+            GLOBAL_ACCOUNT,
+            &raft_resp_wildcard(group, node_id),
+            None,
+            1,
+            None,
+        );
+    }
+
+    /// Remove a local raft endpoint and withdraw its advertised interest.
+    pub fn unregister_raft_endpoint(&self, group: &str, node_id: u64) {
+        use crate::jetstream::raft::{raft_req_subject, raft_resp_wildcard};
+        let key = format!("{}\u{0}{}", group, node_id);
+        self.raft_endpoints.write().unwrap().remove(&key);
+        self.update_cluster_interest(
+            GLOBAL_ACCOUNT,
+            &raft_req_subject(group, node_id),
+            None,
+            -1,
+            None,
+        );
+        self.update_cluster_interest(
+            GLOBAL_ACCOUNT,
+            &raft_resp_wildcard(group, node_id),
+            None,
+            -1,
+            None,
+        );
+    }
+
+    /// The local endpoint for (group, node), when this server hosts it.
+    pub fn local_raft_endpoint(
+        &self,
+        group: &str,
+        node_id: u64,
+    ) -> Option<Arc<dyn crate::jetstream::raft::RaftEndpoint>> {
+        let key = format!("{}\u{0}{}", group, node_id);
+        self.raft_endpoints.read().unwrap().get(&key).cloned()
+    }
+
+    /// Track an outstanding raft RPC by its reply subject.
+    pub fn register_raft_pending(&self, reply: &str, tx: tokio::sync::oneshot::Sender<Vec<u8>>) {
+        self.raft_pending
+            .lock()
+            .unwrap()
+            .insert(reply.to_string(), tx);
+    }
+
+    /// Drop a pending raft RPC (timeout path).
+    pub fn remove_raft_pending(&self, reply: &str) {
+        self.raft_pending.lock().unwrap().remove(reply);
+    }
+
+    /// Deliver a raft RPC response: locally when the requester is on this
+    /// server, otherwise routed back through the fabric (the requester
+    /// advertised its resp-subject interest).
+    pub fn route_raft_reply(&self, subject: &str, payload: &[u8]) {
+        if let Some(tx) = self.raft_pending.lock().unwrap().remove(subject) {
+            let _ = tx.send(payload.to_vec());
+            return;
+        }
+        self.deliver_internal(GLOBAL_ACCOUNT, subject, None, None, payload);
+    }
+
+    /// Ingress handler for `$RNS.RAFT.*` subjects: responses complete the
+    /// correlated pending RPC; requests dispatch to the local endpoint.
+    fn handle_raft_subject(&self, subject: &str, reply: Option<&str>, payload: &[u8]) {
+        // Response to one of our outstanding RPCs?
+        if let Some(tx) = self.raft_pending.lock().unwrap().remove(subject) {
+            let _ = tx.send(payload.to_vec());
+            return;
+        }
+        // Otherwise a request: $RNS.RAFT.<group>.<node>.req
+        let rest = &subject[crate::jetstream::raft::RAFT_PREFIX.len()..];
+        let mut parts = rest.split('.');
+        let (Some(group), Some(node)) = (parts.next(), parts.next()) else {
+            return;
+        };
+        let Ok(node_id) = node.parse::<u64>() else {
+            return;
+        };
+        if let Some(ep) = self.local_raft_endpoint(group, node_id) {
+            ep.dispatch(reply.map(|r| r.to_string()), payload.to_vec());
+        }
     }
 
     pub fn register_leaf(&self, leaf: Arc<Leaf>) {
@@ -645,6 +759,10 @@ impl Server {
 
         // JetStream interception: API requests and acks are internal.
         // v0: JetStream lives in the global account only.
+        if subject.starts_with(crate::jetstream::raft::RAFT_PREFIX) {
+            self.handle_raft_subject(subject, reply, payload);
+            return 0;
+        }
         if let Some(js) = &self.js {
             if subject.starts_with("$JS.API.") {
                 js.handle_api(self, account, subject, reply, payload);
@@ -941,6 +1059,11 @@ impl Server {
             }
             return;
         }
+        // Raft transport RPCs routed from a peer node.
+        if subject.starts_with(crate::jetstream::raft::RAFT_PREFIX) {
+            self.handle_raft_subject(subject, reply, payload);
+            return;
+        }
         // Cluster metadata sync from a peer (idempotent, never re-broadcast).
         if subject == crate::jetstream::CTL_SUBJECT {
             if let Some(js) = &self.js {
@@ -1000,6 +1123,11 @@ impl Server {
             if let Some(js) = &self.js {
                 js.handle_fc_reply(self, account, subject);
             }
+            return;
+        }
+        // Raft transport RPCs arriving via a leafnode.
+        if subject.starts_with(crate::jetstream::raft::RAFT_PREFIX) {
+            self.handle_raft_subject(subject, reply, payload);
             return;
         }
         // Cluster metadata sync arriving via a leafnode.
@@ -1313,6 +1441,12 @@ impl Server {
             if let Some(js) = &self.js {
                 js.handle_fc_reply(self, account, subject);
             }
+            return;
+        }
+        // Raft RPCs never cross gateways (fanout excludes $RNS.*), but
+        // intercept defensively like the other internal subjects.
+        if subject.starts_with(crate::jetstream::raft::RAFT_PREFIX) {
+            self.handle_raft_subject(subject, reply, payload);
             return;
         }
         // Cluster metadata sync never crosses gateways (independent
