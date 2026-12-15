@@ -317,6 +317,22 @@ async fn r3_stream_recovers_after_node_crash() {
     a.publish_acked("rs3.x", "m5", 5).await;
     wait_messages(&mut a, 5, "node1-after-crash").await;
 
+    // A durable consumer created WHILE node 3 is down: it never touches
+    // node3's disk, so after the restart it can only appear there via
+    // raft catch-up (B4 consumer replication).
+    let v = a
+        .request(
+            "$JS.API.CONSUMER.CREATE.rs3.rc1",
+            br#"{"config":{"durable_name":"rc1","ack_policy":"explicit"}}"#,
+        )
+        .await;
+    assert_eq!(
+        v["type"].as_str(),
+        Some("io.nats.jetstream.api.v1.consumer_create_response"),
+        "{:?}",
+        v
+    );
+
     // Restart node 3 on the SAME store dir and ports: it must rejoin from
     // its durable journal and catch up to exactly 5 messages.
     n3 = Some(spawn_proc(p3, c3, m3, &[c1, c2], &d3));
@@ -339,6 +355,20 @@ async fn r3_stream_recovers_after_node_crash() {
         // THE assertion: exactly 5 — replay duplication would show 8, loss
         // would show fewer.
         wait_messages(&mut c, 5, "node3-restarted").await;
+        // The consumer created while down arrived via raft catch-up.
+        let mut have_consumer = false;
+        for _ in 0..100 {
+            let v = c.request("$JS.API.CONSUMER.INFO.rs3.rc1", b"").await;
+            if v["name"].as_str() == Some("rc1") {
+                have_consumer = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(
+            have_consumer,
+            "consumer created during the outage never reached the restarted node"
+        );
     }
 
     // The surviving nodes still agree.

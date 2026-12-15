@@ -829,6 +829,12 @@ impl Server {
                 js.handle_cluster_ctl(self, payload);
                 return 0;
             }
+            if subject.starts_with(crate::jetstream::CAPI_PREFIX) {
+                // Replicated consumer lifecycle op (leader proposes here);
+                // unlike CTL this FALLS THROUGH to route_message so a
+                // follower-originated op reaches the leader via routes.
+                js.handle_capi(subject, payload);
+            }
         }
 
         let delivered = self.route_message(account, subject, None, reply, headers, payload, None);
@@ -1117,6 +1123,15 @@ impl Server {
         if subject == crate::jetstream::CTL_SUBJECT {
             if let Some(js) = &self.js {
                 js.handle_cluster_ctl(self, payload);
+            }
+            return;
+        }
+        // Replicated consumer lifecycle op forwarded from a peer: the
+        // group leader (if this node is it) proposes; everyone else is
+        // silent. Never re-forwarded (route-origin rule).
+        if subject.starts_with(crate::jetstream::CAPI_PREFIX) {
+            if let Some(js) = &self.js {
+                js.handle_capi(subject, payload);
             }
             return;
         }

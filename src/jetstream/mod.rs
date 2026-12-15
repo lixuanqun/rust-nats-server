@@ -77,9 +77,66 @@ pub struct JetStream {
 /// routed across gateways).
 pub const CTL_SUBJECT: &str = "$RNS.JS.CTL";
 
+/// Internal subject prefix carrying replicated consumer lifecycle ops
+/// (B4): `$RNS.JS.CAPI.<stream>`. Any member may receive a
+/// CONSUMER.CREATE/DELETE API request for an R>1 stream; it publishes the
+/// op here (interest-routed to every member), the group LEADER proposes it
+/// to raft, all replicas apply it, and the leader replies to the original
+/// inbox — the exact PubAck pattern (reply interest routes the response
+/// home). Unlike CTL, these publishes DO forward to routes.
+pub const CAPI_PREFIX: &str = "$RNS.JS.CAPI.";
+
 /// First-stream capture outcome for a PubAck: stream name plus either
 /// (seq, is_duplicate) or the rejection error.
 type CaptureAck = (String, Result<(u64, bool), JsError>);
+
+/// Parsed CONSUMER.CREATE / CONSUMER.DURABLE.CREATE subject tokens.
+struct CreateTarget<'a> {
+    stream: &'a str,
+    path_name: Option<&'a str>,
+    path_filter: Option<&'a str>,
+    legacy_durable: Option<String>,
+}
+
+/// `t` starts at the op token (`CREATE`/`DURABLE`). None = malformed (the
+/// API layer renders the appropriate 400).
+fn parse_create_target<'a>(op: &str, t: &[&'a str]) -> Option<CreateTarget<'a>> {
+    if op == "DURABLE" {
+        // DURABLE.CREATE.<stream>.<durable>
+        if t.get(1).copied() != Some("CREATE") {
+            return None;
+        }
+        Some(CreateTarget {
+            stream: t.get(2).copied()?,
+            path_name: t.get(3).copied(),
+            path_filter: None,
+            legacy_durable: t.get(3).copied().map(String::from),
+        })
+    } else {
+        // CREATE.<stream>[.<name>[.<filter>]]
+        Some(CreateTarget {
+            stream: t.get(1).copied()?,
+            path_name: t.get(2).copied(),
+            path_filter: t.get(3).copied(),
+            legacy_durable: None,
+        })
+    }
+}
+
+/// Wire form of a `$RNS.JS.CAPI.<stream>` consumer lifecycle op.
+#[derive(serde::Deserialize)]
+struct CapiEnvelope {
+    op: String,
+    reply: String,
+    name: String,
+    #[serde(default)]
+    path_filter: Option<String>,
+    #[serde(default)]
+    legacy_durable: Option<String>,
+    /// Raw CONSUMER.CREATE payload (JSON array of bytes on the wire).
+    #[serde(default)]
+    body: Vec<u8>,
+}
 
 impl JetStream {
     /// Create the store directory tree and replay persisted streams and
@@ -454,39 +511,131 @@ impl JetStream {
                     (node, false)
                 }
             };
-            // Apply hook: append committed messages to this replica's store
-            // and wake local consumers (each member serves its own). The
-            // raft log index de-duplicates crash-recovery replay.
+            // Apply hook: fold committed ops into this replica — appends
+            // (de-duplicated by the raft log index so crash replay cannot
+            // append twice) and consumer lifecycle ops (idempotent). Pull
+            // waiters are node-local so every replica fulfills its own;
+            // PUSH consumers deliver only from the group leader, otherwise
+            // each replica would route its own copy to the deliver
+            // subject (duplicate deliveries).
             if let Some(stream) = stream {
                 let sv = Arc::downgrade(&server);
+                let jsw = js_w.clone();
                 node.sm
                     .set_apply_hook(ApplyHook::new(
                         move |index: u64, req: &JsRequest| -> JsResponse {
-                            let JsRequest::AppendMsg {
-                                subject,
-                                hdrs,
-                                body,
-                                ts_ns,
-                                ..
-                            } = req;
-                            let seq = stream.apply_raft_entry(index, subject, hdrs, body, *ts_ns);
-                            if let Some(srv) = sv.upgrade() {
-                                let consumers: Vec<Arc<Consumer>> =
-                                    stream.consumers.read().unwrap().values().cloned().collect();
-                                for c in consumers {
-                                    if c.is_push() {
-                                        c.push_pump(&srv, &stream);
-                                    } else {
-                                        c.fulfill_waiting(&srv, &stream);
+                            match req {
+                                JsRequest::AppendMsg {
+                                    subject,
+                                    hdrs,
+                                    body,
+                                    ts_ns,
+                                    ..
+                                } => {
+                                    let seq =
+                                        stream.apply_raft_entry(index, subject, hdrs, body, *ts_ns);
+                                    if let Some(srv) = sv.upgrade() {
+                                        let is_leader = jsw
+                                            .as_ref()
+                                            .and_then(|w| w.upgrade())
+                                            .and_then(|js| {
+                                                js.groups.read().unwrap().get(&stream.name).cloned()
+                                            })
+                                            .map(|g| g.is_leader())
+                                            .unwrap_or(false);
+                                        let consumers: Vec<Arc<Consumer>> = stream
+                                            .consumers
+                                            .read()
+                                            .unwrap()
+                                            .values()
+                                            .cloned()
+                                            .collect();
+                                        for c in consumers {
+                                            if c.is_push() {
+                                                if is_leader {
+                                                    c.push_pump(&srv, &stream);
+                                                }
+                                            } else {
+                                                c.fulfill_waiting(&srv, &stream);
+                                            }
+                                        }
+                                    }
+                                    JsResponse { seq, err: None }
+                                }
+                                JsRequest::CreateConsumer {
+                                    name,
+                                    path_filter,
+                                    legacy_durable,
+                                    body,
+                                    ..
+                                } => {
+                                    // Idempotent: replay or a duplicate
+                                    // apply finds the consumer already
+                                    // there and succeeds silently.
+                                    if stream.consumers.read().unwrap().contains_key(name) {
+                                        return JsResponse::default();
+                                    }
+                                    match Consumer::create(
+                                        &stream,
+                                        Some(name.clone()),
+                                        path_filter.clone(),
+                                        legacy_durable.clone(),
+                                        body,
+                                    ) {
+                                        Ok(c) => {
+                                            if let Some(srv) = sv.upgrade() {
+                                                if c.flow_control {
+                                                    srv.add_stream_interest(&c.fc_subject());
+                                                }
+                                            }
+                                            stream
+                                                .consumers
+                                                .write()
+                                                .unwrap()
+                                                .insert(c.name.clone(), c);
+                                            JsResponse::default()
+                                        }
+                                        Err(e) => JsResponse {
+                                            seq: 0,
+                                            err: Some(e.json().to_string()),
+                                        },
+                                    }
+                                }
+                                JsRequest::DeleteConsumer { name, .. } => {
+                                    match stream.consumers.write().unwrap().remove(name) {
+                                        Some(c) => {
+                                            if let Some(srv) = sv.upgrade() {
+                                                if c.flow_control {
+                                                    srv.remove_stream_interest(&c.fc_subject());
+                                                }
+                                            }
+                                            c.destroy_files();
+                                            JsResponse::default()
+                                        }
+                                        // Missing on a live delete -> 404
+                                        // to the client; on replay after a
+                                        // committed delete nobody consumes
+                                        // the response, so the error is
+                                        // harmless there.
+                                        None => JsResponse {
+                                            seq: 0,
+                                            err: Some(
+                                                JsError::not_found(10014, "consumer not found")
+                                                    .json()
+                                                    .to_string(),
+                                            ),
+                                        },
                                     }
                                 }
                             }
-                            JsResponse { seq }
                         },
                     ))
                     .await;
             }
             register_raft_node(&server, &group, my_id, node.raft.clone());
+            // Advertise interest for replicated consumer ops so every
+            // member (and the leader especially) receives them.
+            server.add_stream_interest(&format!("{}{}", CAPI_PREFIX, group));
             let handle = Arc::new(RaftGroupHandle {
                 group: group.clone(),
                 node_id: my_id,
@@ -522,6 +671,7 @@ impl JetStream {
     pub fn shutdown_group(&self, server: &Server, stream_name: &str) {
         if let Some(g) = self.groups.write().unwrap().remove(stream_name) {
             server.unregister_raft_endpoint(stream_name, g.node_id);
+            server.remove_stream_interest(&format!("{}{}", CAPI_PREFIX, stream_name));
             let raft = g.raft.clone();
             let dir = self.store_dir.join("raft").join(stream_name);
             tokio::spawn(async move {
@@ -749,6 +899,22 @@ impl JetStream {
         }
 
         let Some(reply) = reply else { return };
+        // Replicated consumer lifecycle (R>1 streams): taken over here —
+        // either answered immediately (idempotent create / missing delete
+        // / group not ready) or forwarded through the raft group with the
+        // leader replying to `reply` asynchronously.
+        if tokens.len() >= 4 && tokens[2] == "CONSUMER" {
+            match self.consumer_raft_intercept(server, &tokens[3..], payload, reply) {
+                Some(Some(resp)) => {
+                    if let Ok(body) = serde_json::to_vec(&resp) {
+                        server.deliver_internal(account, reply, None, None, &body);
+                    }
+                    return;
+                }
+                Some(None) => return,
+                None => {}
+            }
+        }
         let resp = self.dispatch(server, &tokens, payload);
         if let Ok(body) = serde_json::to_vec(&resp) {
             server.deliver_internal(account, reply, None, None, &body);
@@ -1065,6 +1231,191 @@ impl JetStream {
         }
     }
 
+    /// Take over CONSUMER.CREATE / CONSUMER.DELETE for R>1 streams (B4).
+    /// Returns: `None` = not a replicated consumer op (normal dispatch
+    /// continues); `Some(None)` = taken, the group leader will answer the
+    /// client asynchronously after commit; `Some(Some(resp))` = taken,
+    /// answer with `resp` right now (idempotent create, missing delete,
+    /// or the group is still starting).
+    fn consumer_raft_intercept(
+        &self,
+        server: &Server,
+        t: &[&str],
+        payload: &[u8],
+        reply: &str,
+    ) -> Option<Option<serde_json::Value>> {
+        let op = *t.first()?;
+        let (stream_name, create, delete_name) = match op {
+            "CREATE" | "DURABLE" => {
+                let ct = parse_create_target(op, t)?;
+                (ct.stream, Some(ct), None)
+            }
+            "DELETE" => (*t.get(1)?, None, Some(*t.get(2)?)),
+            _ => return None,
+        };
+        let stream = self.streams.read().unwrap().get(stream_name).cloned()?;
+        if stream.num_replicas <= 1 {
+            return None; // R1: local (node-scoped) path unchanged
+        }
+        if !self.groups.read().unwrap().contains_key(stream_name) {
+            // Group still starting up: retryable, like a lost PubAck.
+            return Some(Some(
+                JsError {
+                    code: 503,
+                    err_code: 10061,
+                    description: "consumer replication unavailable (group starting)".into(),
+                }
+                .json(),
+            ));
+        }
+        let env = match create {
+            Some(ct) => {
+                let name = self.effective_consumer_name(&ct, payload);
+                // Idempotent create: every replica holds the full consumer
+                // set, so a local hit is the authoritative answer.
+                if let Some(existing) = stream.consumers.read().unwrap().get(&name) {
+                    let mut resp = existing.info_json(&stream);
+                    resp["type"] =
+                        serde_json::json!("io.nats.jetstream.api.v1.consumer_create_response");
+                    return Some(Some(resp));
+                }
+                serde_json::json!({
+                    "op": "create",
+                    "reply": reply,
+                    "name": name,
+                    "path_filter": ct.path_filter,
+                    "legacy_durable": ct.legacy_durable,
+                    "body": payload,
+                })
+            }
+            None => {
+                let name = delete_name?;
+                if !stream.consumers.read().unwrap().contains_key(name) {
+                    return Some(Some(JsError::not_found(10014, "consumer not found").json()));
+                }
+                serde_json::json!({ "op": "delete", "reply": reply, "name": name })
+            }
+        };
+        let body = serde_json::to_vec(&env).ok()?;
+        // Routed like a normal publish: the origin intercepts locally
+        // (proposes if it IS the leader) and route interest carries it to
+        // the other members — exactly one proposal, by the leader.
+        server.publish(
+            0,
+            crate::opts::GLOBAL_ACCOUNT,
+            &format!("{}{}", CAPI_PREFIX, stream_name),
+            None,
+            None,
+            &body,
+        );
+        Some(None)
+    }
+
+    /// Handle one `$RNS.JS.CAPI.<stream>` op. Every member sees it (local
+    /// publish on the originator, route publish on peers); ONLY the group
+    /// leader acts: propose to raft, then answer the original client's
+    /// reply inbox after commit (reply interest routes it home — the
+    /// PubAck pattern).
+    pub fn handle_capi(&self, subject: &str, payload: &[u8]) {
+        let Some(stream_name) = subject.strip_prefix(CAPI_PREFIX) else {
+            return;
+        };
+        let Some(group) = self.groups.read().unwrap().get(stream_name).cloned() else {
+            return;
+        };
+        if !group.is_leader() {
+            return;
+        }
+        let Some(stream) = self.streams.read().unwrap().get(stream_name).cloned() else {
+            return;
+        };
+        let Ok(env) = serde_json::from_slice::<CapiEnvelope>(payload) else {
+            return;
+        };
+        let req = match env.op.as_str() {
+            "create" => JsRequest::CreateConsumer {
+                stream: stream_name.to_string(),
+                name: env.name.clone(),
+                path_filter: env.path_filter,
+                legacy_durable: env.legacy_durable,
+                body: env.body,
+            },
+            "delete" => JsRequest::DeleteConsumer {
+                stream: stream_name.to_string(),
+                name: env.name.clone(),
+            },
+            _ => return,
+        };
+        let is_create = matches!(req, JsRequest::CreateConsumer { .. });
+        let name = env.name.clone();
+        let raft = group.raft.clone();
+        let Some(server) = self.server_arc() else {
+            return;
+        };
+        tokio::spawn(async move {
+            let resp = match raft.client_write(req).await {
+                Ok(r) => match r.data.err {
+                    // The applied op failed on every replica (e.g. invalid
+                    // consumer config): relay the rendered JsError verbatim.
+                    Some(err_json) => serde_json::from_str::<serde_json::Value>(&err_json)
+                        .unwrap_or_else(|_| JsError::internal(err_json).json()),
+                    None if is_create => match stream.consumers.read().unwrap().get(&name) {
+                        Some(c) => {
+                            let mut v = c.info_json(&stream);
+                            v["type"] = serde_json::json!(
+                                "io.nats.jetstream.api.v1.consumer_create_response"
+                            );
+                            v
+                        }
+                        None => {
+                            JsError::internal("consumer missing after commit".to_string()).json()
+                        }
+                    },
+                    None => serde_json::json!({
+                        "type": "io.nats.jetstream.api.v1.consumer_delete_response",
+                        "success": true
+                    }),
+                },
+                Err(_) => JsError {
+                    code: 503,
+                    err_code: 10061,
+                    description: "consumer replication failed: leader or quorum lost".into(),
+                }
+                .json(),
+            };
+            if let Ok(body) = serde_json::to_vec(&resp) {
+                server.deliver_internal(crate::opts::GLOBAL_ACCOUNT, &env.reply, None, None, &body);
+            }
+        });
+    }
+
+    /// Effective consumer name: path token first, then legacy durable,
+    /// then the config body; an ephemeral name is generated when none is
+    /// given anywhere — generated ONCE, on the node that takes the
+    /// request, so every raft replica shares the same name.
+    fn effective_consumer_name(&self, ct: &CreateTarget<'_>, payload: &[u8]) -> String {
+        let body_cfg: serde_json::Value = serde_json::from_slice(payload)
+            .ok()
+            .and_then(|req: serde_json::Value| req.get("config").cloned().or(Some(req)))
+            .unwrap_or(serde_json::json!({}));
+        let cfg_name = body_cfg
+            .get("durable_name")
+            .and_then(|v| v.as_str())
+            .or_else(|| body_cfg.get("name").and_then(|v| v.as_str()))
+            .map(String::from);
+        ct.path_name
+            .map(String::from)
+            .or_else(|| ct.legacy_durable.clone())
+            .or(cfg_name)
+            .unwrap_or_else(|| {
+                format!(
+                    "eph_{:x}{:x}",
+                    now_ns(),
+                    self.eph_counter.fetch_add(1, Ordering::Relaxed)
+                )
+            })
+    }
+
     fn consumer_api(&self, server: &Server, t: &[&str], payload: &[u8]) -> serde_json::Value {
         let op = match t.first().copied() {
             Some(op) => op,
@@ -1074,31 +1425,15 @@ impl JetStream {
             // CONSUMER.CREATE.<stream>[.<name>[.<filter>]]
             // CONSUMER.DURABLE.CREATE.<stream>.<durable>
             "CREATE" | "DURABLE" => {
-                let (stream_name, path_name, path_filter, legacy_durable) = if op == "DURABLE" {
-                    // DURABLE.CREATE.<stream>.<durable>
-                    if t.get(1).copied() != Some("CREATE") {
-                        return JsError::bad_request(10003, "malformed durable create subject")
-                            .json();
-                    }
-                    (
-                        t.get(2).copied(),
-                        t.get(3).copied(),
-                        None,
-                        t.get(3).copied().map(String::from),
-                    )
-                } else {
-                    (
-                        t.get(1).copied(),
-                        t.get(2).copied(),
-                        t.get(3).copied(),
-                        None,
-                    )
-                };
-                let Some(stream_name) = stream_name else {
-                    return JsError::bad_request(10027, "stream name required").json();
+                let Some(ct) = parse_create_target(op, t) else {
+                    return if op == "DURABLE" {
+                        JsError::bad_request(10003, "malformed durable create subject").json()
+                    } else {
+                        JsError::bad_request(10027, "stream name required").json()
+                    };
                 };
                 let streams = self.streams.read().unwrap();
-                let Some(stream) = streams.get(stream_name).cloned() else {
+                let Some(stream) = streams.get(ct.stream).cloned() else {
                     return JsError::not_found(10059, "stream not found").json();
                 };
                 drop(streams);
@@ -1106,42 +1441,21 @@ impl JetStream {
                 // Resolve the effective consumer name: path token first,
                 // then legacy durable, then the config body; generate an
                 // ephemeral name only when none is given anywhere.
-                let body_cfg: serde_json::Value = serde_json::from_slice(payload)
-                    .ok()
-                    .and_then(|req: serde_json::Value| req.get("config").cloned().or(Some(req)))
-                    .unwrap_or(serde_json::json!({}));
-                let cfg_name = body_cfg
-                    .get("durable_name")
-                    .and_then(|v| v.as_str())
-                    .or_else(|| body_cfg.get("name").and_then(|v| v.as_str()))
-                    .map(String::from);
-                let effective_name = path_name
-                    .map(String::from)
-                    .or(legacy_durable.clone())
-                    .or(cfg_name);
+                let name = self.effective_consumer_name(&ct, payload);
 
                 // Idempotent create: return the existing consumer's info.
-                if let Some(nm) = &effective_name {
-                    if let Some(existing) = stream.consumers.read().unwrap().get(nm) {
-                        let mut resp = existing.info_json(&stream);
-                        resp["type"] =
-                            serde_json::json!("io.nats.jetstream.api.v1.consumer_create_response");
-                        return resp;
-                    }
+                if let Some(existing) = stream.consumers.read().unwrap().get(&name) {
+                    let mut resp = existing.info_json(&stream);
+                    resp["type"] =
+                        serde_json::json!("io.nats.jetstream.api.v1.consumer_create_response");
+                    return resp;
                 }
 
-                let name_hint = Some(effective_name.unwrap_or_else(|| {
-                    format!(
-                        "eph_{:x}{:x}",
-                        now_ns(),
-                        self.eph_counter.fetch_add(1, Ordering::Relaxed)
-                    )
-                }));
                 match Consumer::create(
                     &stream,
-                    name_hint,
-                    path_filter.map(String::from),
-                    legacy_durable,
+                    Some(name),
+                    ct.path_filter.map(String::from),
+                    ct.legacy_durable,
                     payload,
                 ) {
                     Ok(c) => {

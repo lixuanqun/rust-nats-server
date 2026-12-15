@@ -57,9 +57,12 @@ use crate::server::Server;
 // Type configuration
 // ---------------------------------------------------------------------------
 
-/// One replicated stream write. Phase B2 wraps every captured stream
+/// One replicated stream operation. Phase B2 wraps every captured stream
 /// message (on the group's leader) into `AppendMsg`; commit assigns the
-/// sequence number identically on all replicas.
+/// sequence number identically on all replicas. B4 adds consumer
+/// lifecycle ops so durable consumers exist on every replica and survive
+/// restarts; the raw API body is replicated so every replica runs the
+/// same deterministic create/validate path.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum JsRequest {
     AppendMsg {
@@ -71,6 +74,20 @@ pub enum JsRequest {
         /// Publish timestamp (ns since epoch), assigned once by the leader.
         ts_ns: u64,
     },
+    CreateConsumer {
+        stream: String,
+        /// Resolved consumer name (ephemeral names are generated ONCE by
+        /// the proposing node so all replicas agree).
+        name: String,
+        path_filter: Option<String>,
+        legacy_durable: Option<String>,
+        /// Raw CONSUMER.CREATE request payload.
+        body: Vec<u8>,
+    },
+    DeleteConsumer {
+        stream: String,
+        name: String,
+    },
 }
 
 impl std::fmt::Display for JsRequest {
@@ -81,6 +98,12 @@ impl std::fmt::Display for JsRequest {
             } => {
                 write!(f, "AppendMsg({}/{})", stream, subject)
             }
+            JsRequest::CreateConsumer { stream, name, .. } => {
+                write!(f, "CreateConsumer({}/{})", stream, name)
+            }
+            JsRequest::DeleteConsumer { stream, name } => {
+                write!(f, "DeleteConsumer({}/{})", stream, name)
+            }
         }
     }
 }
@@ -90,6 +113,11 @@ impl std::fmt::Display for JsRequest {
 pub struct JsResponse {
     /// Stream sequence assigned by the state machine (0 for non-appends).
     pub seq: u64,
+    /// Rendered JsError JSON when the applied op failed (e.g. an invalid
+    /// consumer config): the proposer relays it to the client. None on
+    /// success; `#[serde(default)]` keeps old journal records readable.
+    #[serde(default)]
+    pub err: Option<String>,
 }
 
 impl std::fmt::Display for JsResponse {
@@ -749,8 +777,14 @@ where
                                     *seq += 1;
                                     *seq
                                 };
-                                JsResponse { seq: next }
+                                JsResponse {
+                                    seq: next,
+                                    err: None,
+                                }
                             }
+                            // Consumer ops need the business hook; the
+                            // built-in path only counts them.
+                            _ => JsResponse::default(),
                         },
                     };
                     inner.sm.applied_count += 1;

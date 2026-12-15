@@ -89,6 +89,7 @@ with environment — treat these as a baseline, not a verdict.
 | JetStream: cluster metadata sync (streams visible + captured on every node) | ✅ |
 | JetStream: Raft-replicated streams (num_replicas 2-8, majority-acked PubAcks, openraft over the route fabric) | ✅ |
 | JetStream: durable raft log + crash/restart recovery (CRC journal, fsynced votes, idempotent apply, process-kill tested) | ✅ |
+| JetStream: replicated consumers for R>1 streams (create/delete via raft, visible + pullable on every member, survives restarts) | ✅ |
 | MQTT 3.1.1 adapter (`--mqtt-listen`, QoS 0/1/2, retained, wills, takeover, `+`/`#` level-up; paho-verified identical to Go) | ✅ |
 
 ## Quickstart
@@ -374,11 +375,25 @@ What's in v0:
   test: crash → 2 acked writes while down → restart → exactly 5
   messages everywhere → writes keep flowing).
 
-v0 limits (documented, on the roadmap): consumers of replicated streams
-are node-local (durable consumer configs are not yet raft-replicated);
-membership is fixed at creation (no automatic replacement of a
-permanently lost node). R1 streams keep the Phase-A async-copy
-semantics.
+- **Replicated consumers (R>1 streams)**: `CONSUMER.CREATE` /
+  `CONSUMER.DELETE` for a replicated stream ride the same raft group —
+  the request lands on any member, an internal `$RNS.JS.CAPI.<stream>`
+  op interest-routes to the group, the leader proposes it, every replica
+  applies it (durable config on each member's disk) and the leader
+  answers the original inbox via reply interest (the PubAck pattern).
+  Consumers are therefore visible, pullable and restart-durable on every
+  member; invalid configs fail identically on all replicas and the
+  rendered error travels back through the commit response. Push
+  consumers deliver from the group leader only (no per-replica
+  duplicates); pull requests are served by whichever member the client
+  asks.
+
+v0 limits (documented, on the roadmap): consumer ack/redelivery state
+is node-local (each member tracks its own deliveries — pull from one
+node consistently, or rely on at-least-once semantics); group membership
+is fixed at creation (no automatic replacement of a permanently lost
+node); R1 stream consumers stay node-scoped (R1 keeps the Phase-A
+async-copy semantics).
 
 ## Monitoring
 
@@ -663,8 +678,8 @@ Design notes:
 
 1. **Phase 2**: NKey/JWT accounts, route TLS, route pooling.
 2. **Phase 3**: JetStream (WAL-based storage + Raft replicas via `openraft`), KV, object store.
-3. **Later**: consumer replication for R>1 streams, MQTT session /
-   retained persistence via JetStream, leafnode compression,
+3. **Later**: replicated consumer ack state for R>1 streams, MQTT
+   session / retained persistence via JetStream, leafnode compression,
    multi-account gateways.
 
 ## License

@@ -481,3 +481,174 @@ async fn r3_stream_replicates_via_raft() {
     std::fs::remove_dir_all(&d2).ok();
     std::fs::remove_dir_all(&d3).ok();
 }
+
+/// B4: durable consumers of R>1 streams replicate through the stream's
+/// raft group — created on one node, visible (and pullable) on ALL
+/// members, deletes propagate, and an invalid config's error travels
+/// back through the leader's apply hook.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r3_consumer_replicates_via_raft() {
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let l3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a1 = format!("127.0.0.1:{}", l1.local_addr().unwrap().port());
+    let a2 = format!("127.0.0.1:{}", l2.local_addr().unwrap().port());
+    let a3 = format!("127.0.0.1:{}", l3.local_addr().unwrap().port());
+    let d1 = js_tmpdir("c1");
+    let d2 = js_tmpdir("c2");
+    let d3 = js_tmpdir("c3");
+
+    let n1 = spawn_js_node_with(CLUSTER, Some(l1), vec![a2.clone(), a3.clone()], d1.clone()).await;
+    let n2 = spawn_js_node_with(CLUSTER, Some(l2), vec![a1.clone(), a3.clone()], d2.clone()).await;
+    let n3 = spawn_js_node_with(CLUSTER, Some(l3), vec![a1, a2], d3.clone()).await;
+    let nodes = [&n1, &n2, &n3];
+    for _ in 0..200 {
+        if nodes.iter().all(|n| n.server.num_routes() == 2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        nodes.iter().all(|n| n.server.num_routes() == 2),
+        "mesh not formed"
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let mut c1 = Raw::connect(n1.client_port).await;
+    let v = c1
+        .request(
+            "$JS.API.STREAM.CREATE.r3c",
+            br#"{"name":"r3c","subjects":["r3c.>"],"num_replicas":3}"#,
+        )
+        .await;
+    assert_eq!(v["config"]["num_replicas"].as_u64(), Some(3), "{:?}", v);
+    for _ in 0..100 {
+        if !c1.request("$JS.API.STREAM.INFO.r3c", b"").await["cluster"]["leader"].is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // Durable pull consumer created through NODE 2 (leader may be any
+    // node: the op rides $RNS.JS.CAPI to the leader, commits, and the
+    // reply is routed home by interest — the PubAck pattern).
+    let mut c2 = Raw::connect(n2.client_port).await;
+    let v = c2
+        .request(
+            "$JS.API.CONSUMER.CREATE.r3c.dc",
+            br#"{"config":{"durable_name":"dc","ack_policy":"explicit"}}"#,
+        )
+        .await;
+    assert_eq!(
+        v["type"].as_str(),
+        Some("io.nats.jetstream.api.v1.consumer_create_response"),
+        "{:?}",
+        v
+    );
+    assert_eq!(v["name"].as_str(), Some("dc"), "{:?}", v);
+
+    // Replicated: EVERY member answers CONSUMER.INFO from local state.
+    for n in &nodes {
+        let mut c = Raw::connect(n.client_port).await;
+        let mut ok = false;
+        for _ in 0..50 {
+            let v = c.request("$JS.API.CONSUMER.INFO.r3c.dc", b"").await;
+            if v["name"].as_str() == Some("dc") {
+                ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(ok, "consumer never appeared on {:?}", n.dir);
+    }
+
+    // Idempotent re-create returns the same info without a new proposal.
+    let v = c2
+        .request(
+            "$JS.API.CONSUMER.CREATE.r3c.dc",
+            br#"{"config":{"durable_name":"dc","ack_policy":"explicit"}}"#,
+        )
+        .await;
+    assert_eq!(v["name"].as_str(), Some("dc"), "{:?}", v);
+
+    // An invalid config fails inside the apply hook on every replica; the
+    // leader relays the rendered JsError back to the requester.
+    let v = c2
+        .request(
+            "$JS.API.CONSUMER.CREATE.r3c",
+            br#"{"config":{"durable_name":"bad.name"}}"#,
+        )
+        .await;
+    assert_eq!(v["error"]["err_code"].as_u64(), Some(10013), "{:?}", v);
+
+    // Two committed messages, then a pull on NODE 3 (not the creator):
+    // the replicated consumer serves from node 3's own store copy.
+    let mut c3 = Raw::connect(n3.client_port).await;
+    for i in 1..=2u64 {
+        let mut ack = serde_json::json!({});
+        for _ in 0..10 {
+            c3.send(&format!("SUB _INBOX.cp.{} q{}\r\n", i, i)).await;
+            let body = format!(r#"{{"k":{}}}"#, i);
+            c3.send(&format!(
+                "PUB r3c.x _INBOX.cp.{} {}\r\n{}\r\n",
+                i,
+                body.len(),
+                body
+            ))
+            .await;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            loop {
+                let mut line = String::new();
+                tokio::time::timeout(
+                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    c3.r.read_line(&mut line),
+                )
+                .await
+                .expect("puback timed out")
+                .unwrap();
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.first().copied() == Some("MSG") && parts.len() >= 4 {
+                    let nbytes: usize = parts[parts.len() - 1].parse().unwrap();
+                    let mut buf = vec![0u8; nbytes + 2];
+                    c3.r.read_exact(&mut buf).await.unwrap();
+                    buf.truncate(nbytes);
+                    ack = serde_json::from_slice(&buf).unwrap();
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+            }
+            if ack.get("seq").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!(ack["seq"].as_u64(), Some(i), "puback: {:?}", ack);
+    }
+    let v = c3
+        .request("$JS.API.CONSUMER.MSG.NEXT.r3c.dc", br#"{"batch":1}"#)
+        .await;
+    assert_eq!(v["k"].as_u64(), Some(1), "pull on non-creator: {:?}", v);
+
+    // Delete through node 1 disappears everywhere.
+    let v = c1.request("$JS.API.CONSUMER.DELETE.r3c.dc", b"").await;
+    assert_eq!(v["success"].as_bool(), Some(true), "{:?}", v);
+    for n in &nodes {
+        let mut c = Raw::connect(n.client_port).await;
+        let mut gone = false;
+        for _ in 0..50 {
+            let v = c.request("$JS.API.CONSUMER.INFO.r3c.dc", b"").await;
+            if v["error"]["err_code"].as_u64() == Some(10014) {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(gone, "consumer delete never reached {:?}", n.dir);
+    }
+
+    std::fs::remove_dir_all(&d1).ok();
+    std::fs::remove_dir_all(&d2).ok();
+    std::fs::remove_dir_all(&d3).ok();
+}
