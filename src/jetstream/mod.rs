@@ -1737,13 +1737,35 @@ impl JetStream {
             s.sweep_expired(now);
             let consumers: Vec<Arc<Consumer>> =
                 s.consumers.read().unwrap().values().cloned().collect();
+            // R>1 streams replicate their consumers to every member, so
+            // maintenance is gated: push heartbeats/pumping run on the
+            // group LEADER only (otherwise every replica would emit its
+            // own heartbeats and its own copy of the delivery stream),
+            // and inactivity cleanup is skipped entirely — activity is
+            // node-local (a client may pull from any member), so the
+            // leader cannot tell an idle consumer from one that is active
+            // elsewhere. PULL request expiry still runs everywhere: the
+            // waiting queues are node-local.
+            let replicated = s.num_replicas > 1;
+            let is_leader = !replicated
+                || self
+                    .groups
+                    .read()
+                    .unwrap()
+                    .get(&s.name)
+                    .map(|g| g.is_leader())
+                    .unwrap_or(false);
             // Ephemeral consumers idle beyond inactivity_threshold are
             // deleted (nats-py KV watch relies on this for cleanup).
-            let expired: Vec<String> = consumers
-                .iter()
-                .filter(|c| c.is_inactive(now))
-                .map(|c| c.name.clone())
-                .collect();
+            let expired: Vec<String> = if replicated {
+                Vec::new()
+            } else {
+                consumers
+                    .iter()
+                    .filter(|c| c.is_inactive(now))
+                    .map(|c| c.name.clone())
+                    .collect()
+            };
             if !expired.is_empty() {
                 let mut map = s.consumers.write().unwrap();
                 for name in &expired {
@@ -1756,9 +1778,13 @@ impl JetStream {
                 }
             }
             for c in consumers {
-                if !expired.contains(&c.name) {
-                    c.tick(server, &s, now);
+                if expired.contains(&c.name) {
+                    continue;
                 }
+                if replicated && !is_leader && c.is_push() {
+                    continue; // no heartbeats / push pumping on followers
+                }
+                c.tick(server, &s, now);
             }
         }
     }

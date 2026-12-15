@@ -390,8 +390,11 @@ What's in v0:
 
 v0 limits (documented, on the roadmap): consumer ack/redelivery state
 is node-local (each member tracks its own deliveries — pull from one
-node consistently, or rely on at-least-once semantics); group membership
-is fixed at creation (no automatic replacement of a permanently lost
+node consistently, or rely on at-least-once semantics); push delivery
+position is leader-local (failover may redeliver) and ephemeral-consumer
+inactivity cleanup is skipped for R>1 (activity is node-local, so the
+leader cannot tell idle from active-elsewhere); group membership is
+fixed at creation (no automatic replacement of a permanently lost
 node); R1 stream consumers stay node-scoped (R1 keeps the Phase-A
 async-copy semantics).
 
