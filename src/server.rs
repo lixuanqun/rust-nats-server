@@ -95,7 +95,7 @@ impl Server {
         } else {
             None
         };
-        Arc::new(Self {
+        let server = Arc::new(Self {
             opts,
             server_id: format!("NR{:X}", nanos),
             start: Instant::now(),
@@ -116,7 +116,30 @@ impl Server {
             in_bytes: AtomicU64::new(0),
             out_bytes: AtomicU64::new(0),
             slow_consumers: AtomicU64::new(0),
-        })
+        });
+        // Advertise route interest for startup-restored streams so peers
+        // route matching publishes to this node for capture (JS is $G-only;
+        // the interest table is snapshotted to every route on connect).
+        if let Some(js) = &server.js {
+            let streams = js.streams.read().unwrap();
+            for s in streams.values() {
+                for subj in &s.subjects {
+                    server.add_stream_interest(subj);
+                }
+            }
+        }
+        server
+    }
+
+    /// Advertise route interest for a JetStream stream subject so peer
+    /// nodes route matching publishes here (where the stream captures them).
+    pub fn add_stream_interest(&self, subject: &str) {
+        self.update_route_interest(crate::opts::GLOBAL_ACCOUNT, subject, None, 1);
+    }
+
+    /// Withdraw stream route interest (stream deleted).
+    pub fn remove_stream_interest(&self, subject: &str) {
+        self.update_route_interest(crate::opts::GLOBAL_ACCOUNT, subject, None, -1);
     }
 
     pub fn next_client_id(&self) -> u64 {
@@ -490,6 +513,15 @@ impl Server {
         self.in_msgs.fetch_add(1, Ordering::Relaxed);
         self.in_bytes
             .fetch_add(payload.len() as u64, Ordering::Relaxed);
+
+        // JetStream capture runs regardless of local interest: this node's
+        // streams store routed publishes (Go parity for R1 streams). The
+        // PubAck travels back through the reply subject's route interest.
+        // v0: headers are stripped by route forwarding, so none here.
+        if let Some(js) = &self.js {
+            js.capture(self, account, subject, None, payload, reply);
+        }
+
         let m: Match = match self.subs.read().unwrap().get(account) {
             Some(sl) => sl.match_subject(subject),
             None => return,

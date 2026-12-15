@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rust_nats_server::route::{accept_routes, dial_loop, normalize_url};
 use rust_nats_server::server::Server;
 use rust_nats_server::Options;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -1322,5 +1323,152 @@ async fn max_age_keeps_fresh_messages() {
         v["state"]["messages"], 1,
         "fresh message must not be evicted"
     );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---- routed capture (two-node cluster) ----
+
+struct CNode {
+    server: Arc<Server>,
+    client_port: u16,
+    cluster_port: Option<u16>,
+}
+
+/// Spawn a cluster node; `js_dir: Some(dir)` enables JetStream (with the
+/// 100ms timer), `None` keeps it a plain core-NATS node.
+async fn spawn_js_node(
+    cluster_name: &str,
+    want_cluster: bool,
+    routes: Vec<String>,
+    js_dir: Option<PathBuf>,
+) -> CNode {
+    let cl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client_port = cl.local_addr().unwrap().port();
+    let (cluster_listener, cport) = if want_cluster {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p = l.local_addr().unwrap().port();
+        (Some(l), Some(p))
+    } else {
+        (None, None)
+    };
+    let opts = Options {
+        jetstream: js_dir.is_some(),
+        store_dir: js_dir
+            .as_ref()
+            .map(|d| d.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        cluster_port: cport,
+        cluster_name: cluster_name.to_string(),
+        routes,
+        ..Default::default()
+    };
+    let server = Server::new(opts);
+    let s = Arc::clone(&server);
+    tokio::spawn(async move {
+        let _ = s.serve(cl).await;
+    });
+    if let Some(l) = cluster_listener {
+        let s = Arc::clone(&server);
+        tokio::spawn(async move {
+            let _ = accept_routes(s, l).await;
+        });
+    }
+    for url in &server.opts.routes {
+        let addr = normalize_url(url).unwrap();
+        let s = Arc::clone(&server);
+        tokio::spawn(async move {
+            dial_loop(s, addr).await;
+        });
+    }
+    if js_dir.is_some() {
+        let s = Arc::clone(&server);
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                t.tick().await;
+                if let Some(js) = &s.js {
+                    js.timer_tick(&s);
+                }
+            }
+        });
+    }
+    CNode {
+        server,
+        client_port,
+        cluster_port: cport,
+    }
+}
+
+#[tokio::test]
+async fn routed_publish_captured_by_stream() {
+    let dir = tmpdir("rcap");
+    // Node A runs JetStream; node B is plain and dials A.
+    let a = spawn_js_node("js-cluster", true, vec![], Some(dir.clone())).await;
+    let b = spawn_js_node(
+        "js-cluster",
+        false,
+        vec![format!("127.0.0.1:{}", a.cluster_port.unwrap())],
+        None,
+    )
+    .await;
+    for _ in 0..100 {
+        if a.server.num_routes() == 1 && b.server.num_routes() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(a.server.num_routes(), 1);
+    assert_eq!(b.server.num_routes(), 1);
+
+    // Create the stream on A; its subjects are advertised as RS+ interest.
+    let mut ca = Raw::connect(a.client_port).await;
+    ca.request(
+        "$JS.API.STREAM.CREATE.rc",
+        br#"{"name":"rc","subjects":["rc.>"]}"#,
+    )
+    .await
+    .json();
+    // Let the interest frame propagate to B.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // Publish from B with a reply: the message routes to A (stream
+    // interest), is captured, and the PubAck routes back to B.
+    let mut cb = Raw::connect(b.client_port).await;
+    cb.send("SUB _INBOX.rcack 1\r\n").await;
+    cb.send_pub("rc.via.route", Some("_INBOX.rcack"), b"routed-msg")
+        .await;
+    let ack = cb.next_frame().await;
+    let v = match &ack {
+        Frame::Msg {
+            subject, payload, ..
+        } => {
+            assert_eq!(subject, "_INBOX.rcack");
+            serde_json::from_slice::<serde_json::Value>(payload).unwrap()
+        }
+        other => panic!("expected PubAck MSG, got {:?}", other),
+    };
+    assert_eq!(v["stream"], "rc");
+    assert_eq!(v["seq"], 1);
+
+    // The stream on A holds the routed message.
+    let v = ca.request("$JS.API.STREAM.INFO.rc", b"").await.json();
+    assert_eq!(v["state"]["messages"], 1);
+
+    // And a consumer on A can fetch it.
+    ca.request(
+        "$JS.API.CONSUMER.DURABLE.CREATE.rc.c1",
+        br#"{"stream_name":"rc","config":{"durable_name":"c1"}}"#,
+    )
+    .await
+    .json();
+    ca.send("SUB _INBOX.rcf 2\r\n").await;
+    ca.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.rc.c1",
+        Some("_INBOX.rcf"),
+        br#"{"batch":1,"no_wait":true}"#,
+    )
+    .await;
+    let f = ca.next_frame().await;
+    assert_eq!(f.data(), b"routed-msg");
     std::fs::remove_dir_all(&dir).ok();
 }

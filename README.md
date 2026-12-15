@@ -249,11 +249,13 @@ What's in v0:
   caps attempts (exhausted messages are dropped and the ack floor
   advances), `max_ack_pending` limits in-flight deliveries; durable
   consumers persist in-flight state across restarts
-- PubAck on captured publishes; restart replay of streams and durables
+- PubAck on captured publishes; routed publishes are captured too (stream
+  subjects advertise route interest, so peers forward matching messages
+  and the PubAck travels back); restart replay of streams and durables
 
 v0 limits (documented, on the roadmap): single node (no Raft replication),
-no flow-control pacing on push consumers, route forwarding strips headers,
-and routed messages are not captured.
+no flow-control pacing on push consumers, and route forwarding strips
+headers.
 
 ## Monitoring
 

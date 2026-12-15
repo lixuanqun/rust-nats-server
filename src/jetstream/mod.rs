@@ -7,8 +7,8 @@
 //!   fan-out via deliver_group); flow-control pacing is not implemented.
 //! - Retention "limits" with max_msgs/max_bytes/max_age eviction;
 //!   workqueue and interest retention rejected.
-//! - Capture is local-publish only (messages arriving via routes are not
-//!   captured).
+//! - Capture covers local publishes and routed publishes (stream subjects
+//!   are advertised as route interest so peers forward matching messages).
 //!
 //! Redelivery is fully implemented: ack_wait expiry, NAK (with optional
 //! delay), +WPI deadline extension, max_deliver attempt caps, and
@@ -98,7 +98,7 @@ impl JetStream {
                             }
                         }
                         tracing::info!(stream = name, "restored JetStream stream");
-                        js.register_stream(s);
+                        js.register_stream(s, None);
                     }
                     Err(e) => {
                         tracing::error!(stream = name, error = %e.description, "failed to load stream");
@@ -109,16 +109,24 @@ impl JetStream {
         Ok(js)
     }
 
-    fn register_stream(&self, s: Arc<Stream>) {
+    /// Register a stream for capture. `server` is None only during startup
+    /// replay (Server::new advertises the restored streams' route interest
+    /// itself once it exists).
+    fn register_stream(&self, s: Arc<Stream>, server: Option<&Server>) {
         let mut idx = self.capture_index.write().unwrap();
         for subj in &s.subjects {
             let _ = idx.insert(Subscription::new(0, s.name.clone(), subj.clone(), None));
         }
         drop(idx);
+        if let Some(srv) = server {
+            for subj in &s.subjects {
+                srv.add_stream_interest(subj);
+            }
+        }
         self.streams.write().unwrap().insert(s.name.clone(), s);
     }
 
-    fn unregister_stream(&self, name: &str, subjects: &[String]) {
+    fn unregister_stream(&self, name: &str, subjects: &[String], server: Option<&Server>) {
         {
             let mut idx = self.capture_index.write().unwrap();
             for subj in subjects {
@@ -126,6 +134,11 @@ impl JetStream {
             }
         }
         self.streams.write().unwrap().remove(name);
+        if let Some(srv) = server {
+            for subj in subjects {
+                srv.remove_stream_interest(subj);
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -193,16 +206,16 @@ impl JetStream {
         }
 
         let Some(reply) = reply else { return };
-        let resp = self.dispatch(&tokens, payload);
+        let resp = self.dispatch(server, &tokens, payload);
         if let Ok(body) = serde_json::to_vec(&resp) {
             server.deliver_internal(account, reply, None, None, &body);
         }
     }
 
-    fn dispatch(&self, tokens: &[&str], payload: &[u8]) -> serde_json::Value {
+    fn dispatch(&self, server: &Server, tokens: &[&str], payload: &[u8]) -> serde_json::Value {
         match tokens.get(2).copied() {
             Some("INFO") if tokens.len() == 3 => self.account_info(),
-            Some("STREAM") => self.stream_api(&tokens[3..], payload),
+            Some("STREAM") => self.stream_api(server, &tokens[3..], payload),
             Some("CONSUMER") => self.consumer_api(&tokens[3..], payload),
             _ => JsError::not_found(10000, "unknown JetStream API subject").json(),
         }
@@ -230,7 +243,7 @@ impl JetStream {
         })
     }
 
-    fn stream_api(&self, t: &[&str], payload: &[u8]) -> serde_json::Value {
+    fn stream_api(&self, server: &Server, t: &[&str], payload: &[u8]) -> serde_json::Value {
         let op = match t.first().copied() {
             Some(op) => op,
             None => return JsError::not_found(10000, "malformed stream API subject").json(),
@@ -306,7 +319,7 @@ impl JetStream {
                 }
                 match Stream::create(name, cfg, &self.store_dir) {
                     Ok(s) => {
-                        self.register_stream(Arc::clone(&s));
+                        self.register_stream(Arc::clone(&s), Some(server));
                         s.info_json(
                             "io.nats.jetstream.api.v1.stream_create_response",
                             Some(true),
@@ -337,7 +350,7 @@ impl JetStream {
                 let removed = self.streams.read().unwrap().get(name).cloned();
                 match removed {
                     Some(s) => {
-                        self.unregister_stream(name, &s.subjects);
+                        self.unregister_stream(name, &s.subjects, Some(server));
                         s.destroy_files();
                         serde_json::json!({
                             "type": "io.nats.jetstream.api.v1.stream_delete_response",
