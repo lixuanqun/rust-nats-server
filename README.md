@@ -77,6 +77,7 @@ with environment — treat these as a baseline, not a verdict.
 | Gateways / Super Cluster | ⬜ Later |
 | Leaf nodes (`--leaf-listen` hub / `--leaf-remote` spoke, Go-interop both directions) | ✅ |
 | TLS for leafnodes (`--leaf-tls-cert/--leaf-tls-key/--leaf-tls-ca`, Go-interop verified) | ✅ |
+| Leafnode auth (user/pass, token, nkey+nonce, JWT chain; URL creds/.creds/seed on spokes) | ✅ |
 | Auth: JWT accounts (operator-signed users, permissions, nsc/nats-py creds) | ✅ |
 | TLS for client connections (`--tls-cert/--tls-key`, rustls/ring) | ✅ |
 | TLS for routes (`--cluster-tls-cert/--cluster-tls-key`, Go-interop verified) | ✅ |
@@ -461,14 +462,22 @@ tunnels the entire protocol. With `--leaf-tls-ca` the spoke validates the
 hub's certificate and the hub requires + verifies spoke client certificates
 (Go's `ca_file` semantics); without it, the link is encryption-only.
 
-Interop is verified against the real Go nats-server in **both directions,
-plaintext and TLS** (CI `go-compat` job,
-[`tests/compat/go_leaf_compat.py`](tests/compat/go_leaf_compat.py)):
-4 scenarios × 8 checks — wildcard pubsub both ways, queue groups across
-the link, request/reply, headers — 32/32 locally.
+**Leafnode auth** — the hub challenges each spoke with a fresh per-connection
+nonce in its INFO and verifies the CONNECT credentials, Go's precedence
+included: `jwt`+`sig` (full user→account→operator chain, shared with client
+JWT auth), `nkey`+`sig` (checked against `--nkey`), `--leaf-auth-user`/
+`--leaf-auth-pass`, or `--leaf-auth-token`; failures get `-ERR 'Authorization
+Violation'` and a close. Spokes present credentials from the remote URL
+(`nats-leaf://user:pass@host:port`), a `.creds` file (`--leaf-creds`, signs
+the hub nonce with the seed), or a bare NKey seed (`--leaf-nkey-seed`).
 
-Current v0 limits: single-account binding (`$G`), no compression, no
-leafnode auth.
+Interop is verified against the real Go nats-server in **both directions,
+plaintext, TLS, and user/pass auth** (CI `go-compat` job,
+[`tests/compat/go_leaf_compat.py`](tests/compat/go_leaf_compat.py)):
+6 scenarios × 8 checks — wildcard pubsub both ways, queue groups across
+the link, request/reply, headers — 48/48 locally.
+
+Current v0 limits: single-account binding (`$G`), no compression.
 
 ## Development
 
@@ -512,7 +521,7 @@ Design notes:
 
 1. **Phase 2**: NKey/JWT accounts, route TLS, route pooling.
 2. **Phase 3**: JetStream (WAL-based storage + Raft replicas via `openraft`), KV, object store.
-3. **Later**: MQTT support, gateways, leafnode auth/compression.
+3. **Later**: MQTT support, gateways, leafnode compression.
 
 ## License
 

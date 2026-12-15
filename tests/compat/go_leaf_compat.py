@@ -213,7 +213,10 @@ def make_leaf_certs(workdir: str):
 def run_scenario(label: str, go_bin: str, rust_bin: str, base: int, tls=None):
     go_port, go_leaf, go_mon = base, base + 3000, base + 5000
     rust_port, rust_leaf, rust_mon = base + 1, base + 3001, base + 5001
-    go_dials = label in ("A", "C")  # A/C: go is the leaf, rust is the hub
+    go_dials = label in ("A", "C", "E")  # A/C/E: go is the leaf, rust is the hub
+    auth = label in ("E", "F")
+    # user/pass both sides must agree on when auth scenarios run.
+    creds = "leafu:leafp@" if auth else ""
 
     conf = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)
     if tls:
@@ -228,19 +231,21 @@ def run_scenario(label: str, go_bin: str, rust_bin: str, base: int, tls=None):
     else:
         tls_conf = ""
     if go_dials:
-        # Go solicits the Rust hub (remote-level tls block when TLS).
+        # Go solicits the Rust hub (remote-level tls block when TLS;
+        # credentials ride in the remote URL when auth).
         conf.write(
             f"""
 port: {go_port}
 leafnodes {{
   remotes [
-    {{ url: "nats-leaf://127.0.0.1:{rust_leaf}"{tls_conf} }}
+    {{ url: "nats-leaf://{creds}127.0.0.1:{rust_leaf}"{tls_conf} }}
   ]
 }}
 """
         )
     else:
-        # Go accepts; Rust solicits (listener-level tls block when TLS).
+        # Go accepts; Rust solicits (listener-level tls block when TLS;
+        # authorization block when auth).
         hub_tls = ""
         if tls:
             leaf_c, leaf_k, ca_c = (p.replace(os.sep, "/") for p in tls)
@@ -252,11 +257,20 @@ leafnodes {{
                 "    timeout: 5\n"
                 "  }"
             )
+        hub_auth = ""
+        if auth:
+            hub_auth = (
+                "\n  authorization {\n"
+                '    user: "leafu"\n'
+                '    password: "leafp"\n'
+                "    timeout: 5\n"
+                "  }"
+            )
         conf.write(
             f"""
 port: {go_port}
 leafnodes {{
-  listen: 127.0.0.1:{go_leaf}{hub_tls}
+  listen: 127.0.0.1:{go_leaf}{hub_tls}{hub_auth}
 }}
 """
         )
@@ -269,8 +283,10 @@ leafnodes {{
     rust_cmd = [rust_bin, "--port", str(rust_port), "-m", str(rust_mon)]
     if go_dials:
         rust_cmd += ["--leaf-listen", str(rust_leaf)]
+        if auth:
+            rust_cmd += ["--leaf-auth-user", "leafu", "--leaf-auth-pass", "leafp"]
     else:
-        rust_cmd += ["--leaf-remote", f"nats-leaf://127.0.0.1:{go_leaf}"]
+        rust_cmd += ["--leaf-remote", f"nats-leaf://{creds}127.0.0.1:{go_leaf}"]
     if tls:
         leaf_c, leaf_k, ca_c = tls
         rust_cmd += ["--leaf-tls-cert", leaf_c, "--leaf-tls-key", leaf_k,
@@ -312,6 +328,8 @@ def main() -> int:
         "B": ("rust dials go hub", None),
         "C": ("go dials rust hub + TLS", tls),
         "D": ("rust dials go hub + TLS", tls),
+        "E": ("go dials rust hub + user/pass auth", None),
+        "F": ("rust dials go hub + user/pass auth", None),
     }
     for i, (label, (desc, stls)) in enumerate(scenarios.items()):
         if stls is None and label in ("C", "D"):

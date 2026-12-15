@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rust_nats_server::leaf::{
-    accept_leaves, dial_loop, normalize_leaf_url, LeafCommand, LeafParser,
+    accept_leaves, dial_loop, resolve_spoke_auth, split_leaf_url, LeafCommand, LeafParser,
 };
 use rust_nats_server::server::Server;
 use rust_nats_server::Options;
@@ -38,6 +38,20 @@ async fn spawn_leaf_node_tls(
     leaf_remotes: Vec<String>,
     leaf_tls: Option<(String, String, Option<String>)>,
 ) -> Node {
+    spawn_leaf_node_full(cluster, want_leaf, leaf_remotes, leaf_tls, |_| {}).await
+}
+
+/// Full-control spawner: `patch` tweaks the Options (auth settings etc.)
+/// before the server is built. Remote dialing mirrors production `start()`:
+/// URL credentials and --leaf-creds/--leaf-nkey-seed resolve via
+/// `resolve_spoke_auth`.
+async fn spawn_leaf_node_full(
+    cluster: &str,
+    want_leaf: bool,
+    leaf_remotes: Vec<String>,
+    leaf_tls: Option<(String, String, Option<String>)>,
+    patch: impl FnOnce(&mut Options),
+) -> Node {
     let cl = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client_port = cl.local_addr().unwrap().port();
 
@@ -49,7 +63,7 @@ async fn spawn_leaf_node_tls(
         (None, None)
     };
 
-    let opts = Options {
+    let mut opts = Options {
         cluster_name: cluster.to_string(),
         leaf_listen: lport,
         leaf_remotes,
@@ -58,6 +72,7 @@ async fn spawn_leaf_node_tls(
         leaf_tls_ca: leaf_tls.as_ref().and_then(|(_, _, ca)| ca.clone()),
         ..Default::default()
     };
+    patch(&mut opts);
     let server = Server::new(opts);
 
     let s = Arc::clone(&server);
@@ -71,10 +86,11 @@ async fn spawn_leaf_node_tls(
         });
     }
     for url in &server.opts.leaf_remotes {
-        let addr = normalize_leaf_url(url).unwrap();
+        let (addr, url_creds) = split_leaf_url(url).unwrap();
+        let auth = resolve_spoke_auth(&server.opts, url_creds).unwrap();
         let s = Arc::clone(&server);
         tokio::spawn(async move {
-            dial_loop(s, addr).await;
+            dial_loop(s, addr, auth).await;
         });
     }
     Node {
@@ -263,6 +279,19 @@ impl RawLeaf {
     /// Connect to a hub's leafnode port, read its INFO line, send CONNECT.
     /// Returns (peer, hub INFO json). Does NOT drain the snapshot.
     async fn connect(leaf_port: u16, connect_json: &str) -> (Self, serde_json::Value) {
+        Self::connect_inner(leaf_port, Some(connect_json)).await
+    }
+
+    /// Connect and read the hub INFO but send NO CONNECT — the test then
+    /// crafts it by hand (nonce-signed auth, rejection cases).
+    async fn connect_bare(leaf_port: u16) -> (Self, serde_json::Value) {
+        Self::connect_inner(leaf_port, None).await
+    }
+
+    async fn connect_inner(
+        leaf_port: u16,
+        connect_json: Option<&str>,
+    ) -> (Self, serde_json::Value) {
         let mut s = None;
         for _ in 0..50 {
             if let Ok(st) = TcpStream::connect(("127.0.0.1", leaf_port)).await {
@@ -290,10 +319,12 @@ impl RawLeaf {
         }
         assert!(info.starts_with("INFO "), "expected INFO, got {}", info);
         let info: serde_json::Value = serde_json::from_str(info["INFO ".len()..].trim()).unwrap();
-        w.write_all(format!("CONNECT {}\r\n", connect_json).as_bytes())
-            .await
-            .unwrap();
-        w.flush().await.unwrap();
+        if let Some(cj) = connect_json {
+            w.write_all(format!("CONNECT {}\r\n", cj).as_bytes())
+                .await
+                .unwrap();
+            w.flush().await.unwrap();
+        }
         let mut peer = Self {
             r,
             w,
@@ -1000,4 +1031,229 @@ async fn leaf_tls_rejects_plaintext_spoke() {
         0,
         "plaintext spoke established a TLS link"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Leafnode auth (hub verifies CONNECT credentials; spoke presents them)
+// ---------------------------------------------------------------------------
+
+fn fixture_path(name: &str) -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/compat/jwt-fixtures")
+        .join(name)
+}
+
+/// alice's public key = the `sub` of her real Go-issued user JWT.
+fn alice_pubkey() -> String {
+    let jwt = std::fs::read_to_string(fixture_path("alice.jwt")).unwrap();
+    rust_nats_server::jwt::DecodedJwt::decode(jwt.trim())
+        .unwrap()
+        .sub()
+        .unwrap()
+        .to_string()
+}
+
+#[tokio::test]
+async fn leaf_auth_user_pass_across_servers() {
+    // Hub demands leaf credentials; the spoke URL carries them (Go-style
+    // nats-leaf://user:pass@host:port).
+    let hub = spawn_leaf_node_full(CLUSTER, true, vec![], None, |o| {
+        o.leaf_auth_user = Some("leafu".into());
+        o.leaf_auth_pass = Some("leafp".into());
+    })
+    .await;
+    let spoke = spawn_leaf_node_full(
+        "leaf-test-spoke",
+        false,
+        vec![format!(
+            "nats-leaf://leafu:leafp@127.0.0.1:{}",
+            hub.leaf_port.unwrap()
+        )],
+        None,
+        |_| {},
+    )
+    .await;
+    wait_leaves(&hub.server, 1).await;
+
+    // Link works end to end.
+    let mut sub_hub = Raw::connect(hub.client_port).await;
+    sub_hub.send("SUB auth.up 1\r\n").await;
+    sub_hub.flush().await;
+    let mut pub_spoke = Raw::connect(spoke.client_port).await;
+    let mut deadline = 0;
+    loop {
+        pub_spoke.send_pub("auth.up", b"credentialed").await;
+        match tokio::time::timeout(Duration::from_millis(300), sub_hub.next_msg()).await {
+            Ok(m) => {
+                assert_eq!(m.payload, b"credentialed");
+                break;
+            }
+            Err(_) => {
+                deadline += 1;
+                assert!(deadline < 20, "auth'd leaf delivery never arrived");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn leaf_auth_rejects_bad_credentials() {
+    let hub = spawn_leaf_node_full(CLUSTER, true, vec![], None, |o| {
+        o.leaf_auth_user = Some("leafu".into());
+        o.leaf_auth_pass = Some("leafp".into());
+    })
+    .await;
+    let port = hub.leaf_port.unwrap();
+
+    // No credentials at all -> -ERR + close.
+    let (mut leaf, info) = RawLeaf::connect_bare(port).await;
+    assert_eq!(info["auth_required"].as_bool(), Some(true));
+    assert!(
+        info["nonce"].as_str().is_some(),
+        "nonce expected when auth is on"
+    );
+    leaf.send(r#"CONNECT {"name":"noauth"}"#).await;
+    leaf.send("\r\n").await;
+    match leaf.next().await {
+        LeafCommand::Err(msg) => assert!(msg.contains("Authorization Violation"), "{}", msg),
+        other => panic!("expected -ERR, got {:?}", other),
+    }
+    assert!(leaf.closed().await);
+
+    // Wrong password -> -ERR + close.
+    let (mut leaf, _) = RawLeaf::connect_bare(port).await;
+    leaf.send(r#"CONNECT {"name":"bad","user":"leafu","pass":"nope"}"#)
+        .await;
+    leaf.send("\r\n").await;
+    match leaf.next().await {
+        LeafCommand::Err(msg) => assert!(msg.contains("Authorization Violation"), "{}", msg),
+        other => panic!("expected -ERR, got {:?}", other),
+    }
+    assert!(leaf.closed().await);
+    wait_leaves(&hub.server, 0).await;
+
+    // Correct credentials -> link establishes.
+    let (mut leaf, _) = RawLeaf::connect_bare(port).await;
+    leaf.send(r#"CONNECT {"name":"good","user":"leafu","pass":"leafp","headers":true}"#)
+        .await;
+    leaf.send("\r\n").await;
+    let snap = leaf.drain(Duration::from_millis(400)).await;
+    assert!(
+        snap.iter().any(
+            |c| matches!(c, LeafCommand::LsPlus { subject, .. } if subject.starts_with("$LDS."))
+        ),
+        "accepted leaf must receive the interest snapshot: {:?}",
+        snap
+    );
+    wait_leaves(&hub.server, 1).await;
+}
+
+#[tokio::test]
+async fn leaf_auth_token() {
+    let hub = spawn_leaf_node_full(CLUSTER, true, vec![], None, |o| {
+        o.leaf_auth_token = Some("sekrit".into());
+    })
+    .await;
+    let port = hub.leaf_port.unwrap();
+
+    let (mut leaf, _) = RawLeaf::connect_bare(port).await;
+    leaf.send(r#"CONNECT {"name":"t","auth_token":"wrong"}"#)
+        .await;
+    leaf.send("\r\n").await;
+    match leaf.next().await {
+        LeafCommand::Err(msg) => assert!(msg.contains("Authorization Violation"), "{}", msg),
+        other => panic!("expected -ERR, got {:?}", other),
+    }
+    assert!(leaf.closed().await);
+
+    let (mut leaf, _) = RawLeaf::connect_bare(port).await;
+    leaf.send(r#"CONNECT {"name":"t","auth_token":"sekrit","headers":true}"#)
+        .await;
+    leaf.send("\r\n").await;
+    let snap = leaf.drain(Duration::from_millis(400)).await;
+    assert!(
+        snap.iter().any(|c| matches!(c, LeafCommand::LsPlus { .. })),
+        "token-authenticated leaf must receive the snapshot"
+    );
+    wait_leaves(&hub.server, 1).await;
+}
+
+#[tokio::test]
+async fn leaf_auth_nkey_nonce_signature() {
+    // Hub authorizes alice's nkey (global list, shared with client auth);
+    // the raw leaf must sign the per-connection INFO nonce with her seed.
+    let pubkey = alice_pubkey();
+    let hub = spawn_leaf_node_full(CLUSTER, true, vec![], None, |o| {
+        o.nkeys = vec![pubkey.clone()];
+    })
+    .await;
+    let port = hub.leaf_port.unwrap();
+    let seed_str = std::fs::read_to_string(fixture_path("alice.seed")).unwrap();
+    let seed = rust_nats_server::nkeys::decode_seed(seed_str.trim()).unwrap();
+
+    // Wrong signature (signs a different nonce) -> rejected.
+    let (mut leaf, info) = RawLeaf::connect_bare(port).await;
+    let nonce = info["nonce"].as_str().unwrap().to_string();
+    let bad_sig = rust_nats_server::nkeys::sign_nonce(&seed, b"not-the-real-nonce").unwrap();
+    leaf.send(&format!(
+        r#"CONNECT {{"name":"a","nkey":"{}","sig":"{}"}}"#,
+        pubkey, bad_sig
+    ))
+    .await;
+    leaf.send("\r\n").await;
+    match leaf.next().await {
+        LeafCommand::Err(msg) => assert!(msg.contains("Authorization Violation"), "{}", msg),
+        other => panic!("expected -ERR, got {:?}", other),
+    }
+    assert!(leaf.closed().await);
+
+    // Correct signature over THIS connection's fresh nonce -> accepted.
+    // (Nonces are per-connection; reusing the first connection's nonce
+    // would be rejected, which is exactly the point of the challenge.)
+    let (mut leaf, info2) = RawLeaf::connect_bare(port).await;
+    let nonce2 = info2["nonce"].as_str().unwrap();
+    assert_ne!(nonce2, nonce, "each connection must get a fresh nonce");
+    let sig = rust_nats_server::nkeys::sign_nonce(&seed, nonce2.as_bytes()).unwrap();
+    leaf.send(&format!(
+        r#"CONNECT {{"name":"a","nkey":"{}","sig":"{}","headers":true}}"#,
+        pubkey, sig
+    ))
+    .await;
+    leaf.send("\r\n").await;
+    let snap = leaf.drain(Duration::from_millis(400)).await;
+    assert!(
+        snap.iter().any(
+            |c| matches!(c, LeafCommand::LsPlus { subject, .. } if subject.starts_with("$LDS."))
+        ),
+        "nkey-authenticated leaf must receive the snapshot: {:?}",
+        snap
+    );
+    wait_leaves(&hub.server, 1).await;
+}
+
+#[tokio::test]
+async fn leaf_auth_creds_file_spoke() {
+    // Spoke uses alice.creds (JWT + seed); hub trusts the operator that
+    // issued it — the full decentralized chain over a leafnode link.
+    let operator_pub = std::fs::read_to_string(fixture_path("operator.pub"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let hub = spawn_leaf_node_full(CLUSTER, true, vec![], None, |o| {
+        o.trusted_operators = vec![operator_pub];
+        o.account_jwt_paths = vec![fixture_path("acctone.jwt").to_string_lossy().to_string()];
+    })
+    .await;
+    let spoke = spawn_leaf_node_full(
+        "leaf-test-spoke",
+        false,
+        vec![format!("nats-leaf://127.0.0.1:{}", hub.leaf_port.unwrap())],
+        None,
+        |o| {
+            o.leaf_creds = Some(fixture_path("alice.creds").to_string_lossy().to_string());
+        },
+    )
+    .await;
+    wait_leaves(&hub.server, 1).await;
+    assert_eq!(spoke.server.num_leaves(), 1);
 }

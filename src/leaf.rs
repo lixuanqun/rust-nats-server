@@ -193,16 +193,21 @@ pub async fn start(server: Arc<Server>) -> std::io::Result<()> {
         tracing::info!(%addr, "leafnode listener started");
     }
     for url in &server.opts.leaf_remotes {
-        let addr = match normalize_leaf_url(url) {
+        let (addr, url_creds) = match split_leaf_url(url) {
             Some(a) => a,
             None => {
                 tracing::error!(leaf = %url, "invalid leafnode remote URL, skipping");
                 continue;
             }
         };
+        // Per-remote credentials: URL user:pass wins, else the global
+        // --leaf-creds / --leaf-nkey-seed (resolved once; errors are fatal
+        // at startup like every other credential problem).
+        let auth = resolve_spoke_auth(&server.opts, url_creds)
+            .unwrap_or_else(|e| panic!("invalid leafnode credentials for {}: {}", url, e));
         let srv = Arc::clone(&server);
         tokio::spawn(async move {
-            dial_loop(srv, addr).await;
+            dial_loop(srv, addr, auth).await;
         });
     }
     Ok(())
@@ -210,26 +215,132 @@ pub async fn start(server: Arc<Server>) -> std::io::Result<()> {
 
 /// Strip a leafnode URL scheme (`nats-leaf://`, `leaf://`, `nats://`).
 pub fn normalize_leaf_url(url: &str) -> Option<String> {
+    split_leaf_url(url).map(|(addr, _)| addr)
+}
+
+/// Split a leafnode remote URL into `host:port` and optional `user:pass`
+/// credentials (Go remote URLs accept `nats-leaf://user:pass@host:port`).
+pub fn split_leaf_url(url: &str) -> Option<(String, Option<(String, String)>)> {
     let u = url.trim();
     let u = u
         .strip_prefix("nats-leaf://")
         .or_else(|| u.strip_prefix("leaf://"))
         .or_else(|| u.strip_prefix("nats://"))
         .unwrap_or(u);
-    if u.is_empty() || !u.contains(':') {
+    if u.is_empty() {
         return None;
     }
-    Some(u.to_string())
+    // user:pass@host:port — credentials optional; userinfo must not appear
+    // after the host part.
+    let (creds, hostport) = match u.rsplit_once('@') {
+        Some((userinfo, hp)) => {
+            let (user, pass) = userinfo.split_once(':')?;
+            if user.is_empty() {
+                return None;
+            }
+            (Some((user.to_string(), pass.to_string())), hp)
+        }
+        None => (None, u),
+    };
+    if hostport.is_empty() || !hostpart_has_port(hostport) {
+        return None;
+    }
+    Some((hostport.to_string(), creds))
+}
+
+fn hostpart_has_port(hp: &str) -> bool {
+    match hp.rsplit_once(':') {
+        Some((_, port)) => !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
+        None => false,
+    }
+}
+
+/// Credentials a soliciting leaf presents in its CONNECT.
+#[derive(Clone, Debug)]
+pub enum SpokeAuth {
+    None,
+    UserPass(String, String),
+    /// nkey + signature over the hub's INFO nonce.
+    Nkey {
+        pubkey: String,
+        seed: [u8; 32],
+    },
+    /// user JWT + signature over the hub's INFO nonce (.creds file).
+    Creds {
+        jwt: String,
+        seed: [u8; 32],
+    },
+}
+
+/// Resolve spoke credentials: URL user:pass first, then --leaf-creds, then
+/// --leaf-nkey-seed (inline "S..." or a file path), else no credentials.
+pub fn resolve_spoke_auth(
+    opts: &crate::opts::Options,
+    url_creds: Option<(String, String)>,
+) -> Result<SpokeAuth, String> {
+    if let Some((u, p)) = url_creds {
+        return Ok(SpokeAuth::UserPass(u, p));
+    }
+    if let Some(path) = &opts.leaf_creds {
+        let (jwt, seed) = parse_creds_file(path)?;
+        return Ok(SpokeAuth::Creds { jwt, seed });
+    }
+    if let Some(spec) = &opts.leaf_nkey_seed {
+        let seed_str = if spec.trim_start().starts_with('S') && !spec.contains('\n') {
+            spec.trim().to_string()
+        } else {
+            std::fs::read_to_string(spec)
+                .map_err(|e| format!("cannot read seed file {}: {}", spec, e))?
+                .trim()
+                .to_string()
+        };
+        let seed = crate::nkeys::decode_seed(&seed_str)?;
+        let pubkey = crate::nkeys::pubkey_from_seed(&seed)?;
+        return Ok(SpokeAuth::Nkey { pubkey, seed });
+    }
+    Ok(SpokeAuth::None)
+}
+
+/// Parse a NATS `.creds` file: the user JWT between the
+/// `BEGIN NATS USER JWT` markers and the seed between
+/// `BEGIN USER NKEY SEED` markers (Go's credsRe equivalent).
+pub fn parse_creds_file(path: &str) -> Result<(String, [u8; 32]), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {}", path, e))?;
+    let grab = |begin: &str| -> Option<String> {
+        let mut hit = false;
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with("-----BEGIN") && t.contains(begin) {
+                hit = true;
+                continue;
+            }
+            if hit {
+                if t.starts_with("-----END") || t.is_empty() && false {
+                    return None;
+                }
+                if !t.is_empty() {
+                    return Some(t.to_string());
+                }
+            }
+        }
+        None
+    };
+    let jwt = grab("NATS USER JWT").ok_or("no user JWT block in creds file")?;
+    let seed_str = grab("USER NKEY SEED").ok_or("no NKEY seed block in creds file")?;
+    let seed = crate::nkeys::decode_seed(&seed_str)?;
+    Ok((jwt, seed))
 }
 
 /// Outbound leaf: connect to a remote hub, serve until it drops, retry.
-pub async fn dial_loop(server: Arc<Server>, addr: String) {
+pub async fn dial_loop(server: Arc<Server>, addr: String, auth: SpokeAuth) {
     loop {
         match TcpStream::connect(&addr).await {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
                 tracing::info!(%addr, "leafnode connected (outbound)");
-                if let Err(e) = handle_leaf_dial(Arc::clone(&server), stream, &addr).await {
+                if let Err(e) =
+                    handle_leaf_dial(Arc::clone(&server), stream, &addr, auth.clone()).await
+                {
                     tracing::warn!(%addr, error = %e, "leafnode closed");
                 }
             }
@@ -275,9 +386,16 @@ async fn handle_leaf_accept(
     advertise_url: String,
 ) -> Result<(), String> {
     let leaf_id = server.next_leaf_id();
+    // Fresh per-connection nonce whenever any leaf credential check could
+    // apply (token/user-pass, nkey list, or JWT operators), Go parity.
+    let nonce = if hub_auth_active(&server.opts) {
+        Some(crate::nkeys::generate_nonce())
+    } else {
+        None
+    };
     let info_line = format!(
         "INFO {}\r\n",
-        leaf_info_json(&server, leaf_id, &advertise_url)
+        leaf_info_json(&server, leaf_id, &advertise_url, nonce.as_deref())
     );
     stream
         .write_all(info_line.as_bytes())
@@ -289,10 +407,32 @@ async fn handle_leaf_accept(
         .map_err(|e| format!("cannot flush leafnode INFO: {}", e))?;
     match &server.leaf_tls_acceptor {
         Some(acc) => match acc.accept(stream).await {
-            Ok(tls) => steady_leaf(&server, tls, leaf_id, None, Vec::new()).await,
+            Ok(tls) => {
+                steady_leaf(
+                    &server,
+                    tls,
+                    leaf_id,
+                    None,
+                    Vec::new(),
+                    SpokeAuth::None,
+                    nonce,
+                )
+                .await
+            }
             Err(e) => Err(format!("leafnode TLS handshake failed: {}", e)),
         },
-        None => steady_leaf(&server, stream, leaf_id, None, Vec::new()).await,
+        None => {
+            steady_leaf(
+                &server,
+                stream,
+                leaf_id,
+                None,
+                Vec::new(),
+                SpokeAuth::None,
+                nonce,
+            )
+            .await
+        }
     }
 }
 
@@ -302,6 +442,7 @@ async fn handle_leaf_dial(
     server: Arc<Server>,
     stream: TcpStream,
     addr: &str,
+    auth: SpokeAuth,
 ) -> Result<(), String> {
     let leaf_id = server.next_leaf_id();
     let (rd, wr) = stream.into_split();
@@ -331,24 +472,28 @@ async fn handle_leaf_dial(
             .or_else(|_| rustls::pki_types::ServerName::try_from("localhost".to_string()))
             .expect("localhost is a valid server name");
         match conn.connect(name, plain).await {
-            Ok(tls) => steady_leaf(&server, tls, leaf_id, Some(info), leftover).await,
+            Ok(tls) => steady_leaf(&server, tls, leaf_id, Some(info), leftover, auth, None).await,
             Err(e) => Err(format!("leafnode TLS handshake failed: {}", e)),
         }
     } else {
-        steady_leaf(&server, plain, leaf_id, Some(info), leftover).await
+        steady_leaf(&server, plain, leaf_id, Some(info), leftover, auth, None).await
     }
 }
 
 /// Steady state of one leafnode connection. `hub_info` is Some on the
 /// soliciting side (already read during the handshake): the leaf is
 /// registered from it and CONNECT is sent first. On the accept side the
-/// leaf registers when the spoke's CONNECT arrives.
+/// leaf registers when the spoke's CONNECT arrives; `hub_nonce` is the
+/// challenge this hub sent in its INFO (None when no auth is configured).
+#[allow(clippy::too_many_arguments)]
 async fn steady_leaf<S>(
     server: &Server,
     stream: S,
     leaf_id: u64,
     hub_info: Option<serde_json::Value>,
     leftover: Vec<u8>,
+    spoke_auth: SpokeAuth,
+    hub_nonce: Option<String>,
 ) -> Result<(), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -372,7 +517,11 @@ where
     // arrives before CONNECT ("Authorization Violation", leafnode.go) —
     // then register, which sends our LS+ snapshot.
     if let Some(v) = &hub_info {
-        let connect = format!("CONNECT {}\r\n", leaf_connect_json(server));
+        let hub_nonce = v.get("nonce").and_then(|n| n.as_str());
+        let connect = format!(
+            "CONNECT {}\r\n",
+            leaf_connect_json(server, &spoke_auth, hub_nonce)?
+        );
         if tx.send(Bytes::from(connect)).await.is_err() {
             return Err("leafnode closed during handshake".into());
         }
@@ -455,6 +604,14 @@ where
                         {
                             send_err(&tx, "Leafnode compression not supported");
                             return Err("leafnode compression not supported".into());
+                        }
+                        // Credential checks (token / user-pass / nkey+sig /
+                        // jwt+sig over this connection's nonce), Go parity.
+                        if let Err(e) = authenticate_leaf_connect(server, &v, hub_nonce.as_deref())
+                        {
+                            tracing::debug!(leaf = leaf_id, error = %e, "leafnode auth failed");
+                            send_err(&tx, "Authorization Violation");
+                            return Err(format!("leafnode authorization violation: {}", e));
                         }
                         let account = v
                             .get("remote_account")
@@ -742,9 +899,15 @@ pub fn lmsg_frame(
 /// INFO a hub sends immediately on accepting a leafnode connection. Go
 /// leaves require a non-zero `client_id` AND a `leafnode_urls` array (or
 /// `info_on_connect`), else they close with "attempted to connect to wrong
-/// port" (leafnode.go processLeafnodeInfo).
-fn leaf_info_json(server: &Server, leaf_id: u64, advertise_url: &str) -> String {
-    serde_json::json!({
+/// port" (leafnode.go processLeafnodeInfo). `nonce` is the per-connection
+/// auth challenge, present exactly when any credential check is configured.
+fn leaf_info_json(
+    server: &Server,
+    leaf_id: u64,
+    advertise_url: &str,
+    nonce: Option<&str>,
+) -> String {
+    let mut v = serde_json::json!({
         "server_id": server.server_id,
         "server_name": server.opts.server_name,
         "version": env!("CARGO_PKG_VERSION"),
@@ -752,22 +915,31 @@ fn leaf_info_json(server: &Server, leaf_id: u64, advertise_url: &str) -> String 
         "host": server.opts.host,
         "port": server.opts.leaf_listen.unwrap_or(0),
         "headers": true,
-        "auth_required": false,
+        "auth_required": nonce.is_some(),
         "tls_required": server.leaf_tls_acceptor.is_some(),
         "max_payload": server.opts.max_payload,
         "client_id": leaf_id,
         "cluster": server.opts.cluster_name,
         "leafnode_urls": [advertise_url],
         "proto": 1,
-    })
-    .to_string()
+    });
+    if let Some(n) = nonce {
+        v["nonce"] = serde_json::Value::String(n.to_string());
+    }
+    v.to_string()
 }
 
 /// CONNECT a soliciting leaf sends after reading the hub's INFO. Must NOT
 /// contain "lang" (Go treats that as a client on the wrong port). The
 /// cluster name must differ from the hub's or Go closes the link.
-fn leaf_connect_json(server: &Server) -> String {
-    serde_json::json!({
+/// Credentials (user/pass, or nkey/jwt + signature over the hub nonce) are
+/// attached per the resolved spoke auth.
+fn leaf_connect_json(
+    server: &Server,
+    auth: &SpokeAuth,
+    hub_nonce: Option<&str>,
+) -> Result<String, String> {
+    let mut v = serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "server_id": server.server_id,
         "name": server.opts.server_name,
@@ -776,8 +948,97 @@ fn leaf_connect_json(server: &Server) -> String {
         "remote_account": GLOBAL_ACCOUNT,
         "jetstream": server.js.is_some(),
         "protocol": 1,
+    });
+    match auth {
+        SpokeAuth::None => {}
+        SpokeAuth::UserPass(user, pass) => {
+            v["user"] = serde_json::Value::String(user.clone());
+            v["pass"] = serde_json::Value::String(pass.clone());
+        }
+        SpokeAuth::Nkey { pubkey, seed } => {
+            let sig = crate::nkeys::sign_nonce(seed, nonce_bytes(hub_nonce)?)?;
+            v["nkey"] = serde_json::Value::String(pubkey.clone());
+            v["sig"] = serde_json::Value::String(sig);
+        }
+        SpokeAuth::Creds { jwt, seed } => {
+            let sig = crate::nkeys::sign_nonce(seed, nonce_bytes(hub_nonce)?)?;
+            v["jwt"] = serde_json::Value::String(jwt.clone());
+            v["sig"] = serde_json::Value::String(sig);
+        }
+    }
+    Ok(v.to_string())
+}
+
+fn nonce_bytes(nonce: Option<&str>) -> Result<&[u8], String> {
+    Ok(match nonce {
+        Some(n) if !n.is_empty() => n.as_bytes(),
+        _ => return Err("hub requires authentication but sent no nonce".into()),
     })
-    .to_string()
+}
+
+/// Does this hub enforce any leafnode credential check? (token, user/pass,
+/// the global nkey list, or JWT operators — the latter two are shared with
+/// client auth, matching Go where leafnode users resolve the same way.)
+fn hub_auth_active(opts: &crate::opts::Options) -> bool {
+    opts.leaf_auth_token.is_some()
+        || opts.leaf_auth_user.is_some()
+        || !opts.nkeys.is_empty()
+        || !opts.trusted_operators.is_empty()
+}
+
+/// Validate a spoke's CONNECT credentials against this hub's config.
+/// Order mirrors Go's leafnode auth: jwt+sig, then nkey+sig, then
+/// user/pass, then token; with auth configured but no matching credential
+/// the connection is rejected.
+fn authenticate_leaf_connect(
+    server: &Server,
+    v: &serde_json::Value,
+    nonce: Option<&str>,
+) -> Result<(), String> {
+    let opts = &server.opts;
+    if !hub_auth_active(opts) {
+        return Ok(());
+    }
+    // 1) User JWT + nonce signature (decentralized auth; the account chain
+    //    is verified exactly like client JWT auth).
+    if let Some(jwt) = v.get("jwt").and_then(|j| j.as_str()) {
+        if opts.trusted_operators.is_empty() {
+            return Err("JWT presented but no trusted operators configured".into());
+        }
+        return crate::client::authenticate_jwt(server, jwt, Some(v), nonce).map(|_| ());
+    }
+    // 2) NKey + nonce signature (allowed keys: the global nkey list).
+    if let Some(nk) = v.get("nkey").and_then(|n| n.as_str()) {
+        if !opts.nkeys.iter().any(|k| k == nk) {
+            return Err("nkey not authorized".into());
+        }
+        let (_, pk) = crate::nkeys::decode_pubkey_any(nk)
+            .map_err(|_| "Authorization Violation: bad nkey".to_string())?;
+        let sig = crate::nkeys::decode_sig(v.get("sig").and_then(|s| s.as_str()).unwrap_or(""))
+            .map_err(|_| "Authorization Violation: bad signature encoding".to_string())?;
+        if crate::nkeys::verify_sig(&pk, nonce.unwrap_or("").as_bytes(), &sig) {
+            return Ok(());
+        }
+        return Err("nonce signature verification failed".into());
+    }
+    // 3) user/pass.
+    if let (Some(u), Some(p)) = (&opts.leaf_auth_user, &opts.leaf_auth_pass) {
+        let cu = v.get("user").and_then(|x| x.as_str()).unwrap_or("");
+        let cp = v.get("pass").and_then(|x| x.as_str()).unwrap_or("");
+        if crate::client::ct_eq(cu, u) && crate::client::ct_eq(cp, p) {
+            return Ok(());
+        }
+        return Err("user/pass mismatch".into());
+    }
+    // 4) token.
+    if let Some(t) = &opts.leaf_auth_token {
+        let ct = v.get("auth_token").and_then(|x| x.as_str()).unwrap_or("");
+        if crate::client::ct_eq(ct, t) {
+            return Ok(());
+        }
+        return Err("token mismatch".into());
+    }
+    Err("Authorization Violation".into())
 }
 
 // ---------------------------------------------------------------------------
@@ -1331,7 +1592,7 @@ mod tests {
     #[test]
     fn connect_json_has_no_lang() {
         let server = Server::new(crate::opts::Options::default());
-        let j = leaf_connect_json(&server);
+        let j = leaf_connect_json(&server, &SpokeAuth::None, None).unwrap();
         assert!(!j.contains("lang"), "{}", j);
         assert!(j.contains("\"headers\":true"));
         assert!(j.contains("\"remote_account\":\"$G\""));
@@ -1340,17 +1601,58 @@ mod tests {
     }
 
     #[test]
+    fn connect_json_carries_user_pass() {
+        let server = Server::new(crate::opts::Options::default());
+        let auth = SpokeAuth::UserPass("leafu".into(), "leafp".into());
+        let v: serde_json::Value =
+            serde_json::from_str(&leaf_connect_json(&server, &auth, None).unwrap()).unwrap();
+        assert_eq!(v["user"].as_str(), Some("leafu"));
+        assert_eq!(v["pass"].as_str(), Some("leafp"));
+    }
+
+    #[test]
+    fn connect_json_signs_nonce_with_nkey() {
+        let server = Server::new(crate::opts::Options::default());
+        // alice.seed: real Go-generated fixture (see jwt-fixtures README).
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compat/jwt-fixtures");
+        let seed_str = std::fs::read_to_string(dir.join("alice.seed")).unwrap();
+        let seed = crate::nkeys::decode_seed(seed_str.trim()).unwrap();
+        let pubkey = crate::nkeys::pubkey_from_seed(&seed).unwrap();
+        let auth = SpokeAuth::Nkey {
+            pubkey: pubkey.clone(),
+            seed,
+        };
+        let nonce = crate::nkeys::generate_nonce();
+        let v: serde_json::Value =
+            serde_json::from_str(&leaf_connect_json(&server, &auth, Some(&nonce)).unwrap())
+                .unwrap();
+        assert_eq!(v["nkey"].as_str(), Some(pubkey.as_str()));
+        let sig = crate::nkeys::decode_sig(v["sig"].as_str().unwrap()).unwrap();
+        let pk = crate::nkeys::decode_user_pubkey(&pubkey).unwrap();
+        assert!(crate::nkeys::verify_sig(&pk, nonce.as_bytes(), &sig));
+        // Missing nonce with signed auth is an error, not a silent skip.
+        assert!(leaf_connect_json(&server, &auth, None).is_err());
+    }
+
+    #[test]
     fn info_json_satisfies_go_leaf_checks() {
         let server = Server::new(crate::opts::Options {
             leaf_listen: Some(7422),
             ..Default::default()
         });
-        let j = leaf_info_json(&server, 9, "nats-leaf://127.0.0.1:7422");
+        let j = leaf_info_json(&server, 9, "nats-leaf://127.0.0.1:7422", None);
         let v: serde_json::Value = serde_json::from_str(&j).unwrap();
         // Go: info.CID != 0 && (LeafNodeURLs != nil || InfoOnConnect)
         assert_ne!(v["client_id"].as_u64(), Some(0));
         assert!(v["leafnode_urls"].is_array());
         assert_eq!(v["headers"].as_bool(), Some(true));
+        assert_eq!(v["auth_required"].as_bool(), Some(false));
+        // With a nonce, auth_required flips and the challenge rides along.
+        let j = leaf_info_json(&server, 9, "nats-leaf://127.0.0.1:7422", Some("abc123"));
+        let v: serde_json::Value = serde_json::from_str(&j).unwrap();
+        assert_eq!(v["auth_required"].as_bool(), Some(true));
+        assert_eq!(v["nonce"].as_str(), Some("abc123"));
     }
 
     #[test]
@@ -1369,5 +1671,18 @@ mod tests {
         );
         assert_eq!(normalize_leaf_url("h:7422").as_deref(), Some("h:7422"));
         assert_eq!(normalize_leaf_url("nats-leaf://"), None);
+    }
+
+    #[test]
+    fn url_credentials_split() {
+        let (addr, creds) = split_leaf_url("nats-leaf://leafu:leafp@h:7422").unwrap();
+        assert_eq!(addr, "h:7422");
+        assert_eq!(creds, Some(("leafu".to_string(), "leafp".to_string())));
+        // No userinfo -> no creds; port is mandatory.
+        let (addr, creds) = split_leaf_url("nats-leaf://h:7422").unwrap();
+        assert_eq!(addr, "h:7422");
+        assert!(creds.is_none());
+        assert!(split_leaf_url("nats-leaf://user@h:7422").is_none());
+        assert!(split_leaf_url("nats-leaf://h").is_none());
     }
 }

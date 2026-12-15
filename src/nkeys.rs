@@ -153,6 +153,46 @@ pub fn verify_sig(pubkey: &[u8; 32], nonce: &[u8], sig: &[u8]) -> bool {
     pk.verify(nonce, sig).is_ok()
 }
 
+/// Decode a strkey seed ("S...") into the raw 32-byte Ed25519 private key.
+/// Seeds decode to 36 bytes: 2 prefix bytes (version 18 = seed) + key +
+/// CRC16; the key sits at [2..34].
+pub fn decode_seed(s: &str) -> Result<[u8; 32], String> {
+    let raw = base32_decode(s.trim())?;
+    if raw.len() != 36 {
+        return Err(format!("seed decodes to {} bytes, expected 36", raw.len()));
+    }
+    let crc = u16::from_le_bytes([raw[34], raw[35]]);
+    if crc16(&raw[..34]) != crc {
+        return Err("bad seed CRC16".into());
+    }
+    if raw[0] >> 3 != 18 {
+        return Err("not a seed (strkey version mismatch)".into());
+    }
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&raw[2..34]);
+    Ok(key)
+}
+
+/// Sign `nonce` with a raw Ed25519 seed; returns the CONNECT `sig`
+/// encoding (base64 RawURL), matching Go nkeys' Sign output format.
+pub fn sign_nonce(seed: &[u8; 32], nonce: &[u8]) -> Result<String, String> {
+    use ring::signature::Ed25519KeyPair;
+    let kp = Ed25519KeyPair::from_seed_unchecked(seed)
+        .map_err(|e| format!("unusable signing key: {}", e))?;
+    Ok(URL_SAFE_NO_PAD.encode(kp.sign(nonce).as_ref()))
+}
+
+/// Public key ("U...") derived from a raw seed — used to pair a signed
+/// nonce with its identity in CONNECT.
+pub fn pubkey_from_seed(seed: &[u8; 32]) -> Result<String, String> {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let kp = Ed25519KeyPair::from_seed_unchecked(seed)
+        .map_err(|e| format!("unusable signing key: {}", e))?;
+    let mut pk = [0u8; 32];
+    pk.copy_from_slice(kp.public_key().as_ref());
+    Ok(encode_user_pubkey(&pk))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -268,5 +308,37 @@ mod tests {
         let encoded = encode_user_pubkey(&pubkey);
         assert!(encoded.starts_with('U'));
         assert_eq!(decode_user_pubkey(&encoded).unwrap(), pubkey);
+    }
+
+    // Cross-validation with REAL Go-generated fixtures: alice.seed must
+    // derive alice's public key (the `sub` of her Go-issued user JWT) and
+    // its nonce signature must verify with ring.
+    #[test]
+    fn seed_sign_verify_roundtrip_real_fixture() {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compat/jwt-fixtures");
+        let seed_str = std::fs::read_to_string(dir.join("alice.seed")).unwrap();
+        let alice_jwt = std::fs::read_to_string(dir.join("alice.jwt")).unwrap();
+        let d = crate::jwt::DecodedJwt::decode(alice_jwt.trim()).unwrap();
+        let expected_pub = d.sub().unwrap().to_string();
+
+        let seed = decode_seed(seed_str.trim()).unwrap();
+        assert_eq!(pubkey_from_seed(&seed).unwrap(), expected_pub);
+
+        let nonce = generate_nonce();
+        let sig = sign_nonce(&seed, nonce.as_bytes()).unwrap();
+        let pk = decode_user_pubkey(&expected_pub).unwrap();
+        assert!(verify_sig(
+            &pk,
+            nonce.as_bytes(),
+            &decode_sig(&sig).unwrap()
+        ));
+    }
+
+    #[test]
+    fn decode_seed_rejects_non_seed() {
+        // A public key is not a seed (version bits differ).
+        assert!(decode_seed("UCYPHDYYZLBY3VXWKMKWH5M7CZAZALLU4GEGPGQTM5TZVX6KFEHUVS37").is_err());
+        assert!(decode_seed("not-base32!").is_err());
     }
 }

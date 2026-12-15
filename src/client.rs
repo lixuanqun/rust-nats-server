@@ -435,7 +435,7 @@ fn send_ok(tx: &mpsc::Sender<Bytes>, verbose: bool) {
 
 /// Constant-time string equality, to avoid leaking credential contents
 /// through comparison timing.
-fn ct_eq(a: &str, b: &str) -> bool {
+pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     if a.len() != b.len() {
         return false;
@@ -452,7 +452,7 @@ fn ct_eq(a: &str, b: &str) -> bool {
 /// preloaded accounts, checks the INFO nonce signature with the user's
 /// nkey (bearer tokens are exempt, matching Go), and returns the account
 /// name to bind plus the user's pub/sub permissions.
-fn authenticate_jwt(
+pub(crate) fn authenticate_jwt(
     server: &Server,
     token: &str,
     connect: Option<&serde_json::Value>,

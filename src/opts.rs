@@ -108,6 +108,18 @@ pub struct Options {
     /// requires + verifies spoke client certificates. Without it,
     /// leafnode TLS is encryption-only.
     pub leaf_tls_ca: Option<String>,
+    /// Hub side: token a leaf's CONNECT must carry (`auth_token`).
+    pub leaf_auth_token: Option<String>,
+    /// Hub side: user a leaf's CONNECT must carry (with `leaf_auth_pass`).
+    pub leaf_auth_user: Option<String>,
+    /// Hub side: password paired with `leaf_auth_user`.
+    pub leaf_auth_pass: Option<String>,
+    /// Spoke side: path to a `.creds` file (user JWT + NKey seed); the
+    /// CONNECT carries `jwt` + a `sig` over the hub's INFO nonce.
+    pub leaf_creds: Option<String>,
+    /// Spoke side: inline NKey seed ("S...") or path to a file holding
+    /// one; the CONNECT carries `nkey` + a `sig` over the hub's nonce.
+    pub leaf_nkey_seed: Option<String>,
 }
 
 impl Default for Options {
@@ -138,6 +150,11 @@ impl Default for Options {
             leaf_tls_cert: None,
             leaf_tls_key: None,
             leaf_tls_ca: None,
+            leaf_auth_token: None,
+            leaf_auth_user: None,
+            leaf_auth_pass: None,
+            leaf_creds: None,
+            leaf_nkey_seed: None,
         }
     }
 }

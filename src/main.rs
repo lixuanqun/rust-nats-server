@@ -45,6 +45,13 @@ OPTIONS:
         --leaf-tls-key <F>      INFO first, then upgrades; both together)
         --leaf-tls-ca <F>       PEM trust anchors for leafnode peers:
                                 enables mutual cert validation
+        --leaf-auth-token <T>   Hub: require token T in leaf CONNECT
+        --leaf-auth-user <U>    Hub: require user U in leaf CONNECT
+        --leaf-auth-pass <P>    Hub: password paired with --leaf-auth-user
+        --leaf-creds <FILE>     Spoke: .creds file (JWT + seed); CONNECT
+                                carries jwt + sig over the hub nonce
+        --leaf-nkey-seed <S|F>  Spoke: NKey seed (S... inline or file);
+                                CONNECT carries nkey + sig
         --tls-cert <FILE>       PEM certificate chain (enables client TLS)
         --tls-key <FILE>        PEM private key (with --tls-cert)
     -J, --jetstream             Enable JetStream (persistent streams)
@@ -78,6 +85,9 @@ async fn main() -> Result<()> {
     }
     if opts.leaf_tls_cert.is_some() != opts.leaf_tls_key.is_some() {
         bail!("--leaf-tls-cert and --leaf-tls-key must be specified together");
+    }
+    if opts.leaf_auth_user.is_some() != opts.leaf_auth_pass.is_some() {
+        bail!("--leaf-auth-user and --leaf-auth-pass must be specified together");
     }
     let server = Server::new(opts);
 
@@ -234,6 +244,22 @@ fn parse_args() -> Result<Options> {
             }
             "--leaf-tls-ca" => {
                 o.leaf_tls_ca = Some(args.next().context("--leaf-tls-ca requires a value")?);
+            }
+            "--leaf-auth-token" => {
+                o.leaf_auth_token =
+                    Some(args.next().context("--leaf-auth-token requires a value")?);
+            }
+            "--leaf-auth-user" => {
+                o.leaf_auth_user = Some(args.next().context("--leaf-auth-user requires a value")?);
+            }
+            "--leaf-auth-pass" => {
+                o.leaf_auth_pass = Some(args.next().context("--leaf-auth-pass requires a value")?);
+            }
+            "--leaf-creds" => {
+                o.leaf_creds = Some(args.next().context("--leaf-creds requires a value")?);
+            }
+            "--leaf-nkey-seed" => {
+                o.leaf_nkey_seed = Some(args.next().context("--leaf-nkey-seed requires a value")?);
             }
             "--max-payload" => {
                 let v = args.next().context("--max-payload requires a value")?;
