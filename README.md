@@ -82,7 +82,12 @@ with environment — treat these as a baseline, not a verdict.
 
 ## Quickstart
 
+Grab a prebuilt binary (Linux musl/glibc, macOS x86/ARM, Windows) from
+[Releases](https://github.com/lixuanqun/rust-nats-server/releases), or build
+from source:
+
 ```bash
+cargo build --release    # binary at target/release/rust-nats-server
 cargo run --release -- --port 4222
 ```
 
