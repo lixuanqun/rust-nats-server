@@ -26,6 +26,12 @@ pub struct Stream {
     pub allow_rollup: bool,
     /// Message TTL in ns; 0 disables age-based eviction.
     pub max_age_ns: u64,
+    /// De-duplication window in ns (0 = disabled). Publishes carrying a
+    /// `Nats-Msg-Id` header seen again within the window are acked with
+    /// `duplicate: true` and not re-stored (Go's duplicate_window).
+    pub duplicate_window_ns: u64,
+    /// msgId -> (seq, capture-time ns) for de-duplication, pruned lazily.
+    dedup: Mutex<HashMap<String, (u64, u64)>>,
     pub store: Mutex<Box<dyn MsgStore>>,
     pub consumers: RwLock<HashMap<String, Arc<Consumer>>>,
     /// Stream directory (file storage only); holds config.json, msgs.log
@@ -229,6 +235,10 @@ impl Stream {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         let max_age_ns = config.get("max_age").and_then(|v| v.as_u64()).unwrap_or(0);
+        let duplicate_window_ns = config
+            .get("duplicate_window")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         let subjects: Vec<String> = config
             .get("subjects")
             .and_then(|s| s.as_array())
@@ -261,6 +271,8 @@ impl Stream {
             max_msgs_per_subject,
             allow_rollup,
             max_age_ns,
+            duplicate_window_ns,
+            dedup: Mutex::new(HashMap::new()),
             store: Mutex::new(store),
             consumers: RwLock::new(HashMap::new()),
             dir,
@@ -277,14 +289,17 @@ impl Stream {
         }
     }
 
-    /// Capture one published message; returns the assigned stream sequence.
+    /// Capture one published message; returns (assigned stream sequence,
+    /// is_duplicate). A `Nats-Msg-Id` seen again within `duplicate_window`
+    /// yields the original seq with is_duplicate=true and is NOT re-stored
+    /// (Go's de-duplication; the PubAck carries "duplicate": true).
     pub fn capture(
         &self,
         subject: &str,
         headers: &[u8],
         body: &[u8],
         ts_ns: u64,
-    ) -> Result<u64, JsError> {
+    ) -> Result<(u64, bool), JsError> {
         if self.max_msg_size > 0 && body.len() as i64 > self.max_msg_size {
             return Err(JsError {
                 code: 400,
@@ -292,7 +307,21 @@ impl Stream {
                 description: "message size exceeds max_msg_size".into(),
             });
         }
+        let msg_id = if self.duplicate_window_ns > 0 {
+            header_value(headers, "Nats-Msg-Id")
+        } else {
+            None
+        };
         let mut store = self.store.lock().unwrap();
+        // De-dup check first: lock order is always store -> dedup.
+        if let Some(id) = &msg_id {
+            let mut dedup = self.dedup.lock().unwrap();
+            let cutoff = ts_ns.saturating_sub(self.duplicate_window_ns);
+            dedup.retain(|_, (_, t)| *t >= cutoff);
+            if let Some((seq, _)) = dedup.get(id) {
+                return Ok((*seq, true));
+            }
+        }
         // Conditional publishes (Go parity, KV create/update semantics):
         // expected-sequence headers must match current store state or the
         // publish is rejected with 10071 "wrong last sequence: <current>".
@@ -360,7 +389,11 @@ impl Stream {
                 None => {}
             }
         }
-        Ok(seq)
+        // Record the msgId for future de-duplication within the window.
+        if let Some(id) = msg_id {
+            self.dedup.lock().unwrap().insert(id, (seq, ts_ns));
+        }
+        Ok((seq, false))
     }
 
     /// Evict messages older than `max_age` (periodic sweep from the server

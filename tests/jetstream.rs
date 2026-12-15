@@ -2013,3 +2013,56 @@ async fn push_flow_control_pacing() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ---- duplicate_window de-duplication ----
+
+#[tokio::test]
+async fn duplicate_window_dedupes_by_msg_id() {
+    let dir = tmpdir("dedup");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    // 60s de-dup window (nanoseconds on the wire).
+    c.request(
+        "$JS.API.STREAM.CREATE.dd",
+        br#"{"name":"dd","subjects":["dd.>"],"duplicate_window":60000000000}"#,
+    )
+    .await
+    .json();
+    c.send("SUB _INBOX.dd 1\r\n").await;
+
+    let hdr = b"NATS/1.0\r\nNats-Msg-Id: m1\r\n\r\n";
+    // First publish -> seq 1, not a duplicate.
+    c.send_hpub_reply("dd.a", "_INBOX.dd", hdr, b"v1").await;
+    let f = c.next_frame().await;
+    let v: serde_json::Value = serde_json::from_slice(f.data()).unwrap();
+    assert_eq!(v["seq"], 1);
+    assert!(
+        v.get("duplicate").is_none(),
+        "first publish must not be duplicate: {}",
+        v
+    );
+
+    // Same msg id within the window -> duplicate:true, original seq.
+    c.send_hpub_reply("dd.a", "_INBOX.dd", hdr, b"v1-again")
+        .await;
+    let f = c.next_frame().await;
+    let v: serde_json::Value = serde_json::from_slice(f.data()).unwrap();
+    assert_eq!(v["seq"], 1, "duplicate returns original seq: {}", v);
+    assert_eq!(v["duplicate"], true, "duplicate flag set: {}", v);
+
+    // Only one message was stored.
+    let v = c.request("$JS.API.STREAM.INFO.dd", b"").await.json();
+    assert_eq!(
+        v["state"]["messages"], 1,
+        "duplicate must not be stored: {}",
+        v["state"]
+    );
+
+    // A different msg id -> new seq 2.
+    let hdr2 = b"NATS/1.0\r\nNats-Msg-Id: m2\r\n\r\n";
+    c.send_hpub_reply("dd.a", "_INBOX.dd", hdr2, b"v2").await;
+    let f = c.next_frame().await;
+    let v: serde_json::Value = serde_json::from_slice(f.data()).unwrap();
+    assert_eq!(v["seq"], 2, "{}", v);
+    std::fs::remove_dir_all(&dir).ok();
+}

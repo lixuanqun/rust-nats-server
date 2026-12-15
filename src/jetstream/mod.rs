@@ -42,6 +42,10 @@ pub struct JetStream {
     eph_counter: AtomicU64,
 }
 
+/// First-stream capture outcome for a PubAck: stream name plus either
+/// (seq, is_duplicate) or the rejection error.
+type CaptureAck = (String, Result<(u64, bool), JsError>);
+
 impl JetStream {
     /// Create the store directory tree and replay persisted streams and
     /// durable consumers.
@@ -698,7 +702,7 @@ impl JetStream {
             return;
         }
         let ts = now_ns();
-        let mut first_ack: Option<(String, Result<u64, JsError>)> = None;
+        let mut first_ack: Option<CaptureAck> = None;
         for name in &names {
             let stream = {
                 let streams = self.streams.read().unwrap();
@@ -706,17 +710,20 @@ impl JetStream {
             };
             let Some(stream) = stream else { continue };
             match stream.capture(subject, headers.unwrap_or(&[]), payload, ts) {
-                Ok(seq) => {
+                Ok((seq, duplicate)) => {
                     if first_ack.is_none() {
-                        first_ack = Some((name.clone(), Ok(seq)));
+                        first_ack = Some((name.clone(), Ok((seq, duplicate))));
                     }
-                    let consumers: Vec<Arc<Consumer>> =
-                        stream.consumers.read().unwrap().values().cloned().collect();
-                    for c in consumers {
-                        if c.is_push() {
-                            c.push_pump(server, &stream);
-                        } else {
-                            c.fulfill_waiting(server, &stream);
+                    // Duplicates are not re-stored, so consumers see nothing.
+                    if !duplicate {
+                        let consumers: Vec<Arc<Consumer>> =
+                            stream.consumers.read().unwrap().values().cloned().collect();
+                        for c in consumers {
+                            if c.is_push() {
+                                c.push_pump(server, &stream);
+                            } else {
+                                c.fulfill_waiting(server, &stream);
+                            }
                         }
                     }
                 }
@@ -733,7 +740,10 @@ impl JetStream {
         // instead of timing out — e.g. KV create -> KeyWrongLastSequence).
         if let (Some(reply), Some((name, result))) = (reply, first_ack) {
             let ack = match result {
-                Ok(seq) => serde_json::json!({ "stream": name, "seq": seq }),
+                Ok((seq, false)) => serde_json::json!({ "stream": name, "seq": seq }),
+                Ok((seq, true)) => {
+                    serde_json::json!({ "stream": name, "seq": seq, "duplicate": true })
+                }
                 Err(e) => serde_json::json!({
                     "stream": name,
                     "error": {

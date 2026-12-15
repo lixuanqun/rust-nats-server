@@ -159,6 +159,21 @@ async def main():
     print("PASS  max_age: config roundtrip (s<->ns) + expiry eviction")
     await js.delete_stream("AGESTREAM")
 
+    # --- publish de-duplication (Nats-Msg-Id within duplicate_window) ---
+    try:
+        await js.delete_stream("DDSTREAM")
+    except Exception:
+        pass
+    await js.add_stream(name="DDSTREAM", subjects=["dd.>"], duplicate_window=60)
+    pa1 = await js.publish("dd.a", b"once", headers={"Nats-Msg-Id": "id-1"})
+    pa2 = await js.publish("dd.a", b"once", headers={"Nats-Msg-Id": "id-1"})
+    assert pa1.seq == pa2.seq, (pa1, pa2)
+    assert not pa1.duplicate and pa2.duplicate, (pa1.duplicate, pa2.duplicate)
+    info = await js.stream_info("DDSTREAM")
+    assert info.state.messages == 1, info.state
+    await js.delete_stream("DDSTREAM")
+    print("PASS  Nats-Msg-Id dedup within duplicate_window (duplicate:true)")
+
     # --- push consumer via js.subscribe() ---
     psub = await js.subscribe("py.push", durable="pushcons")
     await js.publish("py.push", b"p1")
@@ -229,7 +244,7 @@ async def main():
     print("PASS  delete_stream -> 404")
 
     await nc.close()
-    print("\nnats-py JetStream compatibility verified (19 checks)")
+    print("\nnats-py JetStream compatibility verified (20 checks)")
 
 
 asyncio.run(main())

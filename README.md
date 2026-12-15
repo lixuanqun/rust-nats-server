@@ -262,7 +262,9 @@ What's in v0:
   torn tail records from crashes are detected and truncated
 - **Streams**: create (idempotent)/info/delete/purge/list/names, subject
   overlap rejection, `max_msgs`/`max_bytes`/`max_age` retention by
-  oldest-eviction (age sweep runs on the server timer)
+  oldest-eviction (age sweep runs on the server timer), and
+  `duplicate_window` publisher de-duplication (`Nats-Msg-Id` → PubAck
+  `duplicate: true`)
 - **Pull consumers**: durable (persisted) + ephemeral, deliver policies
   `all`/`last`/`new`/`by_start_sequence`/`last_per_subject`, filter
   subjects, `MSG.NEXT` with `batch`/`no_wait`/`expires`/`idle_heartbeat`,
