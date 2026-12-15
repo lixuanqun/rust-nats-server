@@ -12,7 +12,7 @@
 //! Synchronous I/O behind a Mutex — acceptable for v0 scale; a production
 //! engine would batch writes and use io_uring/IOCP.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
@@ -66,6 +66,11 @@ pub trait MsgStore: Send {
     fn bytes(&self) -> u64;
     /// Soft-delete the oldest live message (retention limits).
     fn drop_first(&mut self);
+    /// Live messages stored for one exact subject.
+    fn count_for_subject(&mut self, subject: &str) -> u64;
+    /// Soft-delete the oldest live message for one exact subject
+    /// (max_msgs_per_subject retention). True when one was removed.
+    fn drop_oldest_for_subject(&mut self, subject: &str) -> bool;
     /// Remove everything (STREAM.PURGE); sequences keep advancing.
     fn purge(&mut self) -> std::io::Result<()>;
     /// Iterate live messages from `from_seq` ascending; `f` returns false
@@ -166,6 +171,22 @@ impl MsgStore for MemStore {
         }
     }
 
+    fn count_for_subject(&mut self, subject: &str) -> u64 {
+        self.msgs.iter().filter(|m| m.subject == subject).count() as u64
+    }
+
+    fn drop_oldest_for_subject(&mut self, subject: &str) -> bool {
+        match self.msgs.iter().position(|m| m.subject == subject) {
+            Some(pos) => {
+                if let Some(m) = self.msgs.remove(pos) {
+                    self.bytes -= m.stored_size();
+                }
+                true
+            }
+            None => false,
+        }
+    }
+
     fn purge(&mut self) -> std::io::Result<()> {
         self.msgs.clear();
         self.bytes = 0;
@@ -244,6 +265,10 @@ impl IndexEntry {
 pub struct FileStore {
     file: File,
     index: VecDeque<IndexEntry>,
+    /// subject -> live sequences (ascending). Fronts below the index's
+    /// first live seq are stale (dropped by global drop_first) and get
+    /// pruned lazily.
+    subject_seqs: HashMap<String, VecDeque<u64>>,
     next_seq: u64,
     write_offset: u64,
     bytes: u64,
@@ -276,6 +301,7 @@ impl FileStore {
             .open(&path)?;
 
         let mut index: VecDeque<IndexEntry> = VecDeque::new();
+        let mut subject_seqs: HashMap<String, VecDeque<u64>> = HashMap::new();
         let mut offset = 0u64;
         let mut next_seq = 1u64;
         let mut bytes = 0u64;
@@ -324,6 +350,13 @@ impl FileStore {
             bytes += entry.stored_size();
             next_seq = next_seq.max(seq + 1);
             offset += total;
+            // Track the subject for per-subject retention (KV history).
+            if let Ok(s) = std::str::from_utf8(&rec[REC_HEAD..REC_HEAD + subj_len as usize]) {
+                subject_seqs
+                    .entry(s.to_string())
+                    .or_default()
+                    .push_back(seq);
+            }
             index.push_back(entry);
         }
 
@@ -336,10 +369,23 @@ impl FileStore {
         Ok(Self {
             file,
             index,
+            subject_seqs,
             next_seq,
             write_offset: offset,
             bytes,
         })
+    }
+
+    /// Drop queue fronts made stale by global drop_first (they sit below
+    /// the index's first live seq). Mid-queue entries are never stale:
+    /// per-subject drops come from the front of their own queue.
+    fn prune_subject_front(&mut self, subject: &str) {
+        let first_live = self.index.front().map(|e| e.seq).unwrap_or(u64::MAX);
+        if let Some(q) = self.subject_seqs.get_mut(subject) {
+            while q.front().is_some_and(|&s| s < first_live) {
+                q.pop_front();
+            }
+        }
     }
 
     fn read_entry(&mut self, e: &IndexEntry) -> std::io::Result<StoredMsg> {
@@ -396,6 +442,10 @@ impl MsgStore for FileStore {
                 hdr_len: headers.len() as u32,
                 body_len: body.len() as u64,
             });
+            self.subject_seqs
+                .entry(subject.to_string())
+                .or_default()
+                .push_back(seq);
             self.bytes += subj.len() as u64 + headers.len() as u64 + body.len() as u64;
         }
         seq
@@ -444,8 +494,34 @@ impl MsgStore for FileStore {
         }
     }
 
+    fn count_for_subject(&mut self, subject: &str) -> u64 {
+        self.prune_subject_front(subject);
+        self.subject_seqs
+            .get(subject)
+            .map(|q| q.len() as u64)
+            .unwrap_or(0)
+    }
+
+    fn drop_oldest_for_subject(&mut self, subject: &str) -> bool {
+        self.prune_subject_front(subject);
+        let Some(seq) = self
+            .subject_seqs
+            .get_mut(subject)
+            .and_then(|q| q.pop_front())
+        else {
+            return false;
+        };
+        if let Ok(i) = self.index.binary_search_by_key(&seq, |e| e.seq) {
+            if let Some(e) = self.index.remove(i) {
+                self.bytes -= e.stored_size();
+            }
+        }
+        true
+    }
+
     fn purge(&mut self) -> std::io::Result<()> {
         self.index.clear();
+        self.subject_seqs.clear();
         self.bytes = 0;
         self.file.set_len(0)?;
         self.write_offset = 0;
@@ -636,6 +712,55 @@ mod tests {
         drop(s);
         let s2 = FileStore::open(&dir).unwrap();
         assert_eq!(s2.count(), 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn per_subject_count_and_drop() {
+        // Same coverage for both backends: counts track per subject, and
+        // dropping the oldest of one subject leaves the others intact.
+        fn check<S: MsgStore>(mut s: S) {
+            s.append("a", b"", b"a1", 1);
+            s.append("b", b"", b"b1", 2);
+            s.append("a", b"", b"a2", 3);
+            s.append("a", b"", b"a3", 4);
+            assert_eq!(s.count_for_subject("a"), 3);
+            assert_eq!(s.count_for_subject("b"), 1);
+            assert_eq!(s.count_for_subject("zzz"), 0);
+            // Drop oldest "a" (seq 1); next oldest "a" is now seq 3.
+            assert!(s.drop_oldest_for_subject("a"));
+            assert_eq!(s.count_for_subject("a"), 2);
+            assert!(s.get(1).is_none(), "dropped message must be gone");
+            assert_eq!(s.get(3).unwrap().body, b"a2");
+            assert!(!s.drop_oldest_for_subject("zzz"), "unknown subject: no-op");
+        }
+        check(MemStore::new());
+        let dir = tmpdir("persubj");
+        check(FileStore::open(&dir).unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn per_subject_survives_restart_and_global_eviction() {
+        let dir = tmpdir("persubj2");
+        {
+            let mut s = FileStore::open(&dir).unwrap();
+            s.append("a", b"", b"a1", 1);
+            s.append("a", b"", b"a2", 2);
+            s.append("b", b"", b"b1", 3);
+        }
+        // Reopen: subject index is rebuilt from the log replay.
+        let mut s = FileStore::open(&dir).unwrap();
+        assert_eq!(s.count_for_subject("a"), 2);
+        assert_eq!(s.count_for_subject("b"), 1);
+        // Global drop_first evicts seq 1 ("a"); the per-subject count for
+        // "a" must lazily prune the stale front down to 1.
+        s.drop_first();
+        assert_eq!(s.count_for_subject("a"), 1);
+        assert_eq!(s.count_for_subject("b"), 1);
+        assert!(s.drop_oldest_for_subject("a"));
+        assert_eq!(s.count_for_subject("a"), 0);
+        assert!(!s.drop_oldest_for_subject("a"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

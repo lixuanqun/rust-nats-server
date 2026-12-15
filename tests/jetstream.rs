@@ -1472,3 +1472,58 @@ async fn routed_publish_captured_by_stream() {
     assert_eq!(f.data(), b"routed-msg");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ---- max_msgs_per_subject (KV history depth) ----
+
+#[tokio::test]
+async fn max_msgs_per_subject_keeps_latest_per_key() {
+    let dir = tmpdir("mmps");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    // Keep at most 2 messages per subject (KV history=2 style).
+    c.request(
+        "$JS.API.STREAM.CREATE.kv",
+        br#"{"name":"kv","subjects":["kv.>"],"max_msgs_per_subject":2}"#,
+    )
+    .await
+    .json();
+    // key "a" gets 3 values, key "b" gets 1.
+    c.request("kv.a", b"a1").await.json();
+    c.request("kv.a", b"a2").await.json();
+    c.request("kv.a", b"a3").await.json();
+    c.request("kv.b", b"b1").await.json();
+
+    let v = c.request("$JS.API.STREAM.INFO.kv", b"").await.json();
+    // "a" trimmed to its newest 2 (a2,a3) + "b" (b1) = 3 total.
+    assert_eq!(v["state"]["messages"], 3, "{}", v["state"]);
+
+    // A fresh consumer must see only the retained messages.
+    c.request(
+        "$JS.API.CONSUMER.DURABLE.CREATE.kv.c1",
+        br#"{"stream_name":"kv","config":{"durable_name":"c1"}}"#,
+    )
+    .await
+    .json();
+    c.send("SUB _INBOX.kvf 1\r\n").await;
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.kv.c1",
+        Some("_INBOX.kvf"),
+        br#"{"batch":10,"no_wait":true}"#,
+    )
+    .await;
+    let mut got = Vec::new();
+    loop {
+        let f = c.next_frame().await;
+        if f.status().is_some() {
+            break;
+        }
+        got.push(f.data().to_vec());
+    }
+    got.sort();
+    assert_eq!(
+        got,
+        vec![b"a2".to_vec(), b"a3".to_vec(), b"b1".to_vec()],
+        "only the newest 2 per subject survive"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

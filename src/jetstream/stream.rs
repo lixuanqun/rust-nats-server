@@ -18,6 +18,8 @@ pub struct Stream {
     pub max_msgs: i64,
     pub max_bytes: i64,
     pub max_msg_size: i64,
+    /// Per-subject message cap (KV history depth); -1 = unlimited.
+    pub max_msgs_per_subject: i64,
     /// Message TTL in ns; 0 disables age-based eviction.
     pub max_age_ns: u64,
     pub store: Mutex<Box<dyn MsgStore>>,
@@ -180,6 +182,7 @@ impl Stream {
             ("retention", serde_json::json!("limits")),
             ("max_consumers", serde_json::json!(-1)),
             ("max_msgs", serde_json::json!(-1)),
+            ("max_msgs_per_subject", serde_json::json!(-1)),
             ("max_bytes", serde_json::json!(-1)),
             ("max_age", serde_json::json!(0)),
             ("max_msg_size", serde_json::json!(-1)),
@@ -216,6 +219,7 @@ impl Stream {
         let max_msgs = get_i64("max_msgs", -1);
         let max_bytes = get_i64("max_bytes", -1);
         let max_msg_size = get_i64("max_msg_size", -1);
+        let max_msgs_per_subject = get_i64("max_msgs_per_subject", -1);
         let max_age_ns = config.get("max_age").and_then(|v| v.as_u64()).unwrap_or(0);
         let subjects: Vec<String> = config
             .get("subjects")
@@ -246,6 +250,7 @@ impl Stream {
             max_msgs,
             max_bytes,
             max_msg_size,
+            max_msgs_per_subject,
             max_age_ns,
             store: Mutex::new(store),
             consumers: RwLock::new(HashMap::new()),
@@ -292,6 +297,15 @@ impl Stream {
             let cutoff = ts_ns.saturating_sub(self.max_age_ns);
             while store.count() > 0 && store.first_ts() < cutoff {
                 store.drop_first();
+            }
+        }
+        // Per-subject retention (KV history): keep only the newest N per
+        // subject by dropping this subject's oldest beyond the cap.
+        if self.max_msgs_per_subject > 0 {
+            while store.count_for_subject(subject) as i64 > self.max_msgs_per_subject {
+                if !store.drop_oldest_for_subject(subject) {
+                    break;
+                }
             }
         }
         Ok(seq)
