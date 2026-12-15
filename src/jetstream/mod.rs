@@ -2,13 +2,21 @@
 //! standard `$JS.API.*` request/reply surface.
 //!
 //! v0 scope (documented limits):
-//! - Single node (R1); clustered JetStream (Raft) is future work.
+//! - Clustered METADATA sync: stream configs propagate to every cluster
+//!   peer (and leafnode) via the internal `$RNS.JS.CTL` subject, and each
+//!   node independently captures matching publishes — so streams are
+//!   cluster-visible and API-consistent, but message replicas are async
+//!   copies without a consensus guarantee. Raft-replicated streams
+//!   (num_replicas > 1 with majority acks) are Phase B work.
+//! - Consumers are node-local: durable configs are NOT yet synced, so
+//!   consumer API calls must hit the node that owns the consumer.
 //! - Push consumers deliver proactively (idle heartbeats, queue-group
 //!   fan-out via deliver_group, flow-control pacing).
 //! - Retention "limits" with max_msgs/max_bytes/max_age eviction;
 //!   workqueue and interest retention rejected.
-//! - Capture covers local publishes and routed publishes (stream subjects
-//!   are advertised as route interest so peers forward matching messages).
+//! - Capture covers local, routed, leafnode- and gateway-origin publishes
+//!   (stream subjects are advertised as cluster interest so peers forward
+//!   matching messages).
 //!
 //! Redelivery is fully implemented: ack_wait expiry, NAK (with optional
 //! delay), +WPI deadline extension, max_deliver attempt caps, and
@@ -41,6 +49,12 @@ pub struct JetStream {
     capture_index: RwLock<Sublist>,
     eph_counter: AtomicU64,
 }
+
+/// Internal cluster-control subject for JetStream metadata sync. Every
+/// JS-enabled node advertises it as cluster interest; all ingress paths
+/// intercept it (never delivered to clients, never re-broadcast, never
+/// routed across gateways).
+pub const CTL_SUBJECT: &str = "$RNS.JS.CTL";
 
 /// First-stream capture outcome for a PubAck: stream name plus either
 /// (seq, is_duplicate) or the rejection error.
@@ -143,6 +157,117 @@ impl JetStream {
                 srv.remove_stream_interest(subj);
             }
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Cluster metadata sync (Phase A)
+    //
+    // Stream configs propagate over the internal $RNS.JS.CTL subject,
+    // which every JS-enabled node advertises as cluster interest. Every
+    // ingress (client/route/leaf) intercepts the subject and applies the
+    // op idempotently WITHOUT re-broadcasting — that is the loop guard.
+    // CTL never crosses gateways (independent clusters keep independent
+    // stream namespaces). Consumers are node-local until Phase B.
+    // ------------------------------------------------------------------
+
+    /// Broadcast one cluster-control op to all peers (routes + leaves).
+    fn broadcast_ctl(&self, server: &Server, op: serde_json::Value) {
+        if let Ok(bytes) = serde_json::to_vec(&op) {
+            server.deliver_internal(crate::opts::GLOBAL_ACCOUNT, CTL_SUBJECT, None, None, &bytes);
+        }
+    }
+
+    /// Apply a peer's cluster-control op. Idempotent; never re-broadcasts.
+    pub fn handle_cluster_ctl(&self, server: &Server, payload: &[u8]) {
+        let Ok(op) = serde_json::from_slice::<serde_json::Value>(payload) else {
+            return;
+        };
+        match op.get("op").and_then(|v| v.as_str()) {
+            Some("stream.create") => {
+                let Some(cfg) = op.get("config") else {
+                    return;
+                };
+                let Some(name) = cfg.get("name").and_then(|n| n.as_str()) else {
+                    return;
+                };
+                if self.streams.read().unwrap().contains_key(name) {
+                    return; // idempotent: already have it
+                }
+                let created_ns = op.get("created_ns").and_then(|v| v.as_u64()).unwrap_or(0);
+                match Stream::create_synced(name, cfg.clone(), created_ns, &self.store_dir) {
+                    Ok(s) => {
+                        tracing::info!(stream = name, "stream synced from cluster peer");
+                        self.register_stream(s, Some(server));
+                    }
+                    Err(e) => tracing::warn!(
+                        stream = name,
+                        error = %e.description,
+                        "cannot apply synced stream config"
+                    ),
+                }
+            }
+            Some("stream.delete") => {
+                let Some(name) = op.get("name").and_then(|n| n.as_str()) else {
+                    return;
+                };
+                let removed = self.streams.read().unwrap().get(name).cloned();
+                if let Some(s) = removed {
+                    self.unregister_stream(name, &s.subjects, Some(server));
+                    s.destroy_files();
+                    tracing::info!(stream = name, "stream deleted by cluster peer");
+                }
+            }
+            Some("stream.purge") => {
+                let Some(name) = op.get("name").and_then(|n| n.as_str()) else {
+                    return;
+                };
+                let streams = self.streams.read().unwrap();
+                let Some(s) = streams.get(name) else {
+                    return;
+                };
+                let filter = op
+                    .get("filter")
+                    .and_then(|v| v.as_str())
+                    .filter(|f| !f.is_empty());
+                let keep = op.get("keep").and_then(|v| v.as_u64()).unwrap_or(0);
+                let up_to = op.get("seq").and_then(|v| v.as_u64()).filter(|n| *n > 0);
+                if filter.is_none() && keep == 0 && up_to.is_none() {
+                    let _ = s.store.lock().unwrap().purge();
+                } else {
+                    s.purge_filtered(filter, keep, up_to);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Build the full metadata-sync frames (one CTL RMSG per stream) for
+    /// direct send on a freshly registered route. Sent straight to the new
+    /// peer's writer — NOT through interest matching, because the peer's
+    /// RS+ advertisement for the CTL subject may not have arrived yet
+    /// (both ends do this on registration, so the exchange converges).
+    /// Foreign implementations (e.g. a real Go peer) silently drop the
+    /// unknown internal subject.
+    pub fn cluster_sync_frames(&self) -> Vec<bytes::Bytes> {
+        let streams = self.streams.read().unwrap();
+        let mut frames = Vec::with_capacity(streams.len());
+        for s in streams.values() {
+            let op = serde_json::json!({
+                "op": "stream.create",
+                "config": s.config,
+                "created_ns": s.created_ns,
+            });
+            if let Ok(bytes) = serde_json::to_vec(&op) {
+                frames.push(crate::route::rmsg_frame(
+                    crate::opts::GLOBAL_ACCOUNT,
+                    CTL_SUBJECT,
+                    None,
+                    &bytes,
+                    &[],
+                ));
+            }
+        }
+        frames
     }
 
     // ------------------------------------------------------------------
@@ -341,6 +466,15 @@ impl JetStream {
                 }
                 match Stream::create(name, cfg, &self.store_dir) {
                     Ok(s) => {
+                        // Cluster metadata sync: peers apply idempotently.
+                        self.broadcast_ctl(
+                            server,
+                            serde_json::json!({
+                                "op": "stream.create",
+                                "config": s.config,
+                                "created_ns": s.created_ns,
+                            }),
+                        );
                         self.register_stream(Arc::clone(&s), Some(server));
                         s.info_json(
                             "io.nats.jetstream.api.v1.stream_create_response",
@@ -374,6 +508,10 @@ impl JetStream {
                     Some(s) => {
                         self.unregister_stream(name, &s.subjects, Some(server));
                         s.destroy_files();
+                        self.broadcast_ctl(
+                            server,
+                            serde_json::json!({ "op": "stream.delete", "name": name }),
+                        );
                         serde_json::json!({
                             "type": "io.nats.jetstream.api.v1.stream_delete_response",
                             "success": true
@@ -412,6 +550,18 @@ impl JetStream {
                 } else {
                     s.purge_filtered(filter, keep, up_to)
                 };
+                drop(streams);
+                // Peers apply the same purge to their replica copies.
+                self.broadcast_ctl(
+                    server,
+                    serde_json::json!({
+                        "op": "stream.purge",
+                        "name": name,
+                        "filter": filter.unwrap_or(""),
+                        "keep": keep,
+                        "seq": up_to.unwrap_or(0),
+                    }),
+                );
                 serde_json::json!({
                     "type": "io.nats.jetstream.api.v1.stream_purge_response",
                     "success": true,

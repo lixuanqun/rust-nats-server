@@ -86,7 +86,8 @@ with environment — treat these as a baseline, not a verdict.
 | JetStream: push consumers (deliver_subject, queue groups, heartbeats, flow control) | ✅ |
 | JetStream KV: buckets, put/get/delete/purge/history/watch (nats-py verified) | ✅ |
 | JetStream object store: put/get/list/delete, multi-chunk + digests | ✅ |
-| JetStream: clustered (Raft) | ⬜ Phase 3 |
+| JetStream: cluster metadata sync (streams visible + captured on every node) | ✅ |
+| JetStream: Raft-replicated streams (num_replicas > 1, majority acks) | ⬜ Phase 3 |
 | MQTT protocol support | ⬜ Phase 3 |
 
 ## Quickstart
@@ -340,7 +341,19 @@ What's in v0:
   reads) and delete tombstones — verified with `nats-py` in
   [`tests/compat/nats_py_objectstore.py`](tests/compat/nats_py_objectstore.py)
 
-v0 limits (documented, on the roadmap): single node (no Raft replication).
+- **Clustered metadata (Phase A)**: stream create/delete/purge propagate
+  to every cluster peer (and leafnode) over the internal `$RNS.JS.CTL`
+  subject; each node independently captures matching publishes, so
+  streams are cluster-visible and `$JS.API` answers consistently on any
+  node. Late joiners receive a full sync on route registration (sent
+  directly on the fresh route, since the peer's interest advertisement
+  may not have arrived yet). Control ops never cross gateways —
+  independent clusters keep independent namespaces.
+
+v0 limits (documented, on the roadmap): replicas are async per-node
+copies without a consensus guarantee (Raft-replicated streams with
+majority acks are Phase B); consumers are node-local (durable configs
+are not yet synced).
 
 ## Monitoring
 

@@ -529,6 +529,14 @@ fn register_route(
         .register_route(Arc::clone(&r))
         .map_err(|e| format!("duplicate route: {}", e))?;
     resync_interest(server, &r);
+    // Full JetStream metadata sync, sent directly on the fresh route (not
+    // interest-matched: the peer's CTL advertisement may not have arrived
+    // yet). Both ends do this on registration; application is idempotent.
+    if let Some(js) = &server.js {
+        for frame in js.cluster_sync_frames() {
+            r.send(frame);
+        }
+    }
     // Periodic heartbeat; exits on teardown signal or when the writer
     // channel closes.
     let hb_tx = heartbeat_tx.clone();

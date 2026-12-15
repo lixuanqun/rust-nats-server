@@ -96,6 +96,27 @@ impl Stream {
         Ok(s)
     }
 
+    /// Create from a peer-synced config (cluster metadata sync): same as
+    /// `create` but preserves the ORIGINAL creation timestamp and treats
+    /// the config as already canonical (is_new=false defaults merge).
+    pub fn create_synced(
+        name: &str,
+        config: serde_json::Value,
+        created_ns: u64,
+        store_root: &Path,
+    ) -> Result<Arc<Stream>, JsError> {
+        let dir = Some(store_root.join("streams").join(name));
+        let (config, _) = Self::validate_and_default(name, config, false)?;
+        let created = if created_ns > 0 {
+            created_ns
+        } else {
+            crate::jetstream::now_ns()
+        };
+        let s = Self::build(name, config, dir, created)?;
+        s.persist_meta();
+        Ok(s)
+    }
+
     /// Load a persisted stream at startup: `<dir>/config.json` + msgs.log.
     pub fn load(name: &str, dir: &Path) -> Result<Arc<Stream>, JsError> {
         let raw = std::fs::read(dir.join("config.json"))

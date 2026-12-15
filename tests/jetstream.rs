@@ -2212,3 +2212,175 @@ async fn consumer_list_returns_infos() {
     assert_eq!(v["error"]["err_code"], 10059);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ---------------------------------------------------------------------------
+// Cluster metadata sync (Phase A): stream configs propagate over $RNS.JS.CTL
+// ---------------------------------------------------------------------------
+
+async fn wait_cluster_routes(a: &Server, b: &Server) {
+    for _ in 0..100 {
+        if a.num_routes() == 1 && b.num_routes() == 1 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("cluster route never established");
+}
+
+/// Poll STREAM.INFO on a connection until it succeeds (sync is async);
+/// returns the info JSON. Panics after ~5s.
+async fn wait_stream_info(c: &mut Raw, name: &str) -> serde_json::Value {
+    let subj = format!("$JS.API.STREAM.INFO.{}", name);
+    for _ in 0..50 {
+        let v = c.request(&subj, b"").await.json();
+        if v.get("error").is_none() {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("stream {} never appeared via cluster sync", name);
+}
+
+/// Poll STREAM.INFO until the message count reaches `want`.
+async fn wait_msg_count(c: &mut Raw, name: &str, want: u64) {
+    let subj = format!("$JS.API.STREAM.INFO.{}", name);
+    for _ in 0..50 {
+        let v = c.request(&subj, b"").await.json();
+        if v["state"]["messages"].as_u64() == Some(want) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let v = c.request(&subj, b"").await.json();
+    panic!(
+        "stream {} message count never reached {}: {:?}",
+        name, want, v["state"]
+    );
+}
+
+#[tokio::test]
+async fn stream_metadata_syncs_across_cluster() {
+    let dir_a = tmpdir("synca");
+    let dir_b = tmpdir("syncb");
+    let a = spawn_js_node("js-sync", true, vec![], Some(dir_a.clone())).await;
+    let b = spawn_js_node(
+        "js-sync",
+        false,
+        vec![format!("127.0.0.1:{}", a.cluster_port.unwrap())],
+        Some(dir_b.clone()),
+    )
+    .await;
+    wait_cluster_routes(&a.server, &b.server).await;
+
+    // Create the stream on A.
+    let mut ca = Raw::connect(a.client_port).await;
+    let v = ca
+        .request(
+            "$JS.API.STREAM.CREATE.sync1",
+            br#"{"name":"sync1","subjects":["sync1.>"]}"#,
+        )
+        .await
+        .json();
+    assert_eq!(v["config"]["name"], "sync1");
+
+    // B sees it via $RNS.JS.CTL sync.
+    let mut cb = Raw::connect(b.client_port).await;
+    let info_b = wait_stream_info(&mut cb, "sync1").await;
+    assert_eq!(info_b["config"]["subjects"][0], "sync1.>");
+
+    // Publish on B: both nodes capture their own copy (B locally, A via
+    // the routed stream interest).
+    cb.send_pub("sync1.x", None, b"hello").await;
+    wait_msg_count(&mut cb, "sync1", 1).await;
+    wait_msg_count(&mut ca, "sync1", 1).await;
+
+    // Delete on A propagates to B (INFO turns 404).
+    let v = ca.request("$JS.API.STREAM.DELETE.sync1", b"").await.json();
+    assert_eq!(v["success"], true);
+    for _ in 0..50 {
+        let v = cb.request("$JS.API.STREAM.INFO.sync1", b"").await.json();
+        if v["error"]["err_code"] == 10059 {
+            std::fs::remove_dir_all(&dir_a).ok();
+            std::fs::remove_dir_all(&dir_b).ok();
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("stream delete never synced to peer");
+}
+
+#[tokio::test]
+async fn late_joiner_receives_full_sync() {
+    // A stream created BEFORE the cluster forms must reach the joiner via
+    // the register_route full sync.
+    let dir_a = tmpdir("latea");
+    let dir_b = tmpdir("lateb");
+    let a = spawn_js_node("js-late", true, vec![], Some(dir_a.clone())).await;
+    let mut ca = Raw::connect(a.client_port).await;
+    let v = ca
+        .request(
+            "$JS.API.STREAM.CREATE.late1",
+            br#"{"name":"late1","subjects":["late1.>"]}"#,
+        )
+        .await
+        .json();
+    assert_eq!(v["config"]["name"], "late1");
+
+    // B joins afterwards.
+    let b = spawn_js_node(
+        "js-late",
+        false,
+        vec![format!("127.0.0.1:{}", a.cluster_port.unwrap())],
+        Some(dir_b.clone()),
+    )
+    .await;
+    wait_cluster_routes(&a.server, &b.server).await;
+    let mut cb = Raw::connect(b.client_port).await;
+    let info_b = wait_stream_info(&mut cb, "late1").await;
+    assert_eq!(info_b["config"]["name"], "late1");
+
+    std::fs::remove_dir_all(&dir_a).ok();
+    std::fs::remove_dir_all(&dir_b).ok();
+}
+
+#[tokio::test]
+async fn purge_syncs_across_cluster() {
+    let dir_a = tmpdir("purga");
+    let dir_b = tmpdir("purgeb");
+    let a = spawn_js_node("js-purge", true, vec![], Some(dir_a.clone())).await;
+    let b = spawn_js_node(
+        "js-purge",
+        false,
+        vec![format!("127.0.0.1:{}", a.cluster_port.unwrap())],
+        Some(dir_b.clone()),
+    )
+    .await;
+    wait_cluster_routes(&a.server, &b.server).await;
+
+    let mut ca = Raw::connect(a.client_port).await;
+    ca.request(
+        "$JS.API.STREAM.CREATE.p1",
+        br#"{"name":"p1","subjects":["p1.>"]}"#,
+    )
+    .await
+    .json();
+    let mut cb = Raw::connect(b.client_port).await;
+    wait_stream_info(&mut cb, "p1").await;
+
+    // Three messages, captured on both nodes.
+    for i in 0..3 {
+        ca.send_pub("p1.x", None, format!("m{}", i).as_bytes())
+            .await;
+    }
+    wait_msg_count(&mut ca, "p1", 3).await;
+    wait_msg_count(&mut cb, "p1", 3).await;
+
+    // Purge on B empties BOTH replicas.
+    let v = cb.request("$JS.API.STREAM.PURGE.p1", b"").await.json();
+    assert_eq!(v["success"], true);
+    wait_msg_count(&mut cb, "p1", 0).await;
+    wait_msg_count(&mut ca, "p1", 0).await;
+
+    std::fs::remove_dir_all(&dir_a).ok();
+    std::fs::remove_dir_all(&dir_b).ok();
+}

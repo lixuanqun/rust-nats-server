@@ -205,6 +205,9 @@ impl Server {
         // route matching publishes to this node for capture (JS is $G-only;
         // the interest table is snapshotted to every route on connect).
         if let Some(js) = &server.js {
+            // Internal cluster-control subject for JS metadata sync: every
+            // JS node advertises it so peers' broadcasts reach us.
+            server.add_stream_interest(crate::jetstream::CTL_SUBJECT);
             let streams = js.streams.read().unwrap();
             for s in streams.values() {
                 for subj in &s.subjects {
@@ -656,6 +659,11 @@ impl Server {
                 js.handle_fc_reply(self, account, subject);
                 return 0;
             }
+            if subject == crate::jetstream::CTL_SUBJECT {
+                // Cluster metadata sync op (idempotent, never re-broadcast).
+                js.handle_cluster_ctl(self, payload);
+                return 0;
+            }
         }
 
         let delivered = self.route_message(account, subject, None, reply, headers, payload, None);
@@ -933,6 +941,13 @@ impl Server {
             }
             return;
         }
+        // Cluster metadata sync from a peer (idempotent, never re-broadcast).
+        if subject == crate::jetstream::CTL_SUBJECT {
+            if let Some(js) = &self.js {
+                js.handle_cluster_ctl(self, payload);
+            }
+            return;
+        }
 
         // JetStream capture runs regardless of local interest: this node's
         // streams store routed publishes (Go parity for R1 streams). The
@@ -984,6 +999,13 @@ impl Server {
         if subject.starts_with("$JS.FC.") {
             if let Some(js) = &self.js {
                 js.handle_fc_reply(self, account, subject);
+            }
+            return;
+        }
+        // Cluster metadata sync arriving via a leafnode.
+        if subject == crate::jetstream::CTL_SUBJECT {
+            if let Some(js) = &self.js {
+                js.handle_cluster_ctl(self, payload);
             }
             return;
         }
@@ -1086,8 +1108,10 @@ impl Server {
         delivered_queues: &[String],
     ) {
         let gws = self.gateways_out.read().unwrap();
-        // v0: gateways serve the global account only.
-        if gws.is_empty() || account != GLOBAL_ACCOUNT {
+        // v0: gateways serve the global account only. Internal cluster
+        // subjects ($RNS.*, e.g. JetStream metadata sync) never cross
+        // gateways — independent clusters keep independent namespaces.
+        if gws.is_empty() || account != GLOBAL_ACCOUNT || subject.starts_with("$RNS.") {
             return;
         }
         let hdrs = headers.filter(|h| !h.is_empty());
@@ -1288,6 +1312,15 @@ impl Server {
         if subject.starts_with("$JS.FC.") {
             if let Some(js) = &self.js {
                 js.handle_fc_reply(self, account, subject);
+            }
+            return;
+        }
+        // Cluster metadata sync never crosses gateways (independent
+        // clusters keep independent stream namespaces), but intercept
+        // defensively in case a remote runs an older build.
+        if subject == crate::jetstream::CTL_SUBJECT {
+            if let Some(js) = &self.js {
+                js.handle_cluster_ctl(self, payload);
             }
             return;
         }
