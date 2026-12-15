@@ -225,6 +225,17 @@ impl Raw {
             }
         }
     }
+
+    /// HPUB with headers and no reply.
+    async fn send_hpub(&mut self, subject: &str, headers: &[u8], payload: &[u8]) {
+        let total = headers.len() + payload.len();
+        let head = format!("HPUB {} {} {}\r\n", subject, headers.len(), total);
+        self.w.write_all(head.as_bytes()).await.unwrap();
+        self.w.write_all(headers).await.unwrap();
+        self.w.write_all(payload).await.unwrap();
+        self.w.write_all(b"\r\n").await.unwrap();
+        self.w.flush().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1525,5 +1536,297 @@ async fn max_msgs_per_subject_keeps_latest_per_key() {
         vec![b"a2".to_vec(), b"a3".to_vec(), b"b1".to_vec()],
         "only the newest 2 per subject survive"
     );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---- DIRECT.GET (consumer-less reads, KV foundation) ----
+
+/// Pull a `Name: value` field out of an HMSG header block.
+fn header_field(f: &Frame, name: &str) -> Option<String> {
+    match f {
+        Frame::Hmsg { headers, .. } => {
+            let h = String::from_utf8_lossy(headers);
+            h.lines().find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                (k.trim().eq_ignore_ascii_case(name)).then(|| v.trim().to_string())
+            })
+        }
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn direct_get_last_by_subject_and_seq() {
+    let dir = tmpdir("dget");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.dg",
+        br#"{"name":"dg","subjects":["dg.>"],"allow_direct":true}"#,
+    )
+    .await
+    .json();
+    // Three messages across two subjects.
+    let a1 = c.request("dg.a", b"a1").await.json();
+    assert_eq!(a1["seq"], 1);
+    c.request("dg.b", b"b1").await.json();
+    c.request("dg.a", b"a2").await.json(); // seq 3, newest for dg.a
+
+    // last_by_subj via the API path suffix: newest dg.a is seq 3.
+    let f = c.request("$JS.API.DIRECT.GET.dg.dg.a", b"").await;
+    assert_eq!(f.data(), b"a2");
+    assert_eq!(header_field(&f, "Nats-Subject").as_deref(), Some("dg.a"));
+    assert_eq!(header_field(&f, "Nats-Sequence").as_deref(), Some("3"));
+    assert_eq!(header_field(&f, "Nats-Stream").as_deref(), Some("dg"));
+    assert!(header_field(&f, "Nats-Time-Stamp").is_some());
+
+    // last_by_subj via the request body.
+    let f = c
+        .request("$JS.API.DIRECT.GET.dg", br#"{"last_by_subj":"dg.b"}"#)
+        .await;
+    assert_eq!(f.data(), b"b1");
+    assert_eq!(header_field(&f, "Nats-Sequence").as_deref(), Some("2"));
+
+    // Exact sequence lookup.
+    let f = c.request("$JS.API.DIRECT.GET.dg", br#"{"seq":1}"#).await;
+    assert_eq!(f.data(), b"a1");
+    assert_eq!(header_field(&f, "Nats-Subject").as_deref(), Some("dg.a"));
+
+    // Miss -> 404 status frame (nats-py maps this to KeyNotFoundError).
+    let f = c.request("$JS.API.DIRECT.GET.dg", br#"{"seq":999}"#).await;
+    assert_eq!(f.status(), Some(404));
+    let f = c.request("$JS.API.DIRECT.GET.dg.dg.nope", b"").await;
+    assert_eq!(f.status(), Some(404));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn direct_get_next_by_subject() {
+    let dir = tmpdir("dnext");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.dn",
+        br#"{"name":"dn","subjects":["dn.>"],"allow_direct":true}"#,
+    )
+    .await
+    .json();
+    c.request("dn.x", b"m1").await.json(); // seq 1
+    c.request("dn.y", b"m2").await.json(); // seq 2
+    c.request("dn.x", b"m3").await.json(); // seq 3
+    c.request("dn.x", b"m4").await.json(); // seq 4
+
+    // next_by_subj for dn.x starting at seq 1 -> seq 1 (m1).
+    let f = c
+        .request(
+            "$JS.API.DIRECT.GET.dn",
+            br#"{"seq":1,"next_by_subj":"dn.x"}"#,
+        )
+        .await;
+    assert_eq!(f.data(), b"m1");
+    assert_eq!(header_field(&f, "Nats-Sequence").as_deref(), Some("1"));
+
+    // next_by_subj for dn.x starting at seq 2 -> seq 3 (m3), skipping dn.y.
+    let f = c
+        .request(
+            "$JS.API.DIRECT.GET.dn",
+            br#"{"seq":2,"next_by_subj":"dn.x"}"#,
+        )
+        .await;
+    assert_eq!(f.data(), b"m3");
+    assert_eq!(header_field(&f, "Nats-Sequence").as_deref(), Some("3"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn direct_get_preserves_stored_headers() {
+    let dir = tmpdir("dhdr");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.dh",
+        br#"{"name":"dh","subjects":["dh.>"],"allow_direct":true}"#,
+    )
+    .await
+    .json();
+    // Publish a message WITH headers (KV delete markers carry KV-Operation).
+    c.send_hpub("dh.k", b"NATS/1.0\r\nKV-Operation: DEL\r\n\r\n", b"")
+        .await;
+    c.flush_bar().await;
+
+    let f = c.request("$JS.API.DIRECT.GET.dh.dh.k", b"").await;
+    // The stored KV-Operation header must survive alongside Nats-* metadata.
+    assert_eq!(header_field(&f, "KV-Operation").as_deref(), Some("DEL"));
+    assert_eq!(header_field(&f, "Nats-Subject").as_deref(), Some("dh.k"));
+    assert_eq!(header_field(&f, "Nats-Sequence").as_deref(), Some("1"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn rollup_sub_compacts_subject() {
+    let dir = tmpdir("rollup");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.ru",
+        br#"{"name":"ru","subjects":["ru.>"],"allow_rollup_hdrs":true}"#,
+    )
+    .await
+    .json();
+    // Two subjects, several messages each.
+    c.request("ru.a", b"a1").await.json();
+    c.request("ru.a", b"a2").await.json();
+    c.request("ru.b", b"b1").await.json();
+
+    // Rollup "sub" on ru.a with a tombstone-like message: prior ru.a
+    // messages are compacted away, ru.b is untouched.
+    c.send_hpub("ru.a", b"NATS/1.0\r\nNats-Rollup: sub\r\n\r\n", b"del")
+        .await;
+    c.flush_bar().await;
+
+    let v = c.request("$JS.API.STREAM.INFO.ru", b"").await.json();
+    // ru.a now has just the rollup msg + ru.b's 1 = 2 total.
+    assert_eq!(v["state"]["messages"], 2, "{}", v["state"]);
+    // Newest ru.a is the rollup message ("del").
+    let f = c.request("$JS.API.DIRECT.GET.ru.ru.a", b"").await;
+    assert_eq!(f.data(), b"del");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn rollup_all_compacts_stream() {
+    let dir = tmpdir("rollupall");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.ra",
+        br#"{"name":"ra","subjects":["ra.>"],"allow_rollup_hdrs":true}"#,
+    )
+    .await
+    .json();
+    c.request("ra.a", b"a1").await.json();
+    c.request("ra.b", b"b1").await.json();
+    c.request("ra.c", b"c1").await.json();
+
+    // Rollup "all": every prior message is compacted, leaving only this one.
+    c.send_hpub("ra.c", b"NATS/1.0\r\nNats-Rollup: all\r\n\r\n", b"final")
+        .await;
+    c.flush_bar().await;
+
+    let v = c.request("$JS.API.STREAM.INFO.ra", b"").await.json();
+    assert_eq!(v["state"]["messages"], 1, "{}", v["state"]);
+    let f = c.request("$JS.API.DIRECT.GET.ra.ra.c", b"").await;
+    assert_eq!(f.data(), b"final");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn rollup_ignored_without_allow_flag() {
+    let dir = tmpdir("norollup");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    // No allow_rollup_hdrs: the header is inert, messages are kept.
+    c.request(
+        "$JS.API.STREAM.CREATE.nr",
+        br#"{"name":"nr","subjects":["nr.>"]}"#,
+    )
+    .await
+    .json();
+    c.request("nr.a", b"a1").await.json();
+    c.send_hpub("nr.a", b"NATS/1.0\r\nNats-Rollup: sub\r\n\r\n", b"a2")
+        .await;
+    c.flush_bar().await;
+    let v = c.request("$JS.API.STREAM.INFO.nr", b"").await.json();
+    assert_eq!(v["state"]["messages"], 2, "rollup must be ignored");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn deliver_policy_last_per_subject() {
+    let dir = tmpdir("lps");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.lp",
+        br#"{"name":"lp","subjects":["lp.>"]}"#,
+    )
+    .await
+    .json();
+    // Two keys, multiple revisions each.
+    c.request("lp.a", b"a1").await.json();
+    c.request("lp.b", b"b1").await.json();
+    c.request("lp.a", b"a2").await.json(); // newest for lp.a
+    c.request("lp.b", b"b2").await.json(); // newest for lp.b
+
+    // last_per_subject consumer: gets only the newest of each subject.
+    c.request(
+        "$JS.API.CONSUMER.DURABLE.CREATE.lp.cl",
+        br#"{"stream_name":"lp","config":{"durable_name":"cl","deliver_policy":"last_per_subject"}}"#,
+    )
+    .await
+    .json();
+    c.send("SUB _INBOX.lp 1\r\n").await;
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.lp.cl",
+        Some("_INBOX.lp"),
+        br#"{"batch":10,"no_wait":true}"#,
+    )
+    .await;
+    let mut got = Vec::new();
+    loop {
+        let f = c.next_frame().await;
+        if f.status().is_some() {
+            break;
+        }
+        got.push(f.data().to_vec());
+    }
+    got.sort();
+    assert_eq!(
+        got,
+        vec![b"a2".to_vec(), b"b2".to_vec()],
+        "last_per_subject delivers only the newest per subject"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn stream_msg_get_non_direct() {
+    // STREAM.MSG.GET.<stream> returns a JSON envelope with base64 data —
+    // the non-direct path nats-py KV uses when allow_direct is off.
+    let dir = tmpdir("mget");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.mg",
+        br#"{"name":"mg","subjects":["mg.>"]}"#,
+    )
+    .await
+    .json();
+    c.request("mg.k", b"payload").await.json(); // seq 1
+
+    // By seq.
+    let v = c
+        .request("$JS.API.STREAM.MSG.GET.mg", br#"{"seq":1}"#)
+        .await
+        .json();
+    assert_eq!(
+        v["type"],
+        "io.nats.jetstream.api.v1.stream_msg_get_response"
+    );
+    assert_eq!(v["message"]["subject"], "mg.k");
+    assert_eq!(v["message"]["seq"], 1);
+    // base64("payload") — the JSON envelope carries standard base64.
+    assert_eq!(v["message"]["data"], "cGF5bG9hZA==");
+
+    // last_by_subj miss -> 404 error envelope.
+    let v = c
+        .request(
+            "$JS.API.STREAM.MSG.GET.mg",
+            br#"{"last_by_subj":"mg.nope"}"#,
+        )
+        .await
+        .json();
+    assert_eq!(v["error"]["code"], 404);
+    assert_eq!(v["error"]["err_code"], 10037);
     std::fs::remove_dir_all(&dir).ok();
 }

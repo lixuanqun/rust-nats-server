@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::jetstream::consumer::Consumer;
+use crate::jetstream::rfc3339_nanos;
 use crate::jetstream::store::{FileStore, MemStore, MsgStore};
+use crate::server::Server;
 
 pub struct Stream {
     pub name: String,
@@ -20,6 +22,8 @@ pub struct Stream {
     pub max_msg_size: i64,
     /// Per-subject message cap (KV history depth); -1 = unlimited.
     pub max_msgs_per_subject: i64,
+    /// Accept `Nats-Rollup` compaction headers (KV buckets set this).
+    pub allow_rollup: bool,
     /// Message TTL in ns; 0 disables age-based eviction.
     pub max_age_ns: u64,
     pub store: Mutex<Box<dyn MsgStore>>,
@@ -220,6 +224,10 @@ impl Stream {
         let max_bytes = get_i64("max_bytes", -1);
         let max_msg_size = get_i64("max_msg_size", -1);
         let max_msgs_per_subject = get_i64("max_msgs_per_subject", -1);
+        let allow_rollup = config
+            .get("allow_rollup_hdrs")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
         let max_age_ns = config.get("max_age").and_then(|v| v.as_u64()).unwrap_or(0);
         let subjects: Vec<String> = config
             .get("subjects")
@@ -251,6 +259,7 @@ impl Stream {
             max_bytes,
             max_msg_size,
             max_msgs_per_subject,
+            allow_rollup,
             max_age_ns,
             store: Mutex::new(store),
             consumers: RwLock::new(HashMap::new()),
@@ -308,6 +317,27 @@ impl Stream {
                 }
             }
         }
+        // Rollup compaction (KV delete/purge tombstones): "sub" keeps only
+        // this newest message per subject, "all" keeps only this message.
+        // Requires allow_rollup_hdrs (KV buckets set it); otherwise the
+        // header is ignored and the message is stored as-is.
+        if self.allow_rollup {
+            match rollup_scope(headers).as_deref() {
+                Some("all") => {
+                    while store.count() > 1 {
+                        store.drop_first();
+                    }
+                }
+                Some(_) => {
+                    while store.count_for_subject(subject) > 1 {
+                        if !store.drop_oldest_for_subject(subject) {
+                            break;
+                        }
+                    }
+                }
+                None => {}
+            }
+        }
         Ok(seq)
     }
 
@@ -325,6 +355,141 @@ impl Stream {
             dropped += 1;
         }
         dropped
+    }
+
+    /// Resolve a get selector: `seq` (exact), `next_by_subj` (oldest live
+    /// match at/after seq), or `last_by_subj` (newest for a subject).
+    fn resolve_get(
+        &self,
+        seq: u64,
+        last_for: Option<&str>,
+        next_for: Option<&str>,
+    ) -> Option<crate::jetstream::store::StoredMsg> {
+        use crate::jetstream::store::StoredMsg;
+        let mut store = self.store.lock().unwrap();
+        if let Some(nf) = next_for {
+            let start = if seq > 0 { seq } else { store.first_seq() };
+            let mut hit: Option<StoredMsg> = None;
+            let _ = store.for_each_from(start, &mut |m| {
+                if m.subject == nf {
+                    hit = Some(m);
+                    false
+                } else {
+                    true
+                }
+            });
+            hit
+        } else if seq > 0 {
+            store.get(seq)
+        } else if let Some(lf) = last_for {
+            store.last_for_subject(lf)
+        } else {
+            None
+        }
+    }
+
+    /// JSON envelope for `$JS.API.STREAM.MSG.GET.<stream>` (Go's
+    /// stream_msg_get_response): base64 data/hdrs, 404/10037 on a miss.
+    /// This is the non-direct form nats-py uses when allow_direct is off.
+    pub fn get_msg_json(&self, payload: &[u8]) -> serde_json::Value {
+        use base64::Engine;
+        let req: serde_json::Value = if payload.is_empty() {
+            serde_json::json!({})
+        } else {
+            match serde_json::from_slice(payload) {
+                Ok(v) => v,
+                Err(e) => {
+                    return JsError::bad_request(10003, &format!("bad request json: {}", e)).json()
+                }
+            }
+        };
+        let seq = req.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+        let last_for = req.get("last_by_subj").and_then(|v| v.as_str());
+        let next_for = req.get("next_by_subj").and_then(|v| v.as_str());
+        let Some(m) = self.resolve_get(seq, last_for, next_for) else {
+            return JsError {
+                code: 404,
+                err_code: 10037,
+                description: "no message found".into(),
+            }
+            .json();
+        };
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let mut message = serde_json::json!({
+            "subject": m.subject,
+            "seq": m.seq,
+            "time": crate::jetstream::rfc3339_nanos(m.ts_ns),
+        });
+        if !m.headers.is_empty() {
+            message["hdrs"] = serde_json::json!(b64.encode(&m.headers));
+        }
+        if !m.body.is_empty() {
+            message["data"] = serde_json::json!(b64.encode(&m.body));
+        }
+        serde_json::json!({
+            "type": "io.nats.jetstream.api.v1.stream_msg_get_response",
+            "message": message,
+        })
+    }
+
+    /// Handle `$JS.API.DIRECT.GET.<stream>[.<subject>]`: fetch a single
+    /// stored message straight from the store (no consumer), replying with
+    /// the message plus `Nats-Stream/Subject/Sequence/Time-Stamp` headers
+    /// (Go's direct-get `dg` format). Selectors: `seq` (exact),
+    /// `last_by_subj` (newest for a subject, also from the API path
+    /// suffix), `next_by_subj` (oldest live match at/after `seq`). A miss
+    /// yields a `404 Message Not Found` status frame — the exact shape
+    /// nats-py's KV turns into KeyNotFoundError.
+    pub fn direct_get(
+        &self,
+        server: &Server,
+        reply: &str,
+        path_subject: Option<&str>,
+        payload: &[u8],
+    ) {
+        let req: serde_json::Value = if payload.is_empty() {
+            serde_json::json!({})
+        } else {
+            serde_json::from_slice(payload).unwrap_or(serde_json::json!({}))
+        };
+        let seq = req.get("seq").and_then(|v| v.as_u64()).unwrap_or(0);
+        let last_for = req
+            .get("last_by_subj")
+            .and_then(|v| v.as_str())
+            .or(path_subject);
+        let next_for = req.get("next_by_subj").and_then(|v| v.as_str());
+
+        let Some(m) = self.resolve_get(seq, last_for, next_for) else {
+            crate::jetstream::consumer::send_status(server, reply, 404, "Message Not Found", None);
+            return;
+        };
+
+        // Merge any stored headers with the direct-get metadata (Go keeps
+        // the message's own headers and appends Nats-* fields).
+        let stored = String::from_utf8_lossy(&m.headers);
+        let after_status = stored
+            .strip_prefix("NATS/1.0")
+            .and_then(|s| s.find("\r\n").map(|i| &s[i + 2..]))
+            .unwrap_or("");
+        let stored_fields = after_status.trim_end_matches("\r\n");
+        let mut hdrs = String::from("NATS/1.0\r\n");
+        if !stored_fields.is_empty() {
+            hdrs.push_str(stored_fields);
+            hdrs.push_str("\r\n");
+        }
+        hdrs.push_str(&format!("Nats-Stream: {}\r\n", self.name));
+        hdrs.push_str(&format!("Nats-Subject: {}\r\n", m.subject));
+        hdrs.push_str(&format!("Nats-Sequence: {}\r\n", m.seq));
+        hdrs.push_str(&format!("Nats-Time-Stamp: {}\r\n", rfc3339_nanos(m.ts_ns)));
+        hdrs.push_str("\r\n");
+
+        server.deliver_internal(
+            crate::opts::GLOBAL_ACCOUNT,
+            reply,
+            None,
+            Some(hdrs.as_bytes()),
+            &m.body,
+        );
     }
 
     pub fn state_json(&self) -> serde_json::Value {
@@ -362,4 +527,24 @@ impl Stream {
             let _ = std::fs::remove_dir_all(d);
         }
     }
+}
+
+/// Extract the `Nats-Rollup` header value ("sub" or "all") from a raw
+/// header block, if present. Case-insensitive on the header name.
+fn rollup_scope(headers: &[u8]) -> Option<String> {
+    if headers.is_empty() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(headers);
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("Nats-Rollup") {
+                let v = v.trim().to_ascii_lowercase();
+                if v == "sub" || v == "all" {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
 }

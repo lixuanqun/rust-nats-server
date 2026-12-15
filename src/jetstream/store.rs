@@ -71,6 +71,8 @@ pub trait MsgStore: Send {
     /// Soft-delete the oldest live message for one exact subject
     /// (max_msgs_per_subject retention). True when one was removed.
     fn drop_oldest_for_subject(&mut self, subject: &str) -> bool;
+    /// Newest live message for one exact subject (DIRECT.GET last_by_subj).
+    fn last_for_subject(&mut self, subject: &str) -> Option<StoredMsg>;
     /// Remove everything (STREAM.PURGE); sequences keep advancing.
     fn purge(&mut self) -> std::io::Result<()>;
     /// Iterate live messages from `from_seq` ascending; `f` returns false
@@ -185,6 +187,14 @@ impl MsgStore for MemStore {
             }
             None => false,
         }
+    }
+
+    fn last_for_subject(&mut self, subject: &str) -> Option<StoredMsg> {
+        self.msgs
+            .iter()
+            .rev()
+            .find(|m| m.subject == subject)
+            .cloned()
     }
 
     fn purge(&mut self) -> std::io::Result<()> {
@@ -517,6 +527,12 @@ impl MsgStore for FileStore {
             }
         }
         true
+    }
+
+    fn last_for_subject(&mut self, subject: &str) -> Option<StoredMsg> {
+        self.prune_subject_front(subject);
+        let seq = self.subject_seqs.get(subject).and_then(|q| q.back())?;
+        self.get(*seq)
     }
 
     fn purge(&mut self) -> std::io::Result<()> {

@@ -82,7 +82,8 @@ with environment — treat these as a baseline, not a verdict.
 | JetStream: file-backed streams, pull consumers, replay, ack/nak | ✅ |
 | JetStream: ack_wait redelivery, NAK delay, +WPI, max_deliver, max_ack_pending | ✅ |
 | JetStream: push consumers (deliver_subject, queue groups, idle heartbeats) | ✅ |
-| JetStream: KV, object store, clustered (Raft), flow-control pacing | ⬜ Phase 3 |
+| JetStream KV: buckets, put/get/delete/purge/history/watch (nats-py verified) | ✅ |
+| JetStream: object store, clustered (Raft), flow-control pacing | ⬜ Phase 3 |
 | MQTT protocol support | ⬜ Phase 3 |
 
 ## Quickstart
@@ -227,12 +228,14 @@ connection's account. JetStream v0 operates in `$G` only; JWT-based accounts
 
 ## JetStream (v0)
 
-Persistent streams with pull **and push** consumers, driven by the standard
-`$JS.API.*` surface — the official clients' JetStream APIs work unmodified
-(verified with `nats-py`: add_stream / publish+PubAck / pull_subscribe /
-fetch / subscribe (push) / queue groups / ack / nak / purge / delete /
-ack_wait-expiry & nak-delay redelivery, see
-[`tests/compat/nats_py_jetstream.py`](tests/compat/nats_py_jetstream.py)).
+Persistent streams with pull **and push** consumers plus **KeyValue**,
+driven by the standard `$JS.API.*` surface — the official clients'
+JetStream APIs work unmodified (verified with `nats-py`: add_stream /
+publish+PubAck / pull_subscribe / fetch / subscribe (push) / queue groups /
+ack / nak / purge / delete / ack_wait-expiry & nak-delay redelivery /
+create_key_value + put/get/delete/purge/history/watch, see
+[`tests/compat/nats_py_jetstream.py`](tests/compat/nats_py_jetstream.py)
+and [`tests/compat/nats_py_kv.py`](tests/compat/nats_py_kv.py)).
 
 ```bash
 cargo run -- --port 4222 -J --store-dir ./data
@@ -260,10 +263,10 @@ What's in v0:
   overlap rejection, `max_msgs`/`max_bytes`/`max_age` retention by
   oldest-eviction (age sweep runs on the server timer)
 - **Pull consumers**: durable (persisted) + ephemeral, deliver policies
-  `all`/`last`/`new`/`by_start_sequence`, filter subjects, `MSG.NEXT` with
-  `batch`/`no_wait`/`expires`/`idle_heartbeat`, 404/408/409-EOB/100 status
-  frames, V1 `$JS.ACK` reply subjects, metadata headers, ack floor
-  tracking
+  `all`/`last`/`new`/`by_start_sequence`/`last_per_subject`, filter
+  subjects, `MSG.NEXT` with `batch`/`no_wait`/`expires`/`idle_heartbeat`,
+  404/408/409-EOB/100 status frames, V1 `$JS.ACK` reply subjects, metadata
+  headers, ack floor tracking
 - **Push consumers**: proactive delivery to a `deliver_subject` (driven by
   capture + the server timer), queue-group fan-out via `deliver_group`,
   `idle_heartbeat` liveness frames, `MSG.NEXT` rejected with `409` (Go
@@ -280,9 +283,17 @@ What's in v0:
 - PubAck on captured publishes; routed publishes are captured too (stream
   subjects advertise route interest, so peers forward matching messages
   and the PubAck travels back); restart replay of streams and durables
+- **KeyValue**: the official clients' KV API works end-to-end (verified
+  with `nats-py`, see
+  [`tests/compat/nats_py_kv.py`](tests/compat/nats_py_kv.py)): bucket
+  create/delete, put/get/get-by-revision, delete + purge tombstones with
+  `Nats-Rollup: sub` compaction, `history` via `max_msgs_per_subject`,
+  and `watch` via push consumers with `last_per_subject`. Reads use
+  consumer-less `$JS.API.DIRECT.GET` and the JSON `STREAM.MSG.GET`
+  fallback
 
-v0 limits (documented, on the roadmap): single node (no Raft replication)
-and no flow-control pacing on push consumers.
+v0 limits (documented, on the roadmap): single node (no Raft replication),
+no flow-control pacing on push consumers, and no object store.
 
 ## Monitoring
 
@@ -381,7 +392,7 @@ src/
 └── jetstream/
     ├── mod.rs      $JS.API router, capture hook, ack routing, timers
     ├── store.rs    append-only CRC-32 log + in-memory store
-    ├── stream.rs   stream config/state/capture/retention
+    ├── stream.rs   config/state/capture/retention/direct-get
     └── consumer.rs pull (fetch/ack/waiting) + push (proactive) consumers
 ```
 

@@ -205,6 +205,24 @@ impl JetStream {
             return;
         }
 
+        // $JS.API.DIRECT.GET.<stream>[.<subject>] — consumer-less store read
+        // (KV get / get_msg). The subject suffix may itself contain dots.
+        if tokens.len() >= 5 && tokens[2] == "DIRECT" && tokens[3] == "GET" {
+            let Some(reply) = reply else { return };
+            let stream = self.streams.read().unwrap().get(tokens[4]).cloned();
+            let Some(stream) = stream else {
+                consumer::send_status(server, reply, 404, "Stream Not Found", None);
+                return;
+            };
+            let path_subject = if tokens.len() > 5 {
+                Some(tokens[5..].join("."))
+            } else {
+                None
+            };
+            stream.direct_get(server, reply, path_subject.as_deref(), payload);
+            return;
+        }
+
         let Some(reply) = reply else { return };
         let resp = self.dispatch(server, &tokens, payload);
         if let Ok(body) = serde_json::to_vec(&resp) {
@@ -415,6 +433,18 @@ impl JetStream {
                     "offset": 0,
                     "limit": 1024
                 })
+            }
+            // STREAM.MSG.GET.<stream> — JSON get (seq / last_by_subj /
+            // next_by_subj). The non-direct form nats-py's KV uses when the
+            // bucket stream has allow_direct off.
+            "MSG" if t.get(1).copied() == Some("GET") => {
+                let Some(name) = t.get(2).copied() else {
+                    return JsError::bad_request(10027, "stream name required").json();
+                };
+                match self.streams.read().unwrap().get(name) {
+                    Some(s) => s.get_msg_json(payload),
+                    None => JsError::not_found(10059, "stream not found").json(),
+                }
             }
             _ => JsError::not_found(10000, "unknown stream API").json(),
         }

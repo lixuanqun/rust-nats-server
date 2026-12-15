@@ -3,9 +3,10 @@
 //! ConsumerInfo reporting.
 //!
 //! v0 scope: explicit or none ack policy, deliver policies
-//! all/last/new/by_start_sequence. Push consumers deliver proactively to
-//! `deliver_subject` (with `idle_heartbeat` status frames and queue-group
-//! fan-out via the client's SUB); flow-control pacing is not implemented.
+//! all/last/new/by_start_sequence/last_per_subject. Push consumers deliver
+//! proactively to `deliver_subject` (with `idle_heartbeat` status frames
+//! and queue-group fan-out via the client's SUB); flow-control pacing is
+//! not implemented.
 //! Redelivery: in-flight messages expire after `ack_wait` and are offered
 //! again (to parked pull requests / push subjects via the timer, or on the
 //! next fetch); `-NAK` makes a message immediately eligible (optionally
@@ -51,6 +52,9 @@ pub struct CState {
     /// Stream sequence of the most recent delivery (incl. redeliveries);
     /// reported as ConsumerInfo "delivered".
     pub delivered_sseq: u64,
+    /// `last_per_subject` initial backfill: newest-per-subject sequences
+    /// to deliver (stream order) before continuing from `next_seq`.
+    pub initial_seqs: VecDeque<u64>,
     /// Push mode: when the next idle heartbeat is due (Unix ns).
     pub push_hb_due_ns: Option<u64>,
     pub waiting: VecDeque<Pull>,
@@ -258,27 +262,40 @@ impl Consumer {
             .unwrap_or("explicit")
             .to_string();
 
-        // Resolve the starting stream sequence.
-        let next_seq = {
-            let store = stream.store.lock().unwrap();
+        // Resolve the starting stream sequence. `last_per_subject` also
+        // computes its initial backfill set: the newest message of every
+        // filter-matching subject, delivered before the consumer continues
+        // from last_seq + 1 (Go's DeliverLastPerSubjectPolicy).
+        let (next_seq, initial_seqs) = {
+            let mut store = stream.store.lock().unwrap();
             let (first, last, count) = (store.first_seq(), store.last_seq(), store.count());
             match deliver_policy.as_str() {
-                "all" => {
+                "all" => (if count > 0 { first } else { last + 1 }, VecDeque::new()),
+                "last" => (if count > 0 { last } else { last + 1 }, VecDeque::new()),
+                "new" => (last + 1, VecDeque::new()),
+                "by_start_sequence" => (opt_start_seq.unwrap_or(1).max(1), VecDeque::new()),
+                "last_per_subject" => {
+                    let mut last_per: HashMap<String, u64> = HashMap::new();
                     if count > 0 {
-                        first
-                    } else {
-                        last + 1
+                        let f = filter.clone();
+                        let _ = store.for_each_from(first, &mut |m| {
+                            let matches = f
+                                .as_ref()
+                                .map(|pat| subject_matches(pat, &m.subject))
+                                .unwrap_or(true);
+                            if matches {
+                                let e = last_per.entry(m.subject).or_insert(0);
+                                if m.seq > *e {
+                                    *e = m.seq;
+                                }
+                            }
+                            true
+                        });
                     }
+                    let mut seqs: Vec<u64> = last_per.into_values().collect();
+                    seqs.sort_unstable();
+                    (last + 1, VecDeque::from(seqs))
                 }
-                "last" => {
-                    if count > 0 {
-                        last
-                    } else {
-                        last + 1
-                    }
-                }
-                "new" => last + 1,
-                "by_start_sequence" => opt_start_seq.unwrap_or(1).max(1),
                 other => {
                     return Err(JsError {
                         code: 501,
@@ -315,6 +332,7 @@ impl Consumer {
                 ack_floor: next_seq.saturating_sub(1),
                 pending: HashMap::new(),
                 delivered_sseq: next_seq.saturating_sub(1),
+                initial_seqs,
                 push_hb_due_ns: None,
                 waiting: VecDeque::new(),
             }),
@@ -367,6 +385,11 @@ impl Consumer {
             .get("delivered_sseq")
             .and_then(|v| v.as_u64())
             .unwrap_or(next_seq.saturating_sub(1));
+        let initial_seqs: VecDeque<u64> = st
+            .get("initial_seqs")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().filter_map(|v| v.as_u64()).collect())
+            .unwrap_or_default();
         // Restore in-flight deliveries: {"<sseq>": [ndeliv, due_ns], ...}.
         // Entries whose deadline passed while the server was down become
         // eligible for redelivery immediately, like the Go server.
@@ -408,6 +431,7 @@ impl Consumer {
                 ack_floor,
                 pending,
                 delivered_sseq,
+                initial_seqs,
                 push_hb_due_ns: None,
                 waiting: VecDeque::new(),
             }),
@@ -431,6 +455,7 @@ impl Consumer {
                     "consumer_seq": st.consumer_seq,
                     "ack_floor": st.ack_floor,
                     "delivered_sseq": st.delivered_sseq,
+                    "initial_seqs": st.initial_seqs,
                     "pending": pending,
                 }
             });
@@ -564,6 +589,36 @@ impl Consumer {
             pull.delivered_any = true;
         }
 
+        // Phase 1.5: last_per_subject initial backfill (stream order).
+        while pull.remaining > 0 {
+            let Some(seq) = st.initial_seqs.pop_front() else {
+                break;
+            };
+            // Backfill entries can age out (max_age/rollup) before delivery.
+            let Some(m) = stream.store.lock().unwrap().get(seq) else {
+                continue;
+            };
+            st.consumer_seq += 1;
+            let cseq = st.consumer_seq;
+            if !Self::send_delivery(server, stream, c, pull, &m, (1, cseq, available)) {
+                st.consumer_seq -= 1;
+                st.initial_seqs.push_front(seq);
+                return;
+            }
+            if !c.ack_none {
+                st.pending.insert(
+                    seq,
+                    Pending {
+                        ndeliv: 1,
+                        due_ns: now + c.ack_wait_ns,
+                    },
+                );
+            }
+            st.delivered_sseq = seq;
+            pull.remaining -= 1;
+            pull.delivered_any = true;
+        }
+
         // Phase 2: new messages from the stream.
         while pull.remaining > 0 {
             if st.pending.len() >= c.max_ack_pending {
@@ -676,10 +731,14 @@ impl Consumer {
             return;
         };
         let mut st = self.state.lock().unwrap();
-        // O(1) guard: nothing due for redelivery and no new messages.
+        // O(1) guard: nothing due for redelivery, no pending backfill, and
+        // no new messages.
         let now = now_ns();
         let due = st.pending.values().any(|p| now >= p.due_ns);
-        if !due && st.next_seq > stream.store.lock().unwrap().last_seq() {
+        if !due
+            && st.initial_seqs.is_empty()
+            && st.next_seq > stream.store.lock().unwrap().last_seq()
+        {
             return;
         }
         let mut pull = Pull {
