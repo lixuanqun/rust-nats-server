@@ -315,7 +315,9 @@ What's in v0:
   `-NAK {"delay": <ns>}`), `+WPI` extends the deadline, `max_deliver`
   caps attempts (exhausted messages are dropped and the ack floor
   advances), `max_ack_pending` limits in-flight deliveries; durable
-  consumers persist in-flight state across restarts
+  consumers persist in-flight state across restarts; ephemerals with
+  `inactivity_threshold` are auto-deleted when idle (the cleanup
+  `kv.watch()` relies on); `CONSUMER.LIST`/`CONSUMER.NAMES` supported
 - PubAck on captured publishes; routed publishes are captured too (stream
   subjects advertise route interest, so peers forward matching messages
   and the PubAck travels back); restart replay of streams and durables

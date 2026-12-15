@@ -66,6 +66,8 @@ pub struct CState {
     pub fc_max_pb: u64,
     pub fc_id: Option<String>,
     pub fc_sz: u64,
+    /// Last delivery activity (Unix ns) — drives inactivity_threshold.
+    pub last_active_ns: u64,
     pub waiting: VecDeque<Pull>,
 }
 
@@ -105,6 +107,10 @@ pub struct Consumer {
     /// Push flow control: pace delivery by outstanding bytes and require
     /// the client to answer `NATS/1.0 100 FlowControl Request` frames.
     pub flow_control: bool,
+    /// Ephemeral auto-cleanup: deleted after this many ns without any
+    /// delivery activity (0 = never). nats-py's KV watch sets 5 minutes;
+    /// without it every watcher leaks an ephemeral consumer forever.
+    pub inactivity_ns: u64,
     pub state: Mutex<CState>,
     /// `<stream dir>/consumers/<name>` for durables; None for ephemerals.
     pub dir: Option<PathBuf>,
@@ -114,6 +120,16 @@ impl Consumer {
     /// Push consumers deliver proactively; pull consumers answer MSG.NEXT.
     pub fn is_push(&self) -> bool {
         self.deliver_subject.is_some()
+    }
+
+    /// True when an ephemeral consumer has seen no delivery activity for
+    /// `inactivity_threshold` (Go deletes it; durables never expire).
+    pub fn is_inactive(&self, now_ns: u64) -> bool {
+        if self.durable || self.inactivity_ns == 0 {
+            return false;
+        }
+        let st = self.state.lock().unwrap();
+        now_ns.saturating_sub(st.last_active_ns) >= self.inactivity_ns
     }
 
     /// Wildcard subject receiving this consumer's flow-control replies
@@ -342,11 +358,16 @@ impl Consumer {
                 .get("flow_control")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+        let inactivity_ns = config
+            .get("inactivity_threshold")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        let created_ns = now_ns();
         let c = Arc::new(Consumer {
             stream_name: stream.name.clone(),
             name,
             durable,
-            created_ns: now_ns(),
+            created_ns,
             config,
             filter,
             ack_none: ack_policy == "none",
@@ -357,6 +378,7 @@ impl Consumer {
             deliver_group,
             hb_ns,
             flow_control,
+            inactivity_ns,
             state: Mutex::new(CState {
                 next_seq,
                 consumer_seq: 0,
@@ -369,6 +391,7 @@ impl Consumer {
                 fc_max_pb: if flow_control { FC_WINDOW_START } else { 0 },
                 fc_id: None,
                 fc_sz: 0,
+                last_active_ns: created_ns,
                 waiting: VecDeque::new(),
             }),
             dir,
@@ -414,6 +437,10 @@ impl Consumer {
                 .get("flow_control")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+        let inactivity_ns = config
+            .get("inactivity_threshold")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
         let st = meta.get("state").cloned().unwrap_or(serde_json::json!({}));
         let next_seq = st.get("next_seq").and_then(|v| v.as_u64()).unwrap_or(1);
         let consumer_seq = st.get("consumer_seq").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -466,6 +493,7 @@ impl Consumer {
             deliver_group,
             hb_ns,
             flow_control,
+            inactivity_ns,
             state: Mutex::new(CState {
                 next_seq,
                 consumer_seq,
@@ -480,6 +508,7 @@ impl Consumer {
                 fc_max_pb: if flow_control { FC_WINDOW_START } else { 0 },
                 fc_id: None,
                 fc_sz: 0,
+                last_active_ns: now_ns(),
                 waiting: VecDeque::new(),
             }),
             dir: Some(dir.to_path_buf()),
@@ -634,6 +663,7 @@ impl Consumer {
                 },
             );
             st.delivered_sseq = seq;
+            st.last_active_ns = now;
             pull.remaining -= 1;
             pull.delivered_any = true;
         }
@@ -670,6 +700,7 @@ impl Consumer {
                 );
             }
             st.delivered_sseq = seq;
+            st.last_active_ns = now;
             pull.remaining -= 1;
             pull.delivered_any = true;
         }
@@ -710,6 +741,7 @@ impl Consumer {
                 );
             }
             st.delivered_sseq = m.seq;
+            st.last_active_ns = now;
             st.next_seq = m.seq + 1;
             pull.remaining -= 1;
             pull.delivered_any = true;

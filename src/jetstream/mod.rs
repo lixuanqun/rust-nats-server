@@ -622,6 +622,29 @@ impl JetStream {
                     "limit": 1024
                 })
             }
+            "LIST" => {
+                let Some(sname) = t.get(1).copied() else {
+                    return JsError::bad_request(10027, "stream required").json();
+                };
+                let streams = self.streams.read().unwrap();
+                let Some(stream) = streams.get(sname) else {
+                    return JsError::not_found(10059, "stream not found").json();
+                };
+                let infos: Vec<serde_json::Value> = stream
+                    .consumers
+                    .read()
+                    .unwrap()
+                    .values()
+                    .map(|c| c.info_json(stream))
+                    .collect();
+                serde_json::json!({
+                    "type": "io.nats.jetstream.api.v1.consumer_list_response",
+                    "consumers": infos,
+                    "total": infos.len(),
+                    "offset": 0,
+                    "limit": 1024
+                })
+            }
             _ => JsError::not_found(10000, "unknown consumer API").json(),
         }
     }
@@ -779,9 +802,10 @@ impl JetStream {
         }
     }
 
-    /// Called from the server timer: sweep age-expired messages, redeliver
-    /// ack_wait-expired messages to parked pulls / push subjects, expire
-    /// stale pull requests and send idle heartbeats.
+    /// Called from the server timer: sweep age-expired messages, delete
+    /// inactive ephemeral consumers, redeliver ack_wait-expired messages
+    /// to parked pulls / push subjects, expire stale pull requests and
+    /// send idle heartbeats.
     pub fn timer_tick(&self, server: &Server) {
         let now = now_ns();
         let streams: Vec<Arc<Stream>> = self.streams.read().unwrap().values().cloned().collect();
@@ -789,8 +813,28 @@ impl JetStream {
             s.sweep_expired(now);
             let consumers: Vec<Arc<Consumer>> =
                 s.consumers.read().unwrap().values().cloned().collect();
+            // Ephemeral consumers idle beyond inactivity_threshold are
+            // deleted (nats-py KV watch relies on this for cleanup).
+            let expired: Vec<String> = consumers
+                .iter()
+                .filter(|c| c.is_inactive(now))
+                .map(|c| c.name.clone())
+                .collect();
+            if !expired.is_empty() {
+                let mut map = s.consumers.write().unwrap();
+                for name in &expired {
+                    map.remove(name);
+                    tracing::debug!(
+                        stream = %s.name,
+                        consumer = %name,
+                        "removed inactive ephemeral consumer"
+                    );
+                }
+            }
             for c in consumers {
-                c.tick(server, &s, now);
+                if !expired.contains(&c.name) {
+                    c.tick(server, &s, now);
+                }
             }
         }
     }

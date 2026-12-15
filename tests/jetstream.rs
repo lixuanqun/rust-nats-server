@@ -2126,3 +2126,89 @@ async fn stream_purge_with_filter_keep_and_seq() {
     assert_eq!(header_field(&f, "Nats-Sequence").as_deref(), Some("8"));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ---- ephemeral inactivity cleanup + CONSUMER.LIST ----
+
+#[tokio::test]
+async fn ephemeral_inactivity_threshold_deletes_consumer() {
+    let dir = tmpdir("inact");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.ia",
+        br#"{"name":"ia","subjects":["ia.>"]}"#,
+    )
+    .await
+    .json();
+    // Ephemeral push consumer (no durable_name) with a 300ms threshold.
+    let v = c
+        .request(
+            "$JS.API.CONSUMER.CREATE.ia.eph1",
+            br#"{"stream_name":"ia","config":{"name":"eph1","deliver_subject":"_INACT","inactivity_threshold":300000000}}"#,
+        )
+        .await
+        .json();
+    assert_eq!(v["name"], "eph1");
+    let v = c.request("$JS.API.CONSUMER.INFO.ia.eph1", b"").await.json();
+    assert_eq!(v["name"], "eph1");
+    // The timer removes it once idle past the threshold.
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let v = c.request("$JS.API.CONSUMER.INFO.ia.eph1", b"").await.json();
+    assert_eq!(
+        v["error"]["err_code"], 10014,
+        "inactive ephemeral must be deleted: {}",
+        v
+    );
+
+    // Durables never expire, even with a threshold set.
+    c.request(
+        "$JS.API.CONSUMER.DURABLE.CREATE.ia.dur1",
+        br#"{"stream_name":"ia","config":{"durable_name":"dur1","inactivity_threshold":300000000}}"#,
+    )
+    .await
+    .json();
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let v = c.request("$JS.API.CONSUMER.INFO.ia.dur1", b"").await.json();
+    assert_eq!(v["name"], "dur1", "durables must survive inactivity");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn consumer_list_returns_infos() {
+    let dir = tmpdir("clist");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.cl",
+        br#"{"name":"cl","subjects":["cl.>"]}"#,
+    )
+    .await
+    .json();
+    c.request(
+        "$JS.API.CONSUMER.DURABLE.CREATE.cl.c1",
+        br#"{"stream_name":"cl","config":{"durable_name":"c1"}}"#,
+    )
+    .await
+    .json();
+    c.request(
+        "$JS.API.CONSUMER.DURABLE.CREATE.cl.c2",
+        br#"{"stream_name":"cl","config":{"durable_name":"c2"}}"#,
+    )
+    .await
+    .json();
+    let v = c.request("$JS.API.CONSUMER.LIST.cl", b"").await.json();
+    assert_eq!(v["type"], "io.nats.jetstream.api.v1.consumer_list_response");
+    assert_eq!(v["total"], 2);
+    let mut names: Vec<String> = v["consumers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap().to_string())
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["c1".to_string(), "c2".into()]);
+    // Unknown stream -> 404.
+    let v = c.request("$JS.API.CONSUMER.LIST.nope", b"").await.json();
+    assert_eq!(v["error"]["err_code"], 10059);
+    std::fs::remove_dir_all(&dir).ok();
+}
