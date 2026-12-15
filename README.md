@@ -229,7 +229,8 @@ What's in v0:
   or in-memory (`memory`), with an index rebuilt by replay on startup —
   torn tail records from crashes are detected and truncated
 - **Streams**: create (idempotent)/info/delete/purge/list/names, subject
-  overlap rejection, `max_msgs`/`max_bytes` retention by oldest-eviction
+  overlap rejection, `max_msgs`/`max_bytes`/`max_age` retention by
+  oldest-eviction (age sweep runs on the server timer)
 - **Pull consumers**: durable (persisted) + ephemeral, deliver policies
   `all`/`last`/`new`/`by_start_sequence`, filter subjects, `MSG.NEXT` with
   `batch`/`no_wait`/`expires`/`idle_heartbeat`, 404/408/409-EOB/100 status
@@ -251,8 +252,8 @@ What's in v0:
 - PubAck on captured publishes; restart replay of streams and durables
 
 v0 limits (documented, on the roadmap): single node (no Raft replication),
-no flow-control pacing on push consumers, no `max_age`, route forwarding
-strips headers, and routed messages are not captured.
+no flow-control pacing on push consumers, route forwarding strips headers,
+and routed messages are not captured.
 
 ## Monitoring
 

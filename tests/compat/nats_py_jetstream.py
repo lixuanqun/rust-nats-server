@@ -144,6 +144,21 @@ async def main():
     print("PASS  nak(delay=0.4) -> redelivery num_delivered=3 -> ack")
     await js.delete_stream("AWSTREAM")
 
+    # --- max_age retention (server-side expiry sweep) ---
+    try:
+        await js.delete_stream("AGESTREAM")
+    except Exception:
+        pass
+    await js.add_stream(name="AGESTREAM", subjects=["age.>"], max_age=0.5)
+    info = await js.stream_info("AGESTREAM")
+    assert info.config.max_age == 0.5, info.config.max_age
+    await js.publish("age.a", b"ephemeral")
+    await asyncio.sleep(0.9)
+    info = await js.stream_info("AGESTREAM")
+    assert info.state.messages == 0, info.state
+    print("PASS  max_age: config roundtrip (s<->ns) + expiry eviction")
+    await js.delete_stream("AGESTREAM")
+
     # --- push consumer via js.subscribe() ---
     psub = await js.subscribe("py.push", durable="pushcons")
     await js.publish("py.push", b"p1")
@@ -196,7 +211,7 @@ async def main():
     print("PASS  delete_stream -> 404")
 
     await nc.close()
-    print("\nnats-py JetStream compatibility verified (17 checks)")
+    print("\nnats-py JetStream compatibility verified (18 checks)")
 
 
 asyncio.run(main())

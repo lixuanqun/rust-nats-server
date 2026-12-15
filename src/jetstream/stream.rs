@@ -18,6 +18,8 @@ pub struct Stream {
     pub max_msgs: i64,
     pub max_bytes: i64,
     pub max_msg_size: i64,
+    /// Message TTL in ns; 0 disables age-based eviction.
+    pub max_age_ns: u64,
     pub store: Mutex<Box<dyn MsgStore>>,
     pub consumers: RwLock<HashMap<String, Arc<Consumer>>>,
     /// Stream directory (file storage only); holds config.json, msgs.log
@@ -214,6 +216,7 @@ impl Stream {
         let max_msgs = get_i64("max_msgs", -1);
         let max_bytes = get_i64("max_bytes", -1);
         let max_msg_size = get_i64("max_msg_size", -1);
+        let max_age_ns = config.get("max_age").and_then(|v| v.as_u64()).unwrap_or(0);
         let subjects: Vec<String> = config
             .get("subjects")
             .and_then(|s| s.as_array())
@@ -243,6 +246,7 @@ impl Stream {
             max_msgs,
             max_bytes,
             max_msg_size,
+            max_age_ns,
             store: Mutex::new(store),
             consumers: RwLock::new(HashMap::new()),
             dir,
@@ -283,7 +287,30 @@ impl Stream {
         while self.max_bytes > 0 && store.bytes() as i64 > self.max_bytes {
             store.drop_first();
         }
+        // Age retention: evict messages older than max_age relative to now.
+        if self.max_age_ns > 0 {
+            let cutoff = ts_ns.saturating_sub(self.max_age_ns);
+            while store.count() > 0 && store.first_ts() < cutoff {
+                store.drop_first();
+            }
+        }
         Ok(seq)
+    }
+
+    /// Evict messages older than `max_age` (periodic sweep from the server
+    /// timer, so idle streams also age out). Returns the number dropped.
+    pub fn sweep_expired(&self, now_ns: u64) -> u64 {
+        if self.max_age_ns == 0 {
+            return 0;
+        }
+        let cutoff = now_ns.saturating_sub(self.max_age_ns);
+        let mut store = self.store.lock().unwrap();
+        let mut dropped = 0;
+        while store.count() > 0 && store.first_ts() < cutoff {
+            store.drop_first();
+            dropped += 1;
+        }
+        dropped
     }
 
     pub fn state_json(&self) -> serde_json::Value {
@@ -292,9 +319,9 @@ impl Stream {
             "messages": store.count(),
             "bytes": store.bytes(),
             "first_seq": store.first_seq(),
-            "first_ts": crate::jetstream::rfc3339_nanos(0),
+            "first_ts": crate::jetstream::rfc3339_nanos(store.first_ts()),
             "last_seq": store.last_seq(),
-            "last_ts": crate::jetstream::rfc3339_nanos(0),
+            "last_ts": crate::jetstream::rfc3339_nanos(store.last_ts()),
             "consumer_count": self.consumers.read().unwrap().len(),
             "num_deleted": 0,
         })

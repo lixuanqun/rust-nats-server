@@ -58,6 +58,10 @@ pub trait MsgStore: Send {
     fn first_seq(&self) -> u64;
     /// Newest assigned sequence (0 when none yet).
     fn last_seq(&self) -> u64;
+    /// Timestamp (unix ns) of the oldest live message (0 when empty).
+    fn first_ts(&self) -> u64;
+    /// Timestamp (unix ns) of the newest live message (0 when empty).
+    fn last_ts(&self) -> u64;
     fn count(&self) -> u64;
     fn bytes(&self) -> u64;
     /// Soft-delete the oldest live message (retention limits).
@@ -138,6 +142,14 @@ impl MsgStore for MemStore {
         } else {
             self.msgs.back().map(|m| m.seq).unwrap_or(0)
         }
+    }
+
+    fn first_ts(&self) -> u64 {
+        self.msgs.front().map(|m| m.ts_ns).unwrap_or(0)
+    }
+
+    fn last_ts(&self) -> u64 {
+        self.msgs.back().map(|m| m.ts_ns).unwrap_or(0)
     }
 
     fn count(&self) -> u64 {
@@ -408,6 +420,14 @@ impl MsgStore for FileStore {
         } else {
             self.index.back().map(|e| e.seq).unwrap_or(0)
         }
+    }
+
+    fn first_ts(&self) -> u64 {
+        self.index.front().map(|e| e.ts_ns).unwrap_or(0)
+    }
+
+    fn last_ts(&self) -> u64 {
+        self.index.back().map(|e| e.ts_ns).unwrap_or(0)
     }
 
     fn count(&self) -> u64 {

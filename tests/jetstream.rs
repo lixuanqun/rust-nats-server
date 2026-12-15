@@ -1234,3 +1234,93 @@ async fn push_max_ack_pending_gates_delivery() {
     assert_eq!(v["ack_floor"]["stream_seq"], 3);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ---- max_age retention ----
+
+#[tokio::test]
+async fn max_age_evicts_expired_messages() {
+    let dir = tmpdir("age");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    // max_age = 400ms (nanoseconds on the wire).
+    c.request(
+        "$JS.API.STREAM.CREATE.s20",
+        br#"{"name":"s20","subjects":["js20.>"],"max_age":400000000}"#,
+    )
+    .await
+    .json();
+    // A consumer created up-front must skip the evicted messages later.
+    c.request(
+        "$JS.API.CONSUMER.DURABLE.CREATE.s20.cage",
+        br#"{"stream_name":"s20","config":{"durable_name":"cage"}}"#,
+    )
+    .await
+    .json();
+    c.request("js20.a", b"expire-me").await.json();
+    c.request("js20.b", b"expire-me-too").await.json();
+
+    let v = c.request("$JS.API.STREAM.INFO.s20", b"").await.json();
+    assert_eq!(v["state"]["messages"], 2);
+    assert_eq!(v["config"]["max_age"], 400000000u64);
+    assert!(
+        v["state"]["first_ts"].as_str().unwrap().starts_with('2'),
+        "first_ts must be a real timestamp, got {}",
+        v["state"]["first_ts"]
+    );
+
+    // The timer sweep (100ms interval in tests) evicts both after ~400ms.
+    let mut evicted = false;
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let v = c.request("$JS.API.STREAM.INFO.s20", b"").await.json();
+        if v["state"]["messages"].as_u64() == Some(0) {
+            evicted = true;
+            break;
+        }
+    }
+    assert!(evicted, "max_age must evict expired messages");
+
+    // Sequences keep advancing; the consumer fetches only the survivor.
+    let v = c.request("js20.c", b"fresh").await.json();
+    assert_eq!(v["seq"], 3);
+    c.send("SUB _INBOX.age 1\r\n").await;
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.s20.cage",
+        Some("_INBOX.age"),
+        br#"{"batch":1,"no_wait":true}"#,
+    )
+    .await;
+    let f = c.next_frame().await;
+    assert_eq!(f.data(), b"fresh");
+    assert_eq!(ack_meta(f.reply().unwrap()).1, 3, "sseq must be 3");
+    c.send_pub(f.reply().unwrap(), None, b"").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let v = c
+        .request("$JS.API.CONSUMER.INFO.s20.cage", b"")
+        .await
+        .json();
+    assert_eq!(v["ack_floor"]["stream_seq"], 3);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn max_age_keeps_fresh_messages() {
+    let dir = tmpdir("age2");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    // Generous max_age (5s): messages must survive a short wait.
+    c.request(
+        "$JS.API.STREAM.CREATE.s21",
+        br#"{"name":"s21","subjects":["js21.>"],"max_age":5000000000}"#,
+    )
+    .await
+    .json();
+    c.request("js21.a", b"keep-me").await.json();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let v = c.request("$JS.API.STREAM.INFO.s21", b"").await.json();
+    assert_eq!(
+        v["state"]["messages"], 1,
+        "fresh message must not be evicted"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

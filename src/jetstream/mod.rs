@@ -5,8 +5,8 @@
 //! - Single node (R1); clustered JetStream (Raft) is future work.
 //! - Push consumers deliver proactively (idle heartbeats, queue-group
 //!   fan-out via deliver_group); flow-control pacing is not implemented.
-//! - Retention "limits" with max_msgs/max_bytes eviction; workqueue and
-//!   interest retention rejected; max_age not enforced yet.
+//! - Retention "limits" with max_msgs/max_bytes/max_age eviction;
+//!   workqueue and interest retention rejected.
 //! - Capture is local-publish only (messages arriving via routes are not
 //!   captured).
 //!
@@ -664,12 +664,14 @@ impl JetStream {
         }
     }
 
-    /// Called from the server timer: redeliver ack_wait-expired messages to
-    /// parked pulls, expire stale pull requests and send idle heartbeats.
+    /// Called from the server timer: sweep age-expired messages, redeliver
+    /// ack_wait-expired messages to parked pulls / push subjects, expire
+    /// stale pull requests and send idle heartbeats.
     pub fn timer_tick(&self, server: &Server) {
         let now = now_ns();
         let streams: Vec<Arc<Stream>> = self.streams.read().unwrap().values().cloned().collect();
         for s in streams {
+            s.sweep_expired(now);
             let consumers: Vec<Arc<Consumer>> =
                 s.consumers.read().unwrap().values().cloned().collect();
             for c in consumers {
