@@ -81,10 +81,10 @@ with environment — treat these as a baseline, not a verdict.
 | TLS for routes (`--cluster-tls-cert/--cluster-tls-key`, Go-interop verified) | ✅ |
 | JetStream: file-backed streams, pull consumers, replay, ack/nak | ✅ |
 | JetStream: ack_wait redelivery, NAK delay, +WPI, max_deliver, max_ack_pending | ✅ |
-| JetStream: push consumers (deliver_subject, queue groups, idle heartbeats) | ✅ |
+| JetStream: push consumers (deliver_subject, queue groups, heartbeats, flow control) | ✅ |
 | JetStream KV: buckets, put/get/delete/purge/history/watch (nats-py verified) | ✅ |
 | JetStream object store: put/get/list/delete, multi-chunk + digests | ✅ |
-| JetStream: clustered (Raft), flow-control pacing | ⬜ Phase 3 |
+| JetStream: clustered (Raft) | ⬜ Phase 3 |
 | MQTT protocol support | ⬜ Phase 3 |
 
 ## Quickstart
@@ -272,7 +272,10 @@ What's in v0:
   capture + the server timer), queue-group fan-out via `deliver_group`,
   `idle_heartbeat` liveness frames, `MSG.NEXT` rejected with `409` (Go
   compatible), deliver-subject validation (wildcards → 10079, reserved →
-  10112); works with `nats-py`'s `js.subscribe()` including `queue=`
+  10112), and `flow_control` byte-window pacing (`NATS/1.0 100
+  FlowControl Request` frames on `$JS.FC.*` reply subjects, slow-start
+  window doubling, Go's 32 MiB cap) — works with `nats-py`'s
+  `js.subscribe()` including `queue=` and `ordered_consumer=True`
 - **Redelivery**: unacked messages expire after `ack_wait` and are offered
   again — to parked pull requests / push subjects via the server timer, or
   on the next fetch — with the real attempt count in the ack reply
@@ -301,8 +304,7 @@ What's in v0:
   reads) and delete tombstones — verified with `nats-py` in
   [`tests/compat/nats_py_objectstore.py`](tests/compat/nats_py_objectstore.py)
 
-v0 limits (documented, on the roadmap): single node (no Raft replication)
-and no flow-control pacing on push consumers.
+v0 limits (documented, on the roadmap): single node (no Raft replication).
 
 ## Monitoring
 

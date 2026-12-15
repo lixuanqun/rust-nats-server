@@ -196,6 +196,24 @@ async def main():
     assert sorted(got) == [b"q0", b"q1", b"q2", b"q3"], got
     print("PASS  push queue group: exactly-once across 2 members")
 
+    # --- ordered consumer: flow control over a multi-MiB burst ---
+    try:
+        await js.delete_stream("FCSTREAM")
+    except Exception:
+        pass
+    await js.add_stream(name="FCSTREAM", subjects=["fc.>"])
+    osub = await js.subscribe("fc.>", stream="FCSTREAM", ordered_consumer=True)
+    payload = b"x" * (64 * 1024)
+    N = 60  # 3.75 MiB total: forces FC pauses (initial window is 2 MiB)
+    for _ in range(N):
+        await js.publish("fc.d", payload)
+    got_n = 0
+    while got_n < N:
+        await asyncio.wait_for(osub.next_msg(), timeout=15)
+        got_n += 1
+    print(f"PASS  ordered consumer flow control: {got_n} x 64KiB delivered")
+    await js.delete_stream("FCSTREAM")
+
     # --- cleanup ---
     await js.purge_stream("PYSTREAM")
     info = await js.stream_info("PYSTREAM")
@@ -211,7 +229,7 @@ async def main():
     print("PASS  delete_stream -> 404")
 
     await nc.close()
-    print("\nnats-py JetStream compatibility verified (18 checks)")
+    print("\nnats-py JetStream compatibility verified (19 checks)")
 
 
 asyncio.run(main())

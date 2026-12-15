@@ -4,9 +4,11 @@
 //!
 //! v0 scope: explicit or none ack policy, deliver policies
 //! all/last/new/by_start_sequence/last_per_subject. Push consumers deliver
-//! proactively to `deliver_subject` (with `idle_heartbeat` status frames
-//! and queue-group fan-out via the client's SUB); flow-control pacing is
-//! not implemented.
+//! proactively to `deliver_subject` with `idle_heartbeat` status frames,
+//! queue-group fan-out via the client's SUB, and optional `flow_control`
+//! byte-window pacing (Go's FC protocol: `NATS/1.0 100 FlowControl
+//! Request` frames with `$JS.FC.*` reply subjects, 2 MiB slow-start
+//! window doubling up to 32 MiB).
 //! Redelivery: in-flight messages expire after `ack_wait` and are offered
 //! again (to parked pull requests / push subjects via the timer, or on the
 //! next fetch); `-NAK` makes a message immediately eligible (optionally
@@ -57,6 +59,13 @@ pub struct CState {
     pub initial_seqs: VecDeque<u64>,
     /// Push mode: when the next idle heartbeat is due (Unix ns).
     pub push_hb_due_ns: Option<u64>,
+    /// Flow control (push consumers): delivered bytes not yet released by
+    /// an FC reply, current window, and the outstanding FC reply subject
+    /// with its pbytes snapshot (Go: pbytes / maxpb / fcid / fcsz).
+    pub pbytes: u64,
+    pub fc_max_pb: u64,
+    pub fc_id: Option<String>,
+    pub fc_sz: u64,
     pub waiting: VecDeque<Pull>,
 }
 
@@ -93,6 +102,9 @@ pub struct Consumer {
     pub deliver_group: Option<String>,
     /// Push idle-heartbeat interval (ns), when configured.
     pub hb_ns: Option<u64>,
+    /// Push flow control: pace delivery by outstanding bytes and require
+    /// the client to answer `NATS/1.0 100 FlowControl Request` frames.
+    pub flow_control: bool,
     pub state: Mutex<CState>,
     /// `<stream dir>/consumers/<name>` for durables; None for ephemerals.
     pub dir: Option<PathBuf>,
@@ -103,7 +115,18 @@ impl Consumer {
     pub fn is_push(&self) -> bool {
         self.deliver_subject.is_some()
     }
+
+    /// Wildcard subject receiving this consumer's flow-control replies
+    /// (Go's internal `$JS.FC.<stream>.<consumer>.*` subscription).
+    pub fn fc_subject(&self) -> String {
+        format!("$JS.FC.{}.{}.*", self.stream_name, self.name)
+    }
 }
+
+/// Go's JsFlowControlMaxPending: hard cap on un-released delivered bytes.
+const FC_MAX_PENDING_BYTES: u64 = 32 * 1024 * 1024;
+/// Go starts the window at limit/16 and doubles it per FC reply.
+const FC_WINDOW_START: u64 = FC_MAX_PENDING_BYTES / 16;
 
 /// Resolve the redelivery knobs from a canonicalized consumer config.
 fn config_knobs(config: &serde_json::Value) -> (u64, Option<u64>, usize) {
@@ -312,6 +335,13 @@ impl Consumer {
             _ => None,
         };
         let (ack_wait_ns, max_deliver, max_ack_pending) = config_knobs(&config);
+        // Flow control only applies to push consumers (Go rejects the
+        // combination on pull; we simply ignore the flag there).
+        let flow_control = deliver_subject.is_some()
+            && config
+                .get("flow_control")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
         let c = Arc::new(Consumer {
             stream_name: stream.name.clone(),
             name,
@@ -326,6 +356,7 @@ impl Consumer {
             deliver_subject,
             deliver_group,
             hb_ns,
+            flow_control,
             state: Mutex::new(CState {
                 next_seq,
                 consumer_seq: 0,
@@ -334,6 +365,10 @@ impl Consumer {
                 delivered_sseq: next_seq.saturating_sub(1),
                 initial_seqs,
                 push_hb_due_ns: None,
+                pbytes: 0,
+                fc_max_pb: if flow_control { FC_WINDOW_START } else { 0 },
+                fc_id: None,
+                fc_sz: 0,
                 waiting: VecDeque::new(),
             }),
             dir,
@@ -374,6 +409,11 @@ impl Consumer {
             .get("idle_heartbeat")
             .and_then(|v| v.as_u64())
             .filter(|n| *n > 0);
+        let flow_control = deliver_subject.is_some()
+            && config
+                .get("flow_control")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
         let st = meta.get("state").cloned().unwrap_or(serde_json::json!({}));
         let next_seq = st.get("next_seq").and_then(|v| v.as_u64()).unwrap_or(1);
         let consumer_seq = st.get("consumer_seq").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -425,6 +465,7 @@ impl Consumer {
             deliver_subject,
             deliver_group,
             hb_ns,
+            flow_control,
             state: Mutex::new(CState {
                 next_seq,
                 consumer_seq,
@@ -433,6 +474,12 @@ impl Consumer {
                 delivered_sseq,
                 initial_seqs,
                 push_hb_due_ns: None,
+                // Flow-control state is transient: reset on restart (the
+                // window slow-starts again), matching Go's in-memory pbytes.
+                pbytes: 0,
+                fc_max_pb: if flow_control { FC_WINDOW_START } else { 0 },
+                fc_id: None,
+                fc_sz: 0,
                 waiting: VecDeque::new(),
             }),
             dir: Some(dir.to_path_buf()),
@@ -548,7 +595,7 @@ impl Consumer {
             .collect();
         due.sort_unstable();
         for seq in due {
-            if pull.remaining == 0 {
+            if pull.remaining == 0 || Self::fc_paused(c, st) {
                 break;
             }
             let Some(p) = st.pending.get(&seq).copied() else {
@@ -575,8 +622,10 @@ impl Consumer {
                 // Inbox is gone (client disconnected): rewind and abandon;
                 // the stale due entry stays pending for the next pull.
                 st.consumer_seq -= 1;
+                Self::fc_reset(st);
                 return;
             }
+            Self::fc_account(server, c, st, (m.headers.len() + m.body.len()) as u64);
             st.pending.insert(
                 seq,
                 Pending {
@@ -590,7 +639,7 @@ impl Consumer {
         }
 
         // Phase 1.5: last_per_subject initial backfill (stream order).
-        while pull.remaining > 0 {
+        while pull.remaining > 0 && !Self::fc_paused(c, st) {
             let Some(seq) = st.initial_seqs.pop_front() else {
                 break;
             };
@@ -607,8 +656,10 @@ impl Consumer {
             if !Self::send_delivery(server, stream, c, pull, &m, (1, cseq, pending_after)) {
                 st.consumer_seq -= 1;
                 st.initial_seqs.push_front(seq);
+                Self::fc_reset(st);
                 return;
             }
+            Self::fc_account(server, c, st, (m.headers.len() + m.body.len()) as u64);
             if !c.ack_none {
                 st.pending.insert(
                     seq,
@@ -624,7 +675,7 @@ impl Consumer {
         }
 
         // Phase 2: new messages from the stream.
-        while pull.remaining > 0 {
+        while pull.remaining > 0 && !Self::fc_paused(c, st) {
             if st.pending.len() >= c.max_ack_pending {
                 break;
             }
@@ -645,8 +696,10 @@ impl Consumer {
             if !Self::send_delivery(server, stream, c, pull, &m, (1, cseq, available)) {
                 // Inbox is gone (client disconnected): rewind and abandon.
                 st.consumer_seq -= 1;
+                Self::fc_reset(st);
                 return;
             }
+            Self::fc_account(server, c, st, (m.headers.len() + m.body.len()) as u64);
             if !c.ack_none {
                 st.pending.insert(
                     m.seq,
@@ -703,6 +756,71 @@ impl Consumer {
         while st.ack_floor + 1 < st.next_seq && !st.pending.contains_key(&(st.ack_floor + 1)) {
             st.ack_floor += 1;
         }
+    }
+
+    /// True while the flow-control window is exhausted (Go pauses push
+    /// delivery while `pbytes > maxpb`, resuming on the FC reply).
+    fn fc_paused(c: &Consumer, st: &CState) -> bool {
+        c.flow_control && st.pbytes > st.fc_max_pb
+    }
+
+    /// Flow-control accounting after one push delivery (Go's
+    /// needFlowControl + sendFlowControl around the delivery loop): send
+    /// an FC once past half the window, expand the outstanding snapshot
+    /// while a full extra window piles up behind it.
+    fn fc_account(server: &Server, c: &Consumer, st: &mut CState, size: u64) {
+        if !c.flow_control {
+            return;
+        }
+        st.pbytes += size;
+        if st.fc_id.is_none() {
+            if st.pbytes > st.fc_max_pb / 2 {
+                let id = format!(
+                    "$JS.FC.{}.{}.{:04}",
+                    c.stream_name,
+                    c.name,
+                    now_ns() % 10_000
+                );
+                st.fc_sz = st.pbytes;
+                st.fc_id = Some(id.clone());
+                let ds = c.deliver_subject.clone().unwrap_or_default();
+                server.deliver_internal(
+                    GLOBAL_ACCOUNT,
+                    &ds,
+                    Some(&id),
+                    Some(b"NATS/1.0 100 FlowControl Request\r\n\r\n"),
+                    b"",
+                );
+            }
+        } else if st.pbytes.saturating_sub(st.fc_sz) >= st.fc_max_pb {
+            st.fc_sz += size;
+        }
+    }
+
+    /// A delivery found no subscriber (client gone): drop flow-control
+    /// state so a reconnecting client is not wedged by a stale pause.
+    fn fc_reset(st: &mut CState) {
+        st.pbytes = 0;
+        st.fc_id = None;
+        st.fc_sz = 0;
+    }
+
+    /// Handle a client's flow-control reply published to
+    /// `$JS.FC.<stream>.<consumer>.<id>`: release the snapshotted bytes,
+    /// slow-start double the window (Go: maxpb *= 2 up to the 32 MiB
+    /// limit) and resume delivery.
+    pub fn process_fc_reply(&self, server: &Server, stream: &Stream, subject: &str) {
+        {
+            let mut st = self.state.lock().unwrap();
+            if st.fc_id.as_deref() != Some(subject) {
+                return; // stale or duplicate FC reply: ignore, like Go
+            }
+            st.fc_id = None;
+            st.pbytes = st.pbytes.saturating_sub(st.fc_sz);
+            st.fc_sz = 0;
+            st.fc_max_pb = (st.fc_max_pb * 2).min(FC_MAX_PENDING_BYTES);
+        }
+        self.push_pump(server, stream);
     }
 
     /// New messages were captured on the stream: feed waiting pulls.

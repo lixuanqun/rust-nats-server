@@ -374,6 +374,11 @@ impl Server {
                 js.handle_ack(self, account, subject, payload);
                 return 0;
             }
+            if subject.starts_with("$JS.FC.") {
+                // Push flow-control reply from a client.
+                js.handle_fc_reply(self, account, subject);
+                return 0;
+            }
         }
 
         let delivered = self.route_message(account, subject, reply, headers, payload);
@@ -532,6 +537,15 @@ impl Server {
         self.in_msgs.fetch_add(1, Ordering::Relaxed);
         self.in_bytes
             .fetch_add(payload.len() as u64, Ordering::Relaxed);
+
+        // Flow-control replies from clients on peer nodes (the FC subject
+        // interest is advertised cluster-wide for FC-enabled consumers).
+        if subject.starts_with("$JS.FC.") {
+            if let Some(js) = &self.js {
+                js.handle_fc_reply(self, account, subject);
+            }
+            return;
+        }
 
         // JetStream capture runs regardless of local interest: this node's
         // streams store routed publishes (Go parity for R1 streams). The

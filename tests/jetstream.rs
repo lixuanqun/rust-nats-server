@@ -1949,3 +1949,67 @@ async fn expected_last_subject_sequence_gates_publish() {
     assert_eq!(v["state"]["messages"], 3, "{}", v["state"]);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ---- push consumer flow control ----
+
+#[tokio::test]
+async fn push_flow_control_pacing() {
+    let dir = tmpdir("fc");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.fcs",
+        br#"{"name":"fcs","subjects":["fcs.>"]}"#,
+    )
+    .await
+    .json();
+
+    // 60 x 64 KiB = 3.75 MiB, above the 2 MiB initial FC window.
+    let payload = vec![b'x'; 64 * 1024];
+    for _ in 0..60 {
+        c.send_pub("fcs.d", None, &payload).await;
+    }
+    c.flush_bar().await; // all 60 captured before the PONG
+
+    // Subscriber on the deliver subject BEFORE creating the consumer.
+    let mut sub = Raw::connect(port).await;
+    sub.send("SUB _FCDELIV 1\r\n").await;
+    sub.flush_bar().await;
+
+    c.request(
+        "$JS.API.CONSUMER.CREATE.fcs.fcp",
+        br#"{"stream_name":"fcs","config":{"name":"fcp","durable_name":"fcp","deliver_subject":"_FCDELIV","flow_control":true,"idle_heartbeat":1000000000,"ack_policy":"none"}}"#,
+    )
+    .await
+    .json();
+
+    // Read frames: answer every FlowControl Request with an empty PUB to
+    // its reply subject; count data deliveries until all 60 arrive.
+    let mut data_msgs = 0u32;
+    let mut fc_frames = 0u32;
+    while data_msgs < 60 {
+        let f = sub.next_frame().await;
+        if f.status() == Some(100) {
+            if let Frame::Hmsg {
+                headers,
+                reply: Some(fc_reply),
+                ..
+            } = &f
+            {
+                let h = String::from_utf8_lossy(headers);
+                if h.contains("FlowControl") {
+                    fc_frames += 1;
+                    sub.send_pub(fc_reply, None, b"").await;
+                }
+            }
+            continue;
+        }
+        data_msgs += 1;
+    }
+    assert_eq!(data_msgs, 60);
+    assert!(
+        fc_frames >= 1,
+        "flow control must engage for a 3.75 MiB burst"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -4,7 +4,7 @@
 //! v0 scope (documented limits):
 //! - Single node (R1); clustered JetStream (Raft) is future work.
 //! - Push consumers deliver proactively (idle heartbeats, queue-group
-//!   fan-out via deliver_group); flow-control pacing is not implemented.
+//!   fan-out via deliver_group, flow-control pacing).
 //! - Retention "limits" with max_msgs/max_bytes/max_age eviction;
 //!   workqueue and interest retention rejected.
 //! - Capture covers local publishes and routed publishes (stream subjects
@@ -234,7 +234,7 @@ impl JetStream {
         match tokens.get(2).copied() {
             Some("INFO") if tokens.len() == 3 => self.account_info(),
             Some("STREAM") => self.stream_api(server, &tokens[3..], payload),
-            Some("CONSUMER") => self.consumer_api(&tokens[3..], payload),
+            Some("CONSUMER") => self.consumer_api(server, &tokens[3..], payload),
             _ => JsError::not_found(10000, "unknown JetStream API subject").json(),
         }
     }
@@ -450,7 +450,7 @@ impl JetStream {
         }
     }
 
-    fn consumer_api(&self, t: &[&str], payload: &[u8]) -> serde_json::Value {
+    fn consumer_api(&self, server: &Server, t: &[&str], payload: &[u8]) -> serde_json::Value {
         let op = match t.first().copied() {
             Some(op) => op,
             None => return JsError::not_found(10000, "malformed consumer API subject").json(),
@@ -530,6 +530,13 @@ impl JetStream {
                     payload,
                 ) {
                     Ok(c) => {
+                        // Flow-controlled push consumers receive client FC
+                        // replies on $JS.FC.<stream>.<consumer>.* — advertise
+                        // the interest so routed replies come back (Go keeps
+                        // an equivalent internal subscription).
+                        if c.flow_control {
+                            server.add_stream_interest(&c.fc_subject());
+                        }
                         let mut resp = c.info_json(&stream);
                         resp["type"] =
                             serde_json::json!("io.nats.jetstream.api.v1.consumer_create_response");
@@ -560,6 +567,9 @@ impl JetStream {
                 let removed = stream.consumers.write().unwrap().remove(cname);
                 match removed {
                     Some(c) => {
+                        if c.flow_control {
+                            server.remove_stream_interest(&c.fc_subject());
+                        }
                         c.destroy_files();
                         serde_json::json!({
                             "type": "io.nats.jetstream.api.v1.consumer_delete_response",
@@ -640,6 +650,22 @@ impl JetStream {
             return;
         };
         c.process_ack(server, &stream, sseq, payload);
+    }
+
+    /// Handle a flow-control reply published to
+    /// `$JS.FC.<stream>.<consumer>.<id>` (push consumers with flow_control).
+    pub fn handle_fc_reply(&self, server: &Server, account: &str, subject: &str) {
+        if account != crate::opts::GLOBAL_ACCOUNT {
+            return;
+        }
+        let tokens: Vec<&str> = subject.split('.').collect();
+        // $JS.FC.<stream>.<consumer>.<id>
+        if tokens.len() < 5 {
+            return;
+        }
+        if let Some((stream, c)) = self.lookup_consumer(tokens[2], tokens[3]) {
+            c.process_fc_reply(server, &stream, subject);
+        }
     }
 
     /// Capture a client publish into every stream whose subjects match,
