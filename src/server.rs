@@ -9,6 +9,7 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 use crate::client;
+use crate::leaf::{lmsg_frame, ls_minus_frame, ls_plus_frame, Leaf};
 use crate::opts::{Options, GLOBAL_ACCOUNT};
 use crate::route::{hmsg_frame, rmsg_frame, rs_minus_frame, rs_plus_frame, Route};
 use crate::sublist::{Match, Sublist, Subscription};
@@ -71,8 +72,11 @@ pub struct Server {
     route_interest: RwLock<HashMap<InterestKey, u64>>,
     /// Established routes by route id.
     routes: RwLock<HashMap<u64, Arc<Route>>>,
+    /// Established leafnode connections by leaf id.
+    leaves: RwLock<HashMap<u64, Arc<Leaf>>>,
     next_client_id: AtomicU64,
     next_route_id: AtomicU64,
+    next_leaf_id: AtomicU64,
     /// Global round-robin counter used to pick queue-group members.
     rr: AtomicU64,
     pub total_connections: AtomicU64,
@@ -120,8 +124,10 @@ impl Server {
             local_subs: RwLock::new(HashMap::new()),
             route_interest: RwLock::new(HashMap::new()),
             routes: RwLock::new(HashMap::new()),
+            leaves: RwLock::new(HashMap::new()),
             next_client_id: AtomicU64::new(1),
             next_route_id: AtomicU64::new(1),
+            next_leaf_id: AtomicU64::new(1),
             rr: AtomicU64::new(0),
             total_connections: AtomicU64::new(0),
             in_msgs: AtomicU64::new(0),
@@ -147,12 +153,12 @@ impl Server {
     /// Advertise route interest for a JetStream stream subject so peer
     /// nodes route matching publishes here (where the stream captures them).
     pub fn add_stream_interest(&self, subject: &str) {
-        self.update_route_interest(crate::opts::GLOBAL_ACCOUNT, subject, None, 1);
+        self.update_cluster_interest(crate::opts::GLOBAL_ACCOUNT, subject, None, 1, None);
     }
 
     /// Withdraw stream route interest (stream deleted).
     pub fn remove_stream_interest(&self, subject: &str) {
-        self.update_route_interest(crate::opts::GLOBAL_ACCOUNT, subject, None, -1);
+        self.update_cluster_interest(crate::opts::GLOBAL_ACCOUNT, subject, None, -1, None);
     }
 
     pub fn next_client_id(&self) -> u64 {
@@ -161,6 +167,10 @@ impl Server {
 
     pub fn next_route_id(&self) -> u64 {
         self.next_route_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn next_leaf_id(&self) -> u64 {
+        self.next_leaf_id.fetch_add(1, Ordering::Relaxed)
     }
 
     pub fn info_json(&self, cid: u64, nonce: Option<&str>) -> String {
@@ -202,6 +212,32 @@ impl Server {
 
     pub fn num_routes(&self) -> usize {
         self.routes.read().unwrap().len()
+    }
+
+    pub fn num_leaves(&self) -> usize {
+        self.leaves.read().unwrap().len()
+    }
+
+    pub fn register_leaf(&self, leaf: Arc<Leaf>) {
+        self.leaves.write().unwrap().insert(leaf.id, leaf);
+    }
+
+    /// Remove a leaf connection and withdraw the interest it advertised
+    /// (routes and other leaves get the resulting RS-/LS- updates).
+    pub fn unregister_leaf(&self, leaf_id: u64) {
+        let leaf = self.leaves.write().unwrap().remove(&leaf_id);
+        if let Some(l) = leaf {
+            for (subject, queue, weight) in l.advertised() {
+                self.update_cluster_interest(
+                    &l.account,
+                    &subject,
+                    queue.as_deref(),
+                    -(weight as i64),
+                    Some(l.id),
+                );
+            }
+            tracing::info!(leaf = leaf_id, remote = %l.remote_name, "leafnode disconnected");
+        }
     }
 
     /// Register a new connection and return its shared state.
@@ -273,12 +309,37 @@ impl Server {
         }
     }
 
+    /// Broadcast an LS+/LS- frame to every leaf bound to `account`, except
+    /// the leaf the interest change originated from (loop prevention).
+    fn broadcast_leaf_frame(&self, account: &str, frame: String, origin_leaf: Option<u64>) {
+        let leaves = self.leaves.read().unwrap();
+        if leaves.is_empty() {
+            return;
+        }
+        let b = Bytes::from(frame);
+        for l in leaves.values() {
+            if Some(l.id) == origin_leaf || l.account != account {
+                continue;
+            }
+            l.send(b.clone());
+        }
+    }
+
     /// Update the aggregated (account, subject, queue) interest counter and
-    /// broadcast the resulting RS+/RS- change to all routes.
+    /// broadcast the change to all routes (RS+/RS-) and leaves (LS+/LS-).
     /// Queue interest re-advertises its weight on every change (Go
     /// replaces the previous entry); plain interest only toggles.
-    fn update_route_interest(&self, account: &str, subject: &str, queue: Option<&str>, delta: i64) {
-        let frame = {
+    /// `origin_leaf`: when the change came from a leaf's LS±, that leaf is
+    /// excluded from the LS± broadcast (its own interest echoed back).
+    pub(crate) fn update_cluster_interest(
+        &self,
+        account: &str,
+        subject: &str,
+        queue: Option<&str>,
+        delta: i64,
+        origin_leaf: Option<u64>,
+    ) {
+        let (route_frame, leaf_frame) = {
             let key = (
                 account.to_string(),
                 subject.to_string(),
@@ -292,7 +353,7 @@ impl Server {
                 count.saturating_sub((-delta) as u64)
             };
             *count = new;
-            if new == 0 {
+            let rf = if new == 0 {
                 ri.remove(&key);
                 Some(rs_minus_frame(account, subject, queue))
             } else if queue.is_some() {
@@ -301,10 +362,25 @@ impl Server {
                 Some(rs_plus_frame(account, subject, None, 1))
             } else {
                 None // plain interest count changed; wire state unchanged
-            }
+            };
+            // Leaf frames mirror the route aggregation rules; LS± carries
+            // no account (the leaf connection is bound to one).
+            let lf = if new == 0 {
+                Some(ls_minus_frame(subject, queue))
+            } else if queue.is_some() {
+                Some(ls_plus_frame(subject, queue, new))
+            } else if new == 1 {
+                Some(ls_plus_frame(subject, None, 1))
+            } else {
+                None
+            };
+            (rf, lf)
         };
-        if let Some(frame) = frame {
+        if let Some(frame) = route_frame {
             self.broadcast_route_frame(frame);
+        }
+        if let Some(frame) = leaf_frame {
+            self.broadcast_leaf_frame(account, frame, origin_leaf);
         }
     }
 
@@ -319,7 +395,7 @@ impl Server {
             .insert(sub.clone())?;
         let key = local_sub_key(account, sub.client_id, &sub.sid);
         self.local_subs.write().unwrap().insert(key, sub.clone());
-        self.update_route_interest(account, &sub.subject, sub.queue.as_deref(), 1);
+        self.update_cluster_interest(account, &sub.subject, sub.queue.as_deref(), 1, None);
         Ok(())
     }
 
@@ -335,7 +411,7 @@ impl Server {
             let key = local_sub_key(account, cid, sid);
             let old = self.local_subs.write().unwrap().remove(&key);
             if let Some(old) = old {
-                self.update_route_interest(account, &old.subject, old.queue.as_deref(), -1);
+                self.update_cluster_interest(account, &old.subject, old.queue.as_deref(), -1, None);
             }
         }
         removed
@@ -387,7 +463,7 @@ impl Server {
             }
         }
 
-        let delivered = self.route_message(account, subject, None, reply, headers, payload);
+        let delivered = self.route_message(account, subject, None, reply, headers, payload, None);
 
         // Capture into JetStream streams (PubAcks the reply subject if set).
         if let Some(js) = &self.js {
@@ -397,15 +473,18 @@ impl Server {
     }
 
     /// Local plain subscribers always get a copy; each queue group (local
-    /// members + remote route weights) gets exactly ONE cluster-wide
-    /// delivery via weighted selection, matching the Go server's semantics.
-    /// Everything is scoped to one account. Route forwarding carries headers
-    /// to peers that advertised `headers: true` (HMSG); others get RMSG with
-    /// headers stripped, like the Go server.
+    /// members + remote route weights + leaf weights) gets exactly ONE
+    /// cluster-wide delivery via weighted selection, matching the Go
+    /// server's semantics. Everything is scoped to one account. Route
+    /// forwarding carries headers to peers that advertised `headers: true`
+    /// (HMSG); others get RMSG with headers stripped, like the Go server.
+    /// Leafnodes bound to the account get LMSG/HMSG (never back to the
+    /// origin leaf of a leaf-published message).
     ///
     /// `display_subject`: JetStream deliveries route to the deliver subject
     /// but show the STORED message's subject in the client frame (Go parity;
     /// KV watchers parse the key from it). None = same as the route subject.
+    #[allow(clippy::too_many_arguments)]
     fn route_message(
         &self,
         account: &str,
@@ -414,6 +493,7 @@ impl Server {
         reply: Option<&str>,
         headers: Option<&[u8]>,
         payload: &[u8],
+        origin_leaf: Option<u64>,
     ) -> u64 {
         let frame_subject = display_subject.unwrap_or(subject);
         let m: Match = match self.subs.read().unwrap().get(account) {
@@ -422,6 +502,7 @@ impl Server {
         };
         let routes = self.routes.read().unwrap();
         let clients = self.clients.read().unwrap();
+        let leaves = self.leaves.read().unwrap();
 
         let mut delivered = 0u64;
         let mut out_bytes = 0u64;
@@ -433,11 +514,14 @@ impl Server {
             out_bytes += n;
         }
 
-        if !m.queues.is_empty() || !routes.is_empty() {
+        if !m.queues.is_empty() || !routes.is_empty() || !leaves.is_empty() {
             // Per-route forwarding plan: (has_plain_interest, picked_queues).
             let mut plan: HashMap<u64, (bool, Vec<String>)> = HashMap::new();
             // Remote queue interest: queue name -> [(route_id, weight)].
             let mut remote_q: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
+            // Leaf interest for this account: plain senders and queue weights.
+            let mut leaf_plain: HashMap<u64, Arc<Leaf>> = HashMap::new();
+            let mut leaf_q: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
             let mut qnames: Vec<String> = Vec::new();
             for r in routes.values() {
                 let ri = r.match_interest(account, subject);
@@ -451,6 +535,21 @@ impl Server {
                     remote_q.entry(qname).or_default().push((r.id, w));
                 }
             }
+            for l in leaves.values() {
+                if Some(l.id) == origin_leaf || l.account != account {
+                    continue;
+                }
+                let li = l.match_interest(subject);
+                if li.has_plain {
+                    leaf_plain.insert(l.id, Arc::clone(l));
+                }
+                for (qname, w) in li.queues {
+                    if !qnames.contains(&qname) {
+                        qnames.push(qname.clone());
+                    }
+                    leaf_q.entry(qname).or_default().push((l.id, w));
+                }
+            }
             for qname in m.queues.keys() {
                 if !qnames.contains(qname) {
                     qnames.push(qname.clone());
@@ -458,12 +557,16 @@ impl Server {
             }
 
             // Weighted pick per queue group: local members weigh 1 each,
-            // routes weigh their advertised member counts.
+            // routes and leaves weigh their advertised member counts.
+            let mut leaf_plan: HashMap<u64, Vec<String>> = HashMap::new();
             for qname in &qnames {
                 let locals: &[Arc<Subscription>] =
                     m.queues.get(qname).map(|v| v.as_slice()).unwrap_or(&[]);
                 let remotes = remote_q.get(qname).map(|v| v.as_slice()).unwrap_or(&[]);
-                let total: u64 = locals.len() as u64 + remotes.iter().map(|(_, w)| *w).sum::<u64>();
+                let leafs = leaf_q.get(qname).map(|v| v.as_slice()).unwrap_or(&[]);
+                let total: u64 = locals.len() as u64
+                    + remotes.iter().map(|(_, w)| *w).sum::<u64>()
+                    + leafs.iter().map(|(_, w)| *w).sum::<u64>();
                 if total == 0 {
                     continue;
                 }
@@ -481,6 +584,7 @@ impl Server {
                     out_bytes += n;
                 } else {
                     let mut acc = locals.len() as u64;
+                    let mut hit = false;
                     for (rid, w) in remotes {
                         acc += *w;
                         if pick < acc {
@@ -488,17 +592,28 @@ impl Server {
                                 .or_insert((false, Vec::new()))
                                 .1
                                 .push(qname.clone());
+                            hit = true;
                             break;
+                        }
+                    }
+                    if !hit {
+                        for (lid, w) in leafs {
+                            acc += *w;
+                            if pick < acc {
+                                leaf_plan.entry(*lid).or_default().push(qname.clone());
+                                break;
+                            }
                         }
                     }
                 }
             }
 
+            let hdrs = headers.filter(|h| !h.is_empty());
+
             // One RMSG/HMSG per route with plain interest or a won queue
             // pick; picked queue names travel as directed delivery guidance.
             // Headers only travel to peers that advertised headers:true —
             // for others they are stripped, matching Go's fallback.
-            let hdrs = headers.filter(|h| !h.is_empty());
             for (rid, (_, queues)) in plan.iter() {
                 if let Some(r) = routes.get(rid) {
                     let frame = match hdrs {
@@ -510,6 +625,36 @@ impl Server {
                     r.send(frame);
                 }
             }
+
+            // One LMSG/HMSG per leaf with plain interest or a won queue
+            // pick. Leaves show the same frame subject as local clients
+            // (Go delivers the stored subject across leaf links too).
+            for (lid, l) in leaf_plain.iter() {
+                let qs = leaf_plan.get(lid).cloned().unwrap_or_default();
+                l.send(lmsg_frame(
+                    frame_subject,
+                    reply,
+                    hdrs,
+                    payload,
+                    &qs,
+                    l.peer_headers,
+                ));
+            }
+            for (lid, qs) in leaf_plan.iter() {
+                if leaf_plain.contains_key(lid) {
+                    continue;
+                }
+                if let Some(l) = leaves.get(lid) {
+                    l.send(lmsg_frame(
+                        frame_subject,
+                        reply,
+                        hdrs,
+                        payload,
+                        qs,
+                        l.peer_headers,
+                    ));
+                }
+            }
         }
 
         self.out_msgs.fetch_add(delivered, Ordering::Relaxed);
@@ -518,8 +663,8 @@ impl Server {
     }
 
     /// Delivery of internally generated messages (JetStream API responses,
-    /// PubAcks, pull-fetch deliveries): full local + route delivery within
-    /// one account, without in-stats or JetStream capture.
+    /// PubAcks, pull-fetch deliveries): full local + route + leaf delivery
+    /// within one account, without in-stats or JetStream capture.
     pub fn deliver_internal(
         &self,
         account: &str,
@@ -528,7 +673,7 @@ impl Server {
         headers: Option<&[u8]>,
         payload: &[u8],
     ) -> u64 {
-        self.route_message(account, subject, None, reply, headers, payload)
+        self.route_message(account, subject, None, reply, headers, payload, None)
     }
 
     /// Like `deliver_internal`, but the delivered frame shows
@@ -550,13 +695,15 @@ impl Server {
             reply,
             headers,
             payload,
+            None,
         )
     }
 
-    /// Handle a message received from a route: local delivery only, never
-    /// re-forwarded (full-mesh v0.1). `queue_filter` is the sender's directed
-    /// guidance — queue groups receive the message only if named in it,
-    /// exactly like the Go server's `pa.queues` filter.
+    /// Handle a message received from a route: local delivery + fanout to
+    /// leafnodes attached to this server, never re-forwarded to routes
+    /// (full-mesh v0.1). `queue_filter` is the sender's directed guidance —
+    /// queue groups receive the message only if named in it, exactly like
+    /// the Go server's `pa.queues` filter.
     #[allow(clippy::too_many_arguments)]
     pub fn route_publish(
         &self,
@@ -590,32 +737,201 @@ impl Server {
 
         let m: Match = match self.subs.read().unwrap().get(account) {
             Some(sl) => sl.match_subject(subject),
-            None => return,
+            None => Match::default(),
         };
-        if m.is_empty() {
-            return;
-        }
-        let clients = self.clients.read().unwrap();
-        let mut delivered = 0u64;
-        let mut out_bytes = 0u64;
-        for s in &m.plain {
-            let n = deliver(&clients, s, subject, reply, headers, payload);
-            delivered += (n > 0) as u64;
-            out_bytes += n;
-        }
-        if !queue_filter.is_empty() {
-            for (qname, members) in &m.queues {
-                if members.is_empty() || !queue_filter.iter().any(|q| q == qname) {
-                    continue;
-                }
-                let idx = (self.rr.fetch_add(1, Ordering::Relaxed) as usize) % members.len();
-                let n = deliver(&clients, &members[idx], subject, reply, headers, payload);
+        if !m.is_empty() {
+            let clients = self.clients.read().unwrap();
+            let mut delivered = 0u64;
+            let mut out_bytes = 0u64;
+            for s in &m.plain {
+                let n = deliver(&clients, s, subject, reply, headers, payload);
                 delivered += (n > 0) as u64;
                 out_bytes += n;
             }
+            if !queue_filter.is_empty() {
+                for (qname, members) in &m.queues {
+                    if members.is_empty() || !queue_filter.iter().any(|q| q == qname) {
+                        continue;
+                    }
+                    let idx = (self.rr.fetch_add(1, Ordering::Relaxed) as usize) % members.len();
+                    let n = deliver(&clients, &members[idx], subject, reply, headers, payload);
+                    delivered += (n > 0) as u64;
+                    out_bytes += n;
+                }
+            }
+            self.out_msgs.fetch_add(delivered, Ordering::Relaxed);
+            self.out_bytes.fetch_add(out_bytes, Ordering::Relaxed);
         }
-        self.out_msgs.fetch_add(delivered, Ordering::Relaxed);
-        self.out_bytes.fetch_add(out_bytes, Ordering::Relaxed);
+
+        // Leaves attached to this server receive route-origin messages too
+        // (Go parity: leafnodes hang off a server like local subscribers).
+        self.fanout_to_leaves(
+            account,
+            subject,
+            reply,
+            headers,
+            payload,
+            queue_filter,
+            None,
+        );
+    }
+
+    /// Handle a message received from a leafnode: local delivery, forward
+    /// to routes (leaf-origin messages ARE routed, unlike route-origin) and
+    /// to other leaves — never back to the origin leaf. `queue_filter` is
+    /// the leaf's directed queue guidance from its weighted pick.
+    #[allow(clippy::too_many_arguments)]
+    pub fn leaf_publish(
+        &self,
+        origin_leaf: u64,
+        account: &str,
+        subject: &str,
+        reply: Option<&str>,
+        headers: Option<&[u8]>,
+        payload: &[u8],
+        queue_filter: &[String],
+    ) {
+        self.in_msgs.fetch_add(1, Ordering::Relaxed);
+        self.in_bytes
+            .fetch_add(payload.len() as u64, Ordering::Relaxed);
+
+        // Flow-control replies from clients behind a leaf.
+        if subject.starts_with("$JS.FC.") {
+            if let Some(js) = &self.js {
+                js.handle_fc_reply(self, account, subject);
+            }
+            return;
+        }
+
+        // JetStream capture: leaf-origin publishes feed this node's streams
+        // (same R1 semantics as routed publishes).
+        if let Some(js) = &self.js {
+            js.capture(self, account, subject, headers, payload, reply);
+        }
+
+        // Local delivery with the sender's queue guidance.
+        let m: Match = match self.subs.read().unwrap().get(account) {
+            Some(sl) => sl.match_subject(subject),
+            None => Match::default(),
+        };
+        if !m.is_empty() {
+            let clients = self.clients.read().unwrap();
+            let mut delivered = 0u64;
+            let mut out_bytes = 0u64;
+            for s in &m.plain {
+                let n = deliver(&clients, s, subject, reply, headers, payload);
+                delivered += (n > 0) as u64;
+                out_bytes += n;
+            }
+            if !queue_filter.is_empty() {
+                for (qname, members) in &m.queues {
+                    if members.is_empty() || !queue_filter.iter().any(|q| q == qname) {
+                        continue;
+                    }
+                    let idx = (self.rr.fetch_add(1, Ordering::Relaxed) as usize) % members.len();
+                    let n = deliver(&clients, &members[idx], subject, reply, headers, payload);
+                    delivered += (n > 0) as u64;
+                    out_bytes += n;
+                }
+            }
+            self.out_msgs.fetch_add(delivered, Ordering::Relaxed);
+            self.out_bytes.fetch_add(out_bytes, Ordering::Relaxed);
+        }
+
+        // Forward to routes: plain interest gets the message; queue groups
+        // only those named in the leaf's guidance that the route advertises.
+        {
+            let routes = self.routes.read().unwrap();
+            if !routes.is_empty() {
+                let hdrs = headers.filter(|h| !h.is_empty());
+                for r in routes.values() {
+                    let ri = r.match_interest(account, subject);
+                    if !ri.has_plain && ri.queues.is_empty() {
+                        continue;
+                    }
+                    let qs: Vec<String> = if queue_filter.is_empty() {
+                        Vec::new()
+                    } else {
+                        queue_filter
+                            .iter()
+                            .filter(|q| ri.queues.iter().any(|(qn, _)| qn == *q))
+                            .cloned()
+                            .collect()
+                    };
+                    if !ri.has_plain && qs.is_empty() {
+                        continue;
+                    }
+                    let frame = match hdrs {
+                        Some(h) if r.peer_headers => {
+                            hmsg_frame(account, subject, reply, h, payload, &qs)
+                        }
+                        _ => rmsg_frame(account, subject, reply, payload, &qs),
+                    };
+                    r.send(frame);
+                }
+            }
+        }
+
+        // Forward to other leaves (origin excluded).
+        self.fanout_to_leaves(
+            account,
+            subject,
+            reply,
+            headers,
+            payload,
+            queue_filter,
+            Some(origin_leaf),
+        );
+    }
+
+    /// Fan a route/leaf-origin message out to leafnodes bound to `account`.
+    /// Plain interest always receives; queue groups only those named in
+    /// `queue_filter` that the leaf actually advertises (Go forwards the
+    /// origin's pa.queues guidance, intersected with each target's subs).
+    #[allow(clippy::too_many_arguments)]
+    fn fanout_to_leaves(
+        &self,
+        account: &str,
+        subject: &str,
+        reply: Option<&str>,
+        headers: Option<&[u8]>,
+        payload: &[u8],
+        queue_filter: &[String],
+        origin_leaf: Option<u64>,
+    ) {
+        let leaves = self.leaves.read().unwrap();
+        if leaves.is_empty() {
+            return;
+        }
+        for l in leaves.values() {
+            if Some(l.id) == origin_leaf || l.account != account {
+                continue;
+            }
+            let li = l.match_interest(subject);
+            if !li.has_plain && queue_filter.is_empty() {
+                continue;
+            }
+            let qs: Vec<String> = if queue_filter.is_empty() {
+                Vec::new()
+            } else {
+                queue_filter
+                    .iter()
+                    .filter(|q| li.queues.iter().any(|(qn, _)| qn == *q))
+                    .cloned()
+                    .collect()
+            };
+            if !li.has_plain && qs.is_empty() {
+                continue;
+            }
+            l.send(lmsg_frame(
+                subject,
+                reply,
+                headers,
+                payload,
+                &qs,
+                l.peer_headers,
+            ));
+        }
     }
 
     pub async fn run(self: Arc<Self>) -> std::io::Result<()> {
@@ -662,6 +978,7 @@ impl Server {
             "connections": self.num_clients(),
             "total_connections": self.total_connections.load(Ordering::Relaxed),
             "routes": self.num_routes(),
+            "leafs": self.num_leaves(),
             "subscriptions": self.num_subs(),
             "slow_consumers": self.slow_consumers.load(Ordering::Relaxed),
             "in_msgs": self.in_msgs.load(Ordering::Relaxed),

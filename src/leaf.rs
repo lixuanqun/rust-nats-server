@@ -1,0 +1,1300 @@
+//! Leafnode connections: spoke servers dial a hub and exchange a compact
+//! protocol — `LS+`/`LS-` for interest and `LMSG`/`HMSG` for messages.
+//! Unlike routes, leaf frames carry NO account (the connection is bound to
+//! one account, `$G` by default via CONNECT's `remote_account`) and NO sid.
+//!
+//! Wire protocol (verified against Go nats-server sources, leafnode.go):
+//!
+//! * Hub (accept side) sends `INFO {...}` immediately on TCP accept. The
+//!   JSON must carry a non-zero `client_id` and a `leafnode_urls` array or
+//!   Go leaves close with "attempted to connect to wrong port".
+//! * The leaf sends `CONNECT {...}` (never an INFO; Go's accept side
+//!   "receives only the CONNECT protocol, and no INFO"). `lang` must be
+//!   absent — Go uses it to detect clients hitting the leafnode port.
+//! * Both sides then exchange their full interest graph as `LS+` lines and
+//!   keep it current incrementally. The hub includes a `$LDS.<rand>`
+//!   loop-detection subject; if it comes back via `LS+`, the link loops.
+//! * `LS+ <subject> [queue weight]`, `LS- <subject> [queue]`
+//! * `LMSG <subject> [reply] <size>` or with queue guidance
+//!   `LMSG <subject> + <reply> <q...> <size>` / `LMSG <subject> | <q...> <size>`
+//! * `HMSG` mirrors `LMSG` with two trailing sizes `<hdr> <total>`; used
+//!   only when the peer's CONNECT/INFO advertised `headers: true`.
+//! * `PING`/`PONG` like clients and routes.
+
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, Notify};
+
+use crate::opts::GLOBAL_ACCOUNT;
+use crate::route::RouteInterest;
+use crate::server::{Server, OUT_QUEUE};
+use crate::sublist::{subject_is_valid, Sublist, Subscription};
+
+/// Delay between outbound leaf (re)connect attempts.
+const REDIAL_DELAY: Duration = Duration::from_secs(2);
+/// Keepalive interval for leaf connections.
+const PING_INTERVAL: Duration = Duration::from_secs(30);
+/// Upper bound for one coalesced leaf-writer flush (4 MiB).
+const MAX_LEAF_WRITE_BATCH: usize = 4 * 1024 * 1024;
+/// Longest control line accepted from a leaf peer.
+const MAX_LEAF_LINE: usize = 32 * 1024;
+/// Go's maxQueueWeight: LS+ weights saturate here.
+const MAX_QUEUE_WEIGHT: u64 = 999_999_999;
+/// Go's leafNodeLoopDetectionSubjectPrefix.
+const LDS_PREFIX: &str = "$LDS.";
+
+/// One established leafnode connection.
+pub struct Leaf {
+    pub id: u64,
+    /// Remote server name from CONNECT (accept) or INFO (solicit).
+    pub remote_name: String,
+    /// Peer advertised `headers: true` — it accepts HMSG frames.
+    pub peer_headers: bool,
+    /// Account this leaf is bound to (CONNECT `remote_account`, default $G).
+    pub account: String,
+    /// Loop-detection subject we advertised to this leaf. If it arrives
+    /// back as an `LS+`, the topology loops and the link is closed.
+    pub lds: String,
+    tx: mpsc::Sender<Bytes>,
+    /// Interest advertised by the leaf for its bound account.
+    interest: RwLock<Sublist>,
+    /// Key (`subject` or `subject\x00queue`) -> subscription, so `LS-` and
+    /// disconnect cleanup can find what to remove and with what weight.
+    remote_subs: RwLock<HashMap<String, Subscription>>,
+}
+
+impl Leaf {
+    fn new(
+        id: u64,
+        remote_name: String,
+        peer_headers: bool,
+        account: String,
+        lds: String,
+        tx: mpsc::Sender<Bytes>,
+    ) -> Self {
+        Self {
+            id,
+            remote_name,
+            peer_headers,
+            account,
+            lds,
+            tx,
+            interest: RwLock::new(Sublist::default()),
+            remote_subs: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Detailed interest for a concrete subject (plain + queue weights).
+    pub fn match_interest(&self, subject: &str) -> RouteInterest {
+        let interest = self.interest.read().unwrap();
+        let m = interest.match_subject(subject);
+        let has_plain = !m.plain.is_empty();
+        let mut agg: HashMap<String, u64> = HashMap::new();
+        for (qname, subs) in &m.queues {
+            let w: u64 = subs.iter().map(|s| s.weight).sum();
+            *agg.entry(qname.clone()).or_insert(0) += w;
+        }
+        RouteInterest {
+            has_plain,
+            queues: agg.into_iter().collect(),
+        }
+    }
+
+    /// Does this leaf have a queue group of this name matching the subject?
+    pub fn has_queue(&self, subject: &str, queue: &str) -> bool {
+        let interest = self.interest.read().unwrap();
+        let m = interest.match_subject(subject);
+        m.queues.contains_key(queue)
+    }
+
+    /// Queue a frame for the peer. Returns false on a slow/dead leaf.
+    pub fn send(&self, frame: Bytes) -> bool {
+        match self.tx.try_send(frame) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!(leaf = self.id, "slow leafnode, dropping frame");
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    /// Record advertised interest. Re-advertisement of the same key updates
+    /// the weight. Returns the NET delta (new_weight - old_weight) so the
+    /// caller can propagate the change to routes and other leaves.
+    pub fn apply_ls_plus(&self, subject: String, queue: Option<String>, weight: u64) -> i64 {
+        if !subject_is_valid(&subject) {
+            return 0;
+        }
+        let w = weight.clamp(1, MAX_QUEUE_WEIGHT);
+        let key = leaf_sub_key(&subject, queue.as_deref());
+        // Lock order: remote_subs -> interest (never the reverse).
+        let mut remote = self.remote_subs.write().unwrap();
+        let old = remote.remove(&key);
+        if let Some(old) = &old {
+            self.interest.write().unwrap().remove(&old.subject, 0, &key);
+        }
+        let mut sub = Subscription::new(0, key.clone(), subject, queue);
+        sub.weight = w;
+        let mut interest = self.interest.write().unwrap();
+        if interest.insert(sub.clone()).is_ok() {
+            remote.insert(key, sub);
+        }
+        w as i64 - old.map(|o| o.weight as i64).unwrap_or(0)
+    }
+
+    /// Remove advertised interest. Returns the removed weight (0 if the key
+    /// was unknown — Go likewise ignores unmatched LS-).
+    pub fn apply_ls_minus(&self, subject: &str, queue: Option<&str>) -> u64 {
+        let key = leaf_sub_key(subject, queue);
+        let old = self.remote_subs.write().unwrap().remove(&key);
+        if let Some(old) = old {
+            self.interest.write().unwrap().remove(&old.subject, 0, &key);
+            old.weight
+        } else {
+            0
+        }
+    }
+
+    /// Snapshot of all advertised interest as (subject, queue, weight) for
+    /// disconnect cleanup.
+    pub fn advertised(&self) -> Vec<(String, Option<String>, u64)> {
+        self.remote_subs
+            .read()
+            .unwrap()
+            .values()
+            .map(|s| (s.subject.clone(), s.queue.clone(), s.weight))
+            .collect()
+    }
+}
+
+fn leaf_sub_key(subject: &str, queue: Option<&str>) -> String {
+    match queue {
+        Some(q) => format!("{}\u{0}{}", subject, q),
+        None => subject.to_string(),
+    }
+}
+
+/// Start the leafnode subsystem: accept inbound leaves (if a leafnode port
+/// is configured) and dial every configured remote hub.
+pub async fn start(server: Arc<Server>) -> std::io::Result<()> {
+    if let Some(lport) = server.opts.leaf_listen {
+        let addr = format!("{}:{}", server.opts.host, lport);
+        let listener = TcpListener::bind(&addr).await?;
+        let srv = Arc::clone(&server);
+        tokio::spawn(async move {
+            let _ = accept_leaves(srv, listener).await;
+        });
+        tracing::info!(%addr, "leafnode listener started");
+    }
+    for url in &server.opts.leaf_remotes {
+        let addr = match normalize_leaf_url(url) {
+            Some(a) => a,
+            None => {
+                tracing::error!(leaf = %url, "invalid leafnode remote URL, skipping");
+                continue;
+            }
+        };
+        let srv = Arc::clone(&server);
+        tokio::spawn(async move {
+            dial_loop(srv, addr).await;
+        });
+    }
+    Ok(())
+}
+
+/// Strip a leafnode URL scheme (`nats-leaf://`, `leaf://`, `nats://`).
+pub fn normalize_leaf_url(url: &str) -> Option<String> {
+    let u = url.trim();
+    let u = u
+        .strip_prefix("nats-leaf://")
+        .or_else(|| u.strip_prefix("leaf://"))
+        .or_else(|| u.strip_prefix("nats://"))
+        .unwrap_or(u);
+    if u.is_empty() || !u.contains(':') {
+        return None;
+    }
+    Some(u.to_string())
+}
+
+/// Outbound leaf: connect to a remote hub, serve until it drops, retry.
+pub async fn dial_loop(server: Arc<Server>, addr: String) {
+    loop {
+        match TcpStream::connect(&addr).await {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                tracing::info!(%addr, "leafnode connected (outbound)");
+                if let Err(e) = handle_leaf(Arc::clone(&server), stream, true).await {
+                    tracing::warn!(%addr, error = %e, "leafnode closed");
+                }
+            }
+            Err(e) => {
+                tracing::debug!(%addr, error = %e, "leafnode dial failed, retrying");
+            }
+        }
+        tokio::time::sleep(REDIAL_DELAY).await;
+    }
+}
+
+pub async fn accept_leaves(server: Arc<Server>, listener: TcpListener) -> std::io::Result<()> {
+    let local = listener.local_addr()?;
+    tracing::info!(%local, "listening for leafnode connections");
+    loop {
+        let (stream, peer) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
+        let srv = Arc::clone(&server);
+        // Advertise our real bound address so Go leaves accept the INFO
+        // (they require a reachable leafnode_urls entry).
+        let adv_host = match local.ip() {
+            std::net::IpAddr::V4(ip) if ip.is_unspecified() => "127.0.0.1".to_string(),
+            std::net::IpAddr::V6(ip) if ip.is_unspecified() => "[::1]".to_string(),
+            ip => ip.to_string(),
+        };
+        let adv = format!("nats-leaf://{}:{}", adv_host, local.port());
+        tracing::debug!(%peer, "inbound leafnode connection");
+        tokio::spawn(async move {
+            if let Err(e) = handle_leaf_with_url(srv, stream, false, adv).await {
+                tracing::debug!(%peer, error = %e, "leafnode closed");
+            }
+        });
+    }
+}
+
+/// Drive one leafnode connection through handshake and steady state.
+async fn handle_leaf<S>(server: Arc<Server>, stream: S, did_solicit: bool) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let adv = format!(
+        "nats-leaf://{}:{}",
+        server.opts.host,
+        server.opts.leaf_listen.unwrap_or(0)
+    );
+    handle_leaf_with_url(server, stream, did_solicit, adv).await
+}
+
+async fn handle_leaf_with_url<S>(
+    server: Arc<Server>,
+    stream: S,
+    did_solicit: bool,
+    advertise_url: String,
+) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let leaf_id = server.next_leaf_id();
+    let (rd, wr) = tokio::io::split(stream);
+    let mut reader = tokio::io::BufReader::new(rd);
+    let (tx, rx) = mpsc::channel::<Bytes>(OUT_QUEUE);
+    let writer = tokio::spawn(leaf_writer(wr, rx));
+    // Wakes the heartbeat task on teardown so it drops its channel clone;
+    // without this the writer (and the cleanup await) would hang until the
+    // next 30s tick — and the connection would never close.
+    let shutdown = Arc::new(Notify::new());
+
+    // Handshake. The hub sends INFO immediately; the soliciting side sends
+    // CONNECT (Go's hub has already queued its INFO on accept, so we do not
+    // need to wait for it before speaking).
+    let handshake = if did_solicit {
+        format!("CONNECT {}\r\n", leaf_connect_json(&server))
+    } else {
+        format!(
+            "INFO {}\r\n",
+            leaf_info_json(&server, leaf_id, &advertise_url)
+        )
+    };
+    if tx.send(Bytes::from(handshake)).await.is_err() {
+        return Err("leafnode closed during handshake".into());
+    }
+
+    let mut parser = LeafParser::default();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut leaf: Option<Arc<Leaf>> = None;
+    let heartbeat_tx = tx.clone();
+
+    let result: Result<(), String> = async {
+        loop {
+            let n = match reader.read(&mut buf).await {
+                Ok(0) => return Err("leafnode EOF".into()),
+                Ok(n) => n,
+                Err(e) => return Err(format!("leafnode read error: {}", e)),
+            };
+            let cmds = parser
+                .parse(&buf[..n])
+                .map_err(|e| format!("leafnode protocol error: {}", e))?;
+            for cmd in cmds {
+                match cmd {
+                    LeafCommand::Info(json) => {
+                        if leaf.is_some() {
+                            continue; // async INFO updates: ignored in v0
+                        }
+                        if !did_solicit {
+                            // Hubs don't expect INFO from leaves (only during
+                            // compression negotiation, which we don't speak).
+                            continue;
+                        }
+                        let v: serde_json::Value = serde_json::from_str(&json)
+                            .map_err(|_| "bad leafnode INFO json".to_string())?;
+                        if v.get("tls_required").and_then(|t| t.as_bool()) == Some(true) {
+                            return Err("hub requires leafnode TLS (not supported yet)".into());
+                        }
+                        let name = v["server_name"]
+                            .as_str()
+                            .or_else(|| v["server_id"].as_str())
+                            .unwrap_or("hub")
+                            .to_string();
+                        leaf = Some(register_leaf(
+                            &server,
+                            leaf_id,
+                            name,
+                            v["headers"].as_bool().unwrap_or(false),
+                            GLOBAL_ACCOUNT.to_string(),
+                            &tx,
+                            &heartbeat_tx,
+                            Arc::clone(&shutdown),
+                        ));
+                    }
+                    LeafCommand::Connect(json) => {
+                        if leaf.is_some() || did_solicit {
+                            continue; // later CONNECTs ignored (like Go)
+                        }
+                        let v: serde_json::Value = serde_json::from_str(&json)
+                            .map_err(|_| "bad leafnode CONNECT json".to_string())?;
+                        // Go rejects clients that hit the leafnode port by
+                        // looking for "lang" (clients always send it).
+                        if v.get("lang").is_some() {
+                            send_err(&tx, "Client connected to leafnode port");
+                            return Err("client connected to leafnode port".into());
+                        }
+                        if let Some(gw) = v.get("gateway").and_then(|g| g.as_str()) {
+                            if !gw.is_empty() {
+                                send_err(&tx, "Rejecting gateway connection on leafnode port");
+                                return Err(format!("gateway {} on leafnode port", gw));
+                            }
+                        }
+                        // Cluster name collision (Go: LeafNode Has Same Cluster Name).
+                        if let Some(c) = v.get("cluster").and_then(|c| c.as_str()) {
+                            if !c.is_empty() && c == server.opts.cluster_name {
+                                send_err(&tx, "LeafNode Has Same Cluster Name");
+                                return Err("leafnode has same cluster name".into());
+                            }
+                        }
+                        if v.get("compress_mode")
+                            .and_then(|c| c.as_str())
+                            .is_some_and(|c| !c.is_empty() && c != "off" && c != "not supported")
+                        {
+                            send_err(&tx, "Leafnode compression not supported");
+                            return Err("leafnode compression not supported".into());
+                        }
+                        let account = v
+                            .get("remote_account")
+                            .and_then(|a| a.as_str())
+                            .filter(|a| !a.is_empty())
+                            .unwrap_or(GLOBAL_ACCOUNT)
+                            .to_string();
+                        let name = v["name"]
+                            .as_str()
+                            .or_else(|| v["server_id"].as_str())
+                            .unwrap_or("leaf")
+                            .to_string();
+                        leaf = Some(register_leaf(
+                            &server,
+                            leaf_id,
+                            name,
+                            v["headers"].as_bool().unwrap_or(false),
+                            account,
+                            &tx,
+                            &heartbeat_tx,
+                            Arc::clone(&shutdown),
+                        ));
+                    }
+                    LeafCommand::LsPlus {
+                        subject,
+                        queue,
+                        weight,
+                    } => {
+                        let l = leaf.as_ref().ok_or("LS+ before leafnode handshake")?;
+                        if subject == l.lds {
+                            return Err("leafnode loop detected".into());
+                        }
+                        let delta = l.apply_ls_plus(subject.clone(), queue.clone(), weight);
+                        if delta != 0 {
+                            server.update_cluster_interest(
+                                &l.account,
+                                &subject,
+                                queue.as_deref(),
+                                delta,
+                                Some(l.id),
+                            );
+                        }
+                    }
+                    LeafCommand::LsMinus { subject, queue } => {
+                        let l = leaf.as_ref().ok_or("LS- before leafnode handshake")?;
+                        let removed = l.apply_ls_minus(&subject, queue.as_deref());
+                        if removed > 0 {
+                            server.update_cluster_interest(
+                                &l.account,
+                                &subject,
+                                queue.as_deref(),
+                                -(removed as i64),
+                                Some(l.id),
+                            );
+                        }
+                    }
+                    LeafCommand::Lmsg {
+                        subject,
+                        reply,
+                        queues,
+                        payload,
+                    } => {
+                        let l = leaf.as_ref().ok_or("LMSG before leafnode handshake")?;
+                        server.leaf_publish(
+                            l.id,
+                            &l.account,
+                            &subject,
+                            reply.as_deref(),
+                            None,
+                            &payload,
+                            &queues,
+                        );
+                    }
+                    LeafCommand::Hmsg {
+                        subject,
+                        reply,
+                        queues,
+                        headers,
+                        payload,
+                    } => {
+                        let l = leaf.as_ref().ok_or("HMSG before leafnode handshake")?;
+                        server.leaf_publish(
+                            l.id,
+                            &l.account,
+                            &subject,
+                            reply.as_deref(),
+                            Some(&headers),
+                            &payload,
+                            &queues,
+                        );
+                    }
+                    LeafCommand::Ping => {
+                        let _ = tx.try_send(Bytes::from_static(b"PONG\r\n"));
+                    }
+                    LeafCommand::Pong | LeafCommand::Ok => {}
+                    LeafCommand::Err(msg) => {
+                        return Err(format!("leafnode peer sent -ERR {}", msg));
+                    }
+                }
+            }
+        }
+    }
+    .await;
+
+    // Cleanup: drop EVERY channel sender (the local Leaf Arc and the
+    // heartbeat task both hold clones) so the writer drains and exits and
+    // the socket halves are released. unregister_leaf also withdraws the
+    // leaf's advertised interest from the shared counter.
+    drop(leaf);
+    server.unregister_leaf(leaf_id);
+    shutdown.notify_one();
+    drop(heartbeat_tx);
+    drop(tx);
+    let _ = writer.await;
+    result
+}
+
+fn send_err(tx: &mpsc::Sender<Bytes>, msg: &str) {
+    let _ = tx.try_send(Bytes::from(format!("-ERR '{}'\r\n", msg)));
+}
+
+/// Register the leaf and send our full interest snapshot (Go:
+/// initLeafNodeSmapAndSendSubs) plus the loop-detection subject.
+#[allow(clippy::too_many_arguments)]
+fn register_leaf(
+    server: &Server,
+    leaf_id: u64,
+    remote_name: String,
+    peer_headers: bool,
+    account: String,
+    tx: &mpsc::Sender<Bytes>,
+    heartbeat_tx: &mpsc::Sender<Bytes>,
+    shutdown: Arc<Notify>,
+) -> Arc<Leaf> {
+    // Unique-ish loop detection subject (Go uses $LDS.<nuid>).
+    let lds = format!(
+        "{}{:X}-{:X}",
+        LDS_PREFIX,
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        leaf_id
+    );
+    let l = Arc::new(Leaf::new(
+        leaf_id,
+        remote_name,
+        peer_headers,
+        account.clone(),
+        lds.clone(),
+        tx.clone(),
+    ));
+    server.register_leaf(Arc::clone(&l));
+    // Snapshot of everything this server (and its routes) is interested in,
+    // scoped to the leaf's bound account.
+    let mut batch = String::new();
+    for (acc, subject, queue, weight) in server.route_interest_snapshot() {
+        if acc != account {
+            continue;
+        }
+        batch.push_str(&ls_plus_frame(&subject, queue.as_deref(), weight));
+    }
+    batch.push_str(&ls_plus_frame(&lds, None, 1));
+    if !batch.is_empty() {
+        l.send(Bytes::from(batch));
+    }
+    // Periodic heartbeat; exits on teardown signal or when the writer
+    // channel closes.
+    let hb_tx = heartbeat_tx.clone();
+    tokio::spawn(async move {
+        let mut t = tokio::time::interval(PING_INTERVAL);
+        t.tick().await;
+        loop {
+            tokio::select! {
+                _ = t.tick() => {
+                    if hb_tx.send(Bytes::from_static(b"PING\r\n")).await.is_err() {
+                        break;
+                    }
+                }
+                _ = shutdown.notified() => break,
+            }
+        }
+    });
+    tracing::info!(leaf = leaf_id, remote = %l.remote_name, %account, "leafnode established");
+    l
+}
+
+async fn leaf_writer<S>(mut wr: tokio::io::WriteHalf<S>, mut rx: mpsc::Receiver<Bytes>)
+where
+    S: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    // Burst coalescing, same as the route/client writers.
+    let mut buf = BytesMut::with_capacity(64 * 1024);
+    loop {
+        match rx.recv().await {
+            Some(data) => buf.extend_from_slice(&data),
+            None => break,
+        }
+        while buf.len() < MAX_LEAF_WRITE_BATCH {
+            match rx.try_recv() {
+                Ok(data) => buf.extend_from_slice(&data),
+                Err(_) => break,
+            }
+        }
+        if wr.write_all(&buf).await.is_err() {
+            break;
+        }
+        buf.clear();
+    }
+    let _ = wr.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------
+// Frame builders
+// ---------------------------------------------------------------------------
+
+pub fn ls_plus_frame(subject: &str, queue: Option<&str>, weight: u64) -> String {
+    match queue {
+        Some(q) => format!("LS+ {} {} {}\r\n", subject, q, weight.min(MAX_QUEUE_WEIGHT)),
+        None => format!("LS+ {}\r\n", subject),
+    }
+}
+
+pub fn ls_minus_frame(subject: &str, queue: Option<&str>) -> String {
+    match queue {
+        Some(q) => format!("LS- {} {}\r\n", subject, q),
+        None => format!("LS- {}\r\n", subject),
+    }
+}
+
+/// Message frame for a leaf: `HMSG` when headers are present and the peer
+/// supports them, otherwise `LMSG` with headers stripped (Go truncates the
+/// size and drops the header block for header-less peers). Queue guidance
+/// uses the same `+`/`|` indicators as routes.
+pub fn lmsg_frame(
+    subject: &str,
+    reply: Option<&str>,
+    headers: Option<&[u8]>,
+    payload: &[u8],
+    queues: &[String],
+    peer_headers: bool,
+) -> Bytes {
+    use std::io::Write;
+    let hdrs = headers.filter(|h| !h.is_empty() && peer_headers);
+    let op = if hdrs.is_some() { "HMSG" } else { "LMSG" };
+    let mut frame = Vec::with_capacity(subject.len() + payload.len() + 48);
+    let _ = write!(frame, "{} {}", op, subject);
+    if queues.is_empty() {
+        if let Some(r) = reply {
+            let _ = write!(frame, " {}", r);
+        }
+    } else if let Some(r) = reply {
+        let _ = write!(frame, " + {}", r);
+        for q in queues {
+            let _ = write!(frame, " {}", q);
+        }
+    } else {
+        frame.extend_from_slice(b" |");
+        for q in queues {
+            let _ = write!(frame, " {}", q);
+        }
+    }
+    match hdrs {
+        Some(h) => {
+            let _ = writeln!(frame, " {} {}\r", h.len(), h.len() + payload.len());
+            frame.extend_from_slice(h);
+        }
+        None => {
+            let _ = writeln!(frame, " {}\r", payload.len());
+        }
+    }
+    frame.extend_from_slice(payload);
+    frame.extend_from_slice(b"\r\n");
+    Bytes::from(frame)
+}
+
+/// INFO a hub sends immediately on accepting a leafnode connection. Go
+/// leaves require a non-zero `client_id` AND a `leafnode_urls` array (or
+/// `info_on_connect`), else they close with "attempted to connect to wrong
+/// port" (leafnode.go processLeafnodeInfo).
+fn leaf_info_json(server: &Server, leaf_id: u64, advertise_url: &str) -> String {
+    serde_json::json!({
+        "server_id": server.server_id,
+        "server_name": server.opts.server_name,
+        "version": env!("CARGO_PKG_VERSION"),
+        "go": "rust",
+        "host": server.opts.host,
+        "port": server.opts.leaf_listen.unwrap_or(0),
+        "headers": true,
+        "auth_required": false,
+        "tls_required": false,
+        "max_payload": server.opts.max_payload,
+        "client_id": leaf_id,
+        "cluster": server.opts.cluster_name,
+        "leafnode_urls": [advertise_url],
+        "proto": 1,
+    })
+    .to_string()
+}
+
+/// CONNECT a soliciting leaf sends after reading the hub's INFO. Must NOT
+/// contain "lang" (Go treats that as a client on the wrong port). The
+/// cluster name must differ from the hub's or Go closes the link.
+fn leaf_connect_json(server: &Server) -> String {
+    serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "server_id": server.server_id,
+        "name": server.opts.server_name,
+        "cluster": server.opts.cluster_name,
+        "headers": true,
+        "remote_account": GLOBAL_ACCOUNT,
+        "jetstream": server.js.is_some(),
+        "protocol": 1,
+    })
+    .to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Leaf protocol parser (same fragmentation-safe design as the route parser)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeafCommand {
+    Info(String),
+    Connect(String),
+    LsPlus {
+        subject: String,
+        queue: Option<String>,
+        weight: u64,
+    },
+    LsMinus {
+        subject: String,
+        queue: Option<String>,
+    },
+    Lmsg {
+        subject: String,
+        reply: Option<String>,
+        /// Queue groups the receiver should deliver to (directed guidance
+        /// from the sender's weighted pick). Empty = plain delivery only.
+        queues: Vec<String>,
+        payload: Vec<u8>,
+    },
+    Hmsg {
+        subject: String,
+        reply: Option<String>,
+        queues: Vec<String>,
+        headers: Vec<u8>,
+        payload: Vec<u8>,
+    },
+    Ping,
+    Pong,
+    Ok,
+    Err(String),
+}
+
+#[derive(Debug, Default)]
+enum LState {
+    #[default]
+    Op,
+    Payload {
+        subject: String,
+        reply: Option<String>,
+        queues: Vec<String>,
+        /// Some(hdr_len) for HMSG; None for LMSG.
+        hdr: Option<usize>,
+        total: usize,
+    },
+    Trailer {
+        consumed: u8,
+    },
+}
+
+enum LLineAction {
+    None,
+    Cmd(LeafCommand),
+    Payload {
+        subject: String,
+        reply: Option<String>,
+        queues: Vec<String>,
+        hdr: Option<usize>,
+        total: usize,
+    },
+}
+
+#[derive(Debug, Default)]
+pub struct LeafParser {
+    state: LState,
+    line: Vec<u8>,
+    payload: Vec<u8>,
+}
+
+impl LeafParser {
+    pub fn parse(&mut self, data: &[u8]) -> Result<Vec<LeafCommand>, String> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        loop {
+            // Emit an already-complete payload without consuming input
+            // (zero-byte LMSG at the end of a chunk).
+            if let LState::Payload { total, .. } = &self.state {
+                if self.payload.len() >= *total {
+                    let st = std::mem::take(&mut self.state);
+                    if let LState::Payload {
+                        subject,
+                        reply,
+                        queues,
+                        hdr,
+                        ..
+                    } = st
+                    {
+                        let buf = std::mem::take(&mut self.payload);
+                        out.push(match hdr {
+                            Some(h) => LeafCommand::Hmsg {
+                                subject,
+                                reply,
+                                queues,
+                                headers: buf[..h].to_vec(),
+                                payload: buf[h..].to_vec(),
+                            },
+                            None => LeafCommand::Lmsg {
+                                subject,
+                                reply,
+                                queues,
+                                payload: buf,
+                            },
+                        });
+                        self.state = LState::Trailer { consumed: 0 };
+                        continue;
+                    }
+                }
+            }
+            if i >= data.len() {
+                break;
+            }
+            let state = std::mem::take(&mut self.state);
+            self.state = match state {
+                LState::Op => match data[i..].iter().position(|&b| b == b'\n') {
+                    Some(pos) => {
+                        self.line.extend_from_slice(&data[i..i + pos]);
+                        i += pos + 1;
+                        let raw = std::mem::take(&mut self.line);
+                        match process_line(&raw)? {
+                            LLineAction::None => LState::Op,
+                            LLineAction::Cmd(c) => {
+                                out.push(c);
+                                LState::Op
+                            }
+                            LLineAction::Payload {
+                                subject,
+                                reply,
+                                queues,
+                                hdr,
+                                total,
+                            } => {
+                                self.payload.reserve(total);
+                                LState::Payload {
+                                    subject,
+                                    reply,
+                                    queues,
+                                    hdr,
+                                    total,
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        self.line.extend_from_slice(&data[i..]);
+                        if self.line.len() > MAX_LEAF_LINE {
+                            return Err("leafnode protocol line too long".into());
+                        }
+                        i = data.len();
+                        LState::Op
+                    }
+                },
+                LState::Payload {
+                    subject,
+                    reply,
+                    queues,
+                    hdr,
+                    total,
+                } => {
+                    let need = total - self.payload.len();
+                    let avail = data.len() - i;
+                    let take = need.min(avail);
+                    self.payload.extend_from_slice(&data[i..i + take]);
+                    i += take;
+                    LState::Payload {
+                        subject,
+                        reply,
+                        queues,
+                        hdr,
+                        total,
+                    }
+                }
+                LState::Trailer { consumed } => {
+                    let b = data[i];
+                    if b == b'\n' {
+                        i += 1;
+                        LState::Op
+                    } else if b == b'\r' && consumed == 0 {
+                        i += 1;
+                        LState::Trailer { consumed: 1 }
+                    } else {
+                        return Err("expected CRLF after leafnode payload".into());
+                    }
+                }
+            };
+        }
+        Ok(out)
+    }
+}
+
+fn process_line(raw: &[u8]) -> Result<LLineAction, String> {
+    let text = String::from_utf8_lossy(raw);
+    let text = text.trim_end_matches('\r').trim();
+    if text.is_empty() {
+        return Ok(LLineAction::None);
+    }
+    let mut it = text.split_whitespace();
+    let op = it.next().unwrap();
+    let action = match op.to_ascii_uppercase().as_str() {
+        "PING" => LLineAction::Cmd(LeafCommand::Ping),
+        "PONG" => LLineAction::Cmd(LeafCommand::Pong),
+        "+OK" => LLineAction::Cmd(LeafCommand::Ok),
+        "-ERR" => LLineAction::Cmd(LeafCommand::Err(text[op.len()..].trim().to_string())),
+        "INFO" => LLineAction::Cmd(LeafCommand::Info(text[op.len()..].trim().to_string())),
+        "CONNECT" => LLineAction::Cmd(LeafCommand::Connect(text[op.len()..].trim().to_string())),
+        "LS+" => {
+            let args: Vec<&str> = it.collect();
+            match args.len() {
+                1 => LLineAction::Cmd(LeafCommand::LsPlus {
+                    subject: args[0].to_string(),
+                    queue: None,
+                    weight: 1,
+                }),
+                3 => LLineAction::Cmd(LeafCommand::LsPlus {
+                    subject: args[0].to_string(),
+                    queue: Some(args[1].to_string()),
+                    weight: args[2].parse().unwrap_or(1),
+                }),
+                _ => return Err("LS+ takes subject [queue weight]".into()),
+            }
+        }
+        "LS-" => {
+            let args: Vec<&str> = it.collect();
+            match args.len() {
+                1 => LLineAction::Cmd(LeafCommand::LsMinus {
+                    subject: args[0].to_string(),
+                    queue: None,
+                }),
+                2 => LLineAction::Cmd(LeafCommand::LsMinus {
+                    subject: args[0].to_string(),
+                    queue: Some(args[1].to_string()),
+                }),
+                _ => return Err("LS- takes subject [queue]".into()),
+            }
+        }
+        // LMSG <subject> [reply] <size> — no account, no sid (Go:
+        // processLeafMsgArgs). Extended forms use '+' (reply + queues) or
+        // '|' (queues only) as the reply indicator.
+        "LMSG" => {
+            let args: Vec<&str> = it.collect();
+            if args.len() < 2 {
+                return Err("LMSG takes subject [reply] bytes".into());
+            }
+            let subject = args[0].to_string();
+            let (reply, queues, nbytes) = if args.len() == 2 {
+                (None, Vec::new(), args[1])
+            } else if args.len() == 3 {
+                (Some(args[1].to_string()), Vec::new(), args[2])
+            } else {
+                match args[1] {
+                    "+" => (
+                        Some(args[2].to_string()),
+                        args[3..args.len() - 1]
+                            .iter()
+                            .map(|s| s.to_string())
+                            .collect(),
+                        args[args.len() - 1],
+                    ),
+                    "|" => (
+                        None,
+                        args[2..args.len() - 1]
+                            .iter()
+                            .map(|s| s.to_string())
+                            .collect(),
+                        args[args.len() - 1],
+                    ),
+                    other => return Err(format!("bad LMSG reply indicator: {}", other)),
+                }
+            };
+            let total: usize = nbytes
+                .parse()
+                .map_err(|_| "LMSG byte count must be a number".to_string())?;
+            LLineAction::Payload {
+                subject,
+                reply,
+                queues,
+                hdr: None,
+                total,
+            }
+        }
+        // HMSG mirrors LMSG with two trailing sizes: <hdr_len> <total_len>
+        // (Go: processLeafHeaderMsgArgs).
+        "HMSG" => {
+            let args: Vec<&str> = it.collect();
+            if args.len() < 3 {
+                return Err("HMSG takes subject [reply] hdr total".into());
+            }
+            let subject = args[0].to_string();
+            let (reply, queues, hdr, total) = if args.len() == 3 {
+                (None, Vec::new(), args[1], args[2])
+            } else if args.len() == 4 {
+                (Some(args[1].to_string()), Vec::new(), args[2], args[3])
+            } else {
+                match args[1] {
+                    "+" => (
+                        Some(args[2].to_string()),
+                        args[3..args.len() - 2]
+                            .iter()
+                            .map(|s| s.to_string())
+                            .collect(),
+                        args[args.len() - 2],
+                        args[args.len() - 1],
+                    ),
+                    "|" => (
+                        None,
+                        args[2..args.len() - 2]
+                            .iter()
+                            .map(|s| s.to_string())
+                            .collect(),
+                        args[args.len() - 2],
+                        args[args.len() - 1],
+                    ),
+                    other => return Err(format!("bad HMSG reply indicator: {}", other)),
+                }
+            };
+            let hdr: usize = hdr
+                .parse()
+                .map_err(|_| "HMSG header count must be a number".to_string())?;
+            let total: usize = total
+                .parse()
+                .map_err(|_| "HMSG byte count must be a number".to_string())?;
+            if hdr > total {
+                return Err("HMSG header size larger than total size".into());
+            }
+            LLineAction::Payload {
+                subject,
+                reply,
+                queues,
+                hdr: Some(hdr),
+                total,
+            }
+        }
+        other => return Err(format!("unknown leafnode op: {}", other)),
+    };
+    Ok(action)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_all(input: &[u8]) -> Vec<LeafCommand> {
+        let mut p = LeafParser::default();
+        p.parse(input).unwrap()
+    }
+
+    #[test]
+    fn ls_plus_forms() {
+        let cmds = parse_all(b"LS+ foo\r\nLS+ bar q1 3\r\n");
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            cmds[0],
+            LeafCommand::LsPlus {
+                subject: "foo".into(),
+                queue: None,
+                weight: 1
+            }
+        );
+        assert_eq!(
+            cmds[1],
+            LeafCommand::LsPlus {
+                subject: "bar".into(),
+                queue: Some("q1".into()),
+                weight: 3
+            }
+        );
+    }
+
+    #[test]
+    fn ls_minus_forms() {
+        let cmds = parse_all(b"LS- foo\r\nLS- bar q1\r\n");
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            cmds[0],
+            LeafCommand::LsMinus {
+                subject: "foo".into(),
+                queue: None
+            }
+        );
+        assert_eq!(
+            cmds[1],
+            LeafCommand::LsMinus {
+                subject: "bar".into(),
+                queue: Some("q1".into())
+            }
+        );
+    }
+
+    #[test]
+    fn lmsg_forms() {
+        let cmds = parse_all(
+            b"LMSG foo 5\r\nhello\r\n\
+              LMSG bar reply.inbox 2\r\nhi\r\n\
+              LMSG baz + reply.inbox q1 q2 3\r\nabc\r\n\
+              LMSG qux | q1 1\r\nx\r\n",
+        );
+        assert_eq!(cmds.len(), 4);
+        assert_eq!(
+            cmds[0],
+            LeafCommand::Lmsg {
+                subject: "foo".into(),
+                reply: None,
+                queues: vec![],
+                payload: b"hello".to_vec()
+            }
+        );
+        assert_eq!(
+            cmds[1],
+            LeafCommand::Lmsg {
+                subject: "bar".into(),
+                reply: Some("reply.inbox".into()),
+                queues: vec![],
+                payload: b"hi".to_vec()
+            }
+        );
+        assert_eq!(
+            cmds[2],
+            LeafCommand::Lmsg {
+                subject: "baz".into(),
+                reply: Some("reply.inbox".into()),
+                queues: vec!["q1".into(), "q2".into()],
+                payload: b"abc".to_vec()
+            }
+        );
+        assert_eq!(
+            cmds[3],
+            LeafCommand::Lmsg {
+                subject: "qux".into(),
+                reply: None,
+                queues: vec!["q1".into()],
+                payload: b"x".to_vec()
+            }
+        );
+    }
+
+    #[test]
+    fn hmsg_forms() {
+        let hdr = b"NATS/1.0\r\nA: b\r\n\r\n";
+        let mut wire = format!("HMSG foo {} {}\r\n", hdr.len(), hdr.len() + 3).into_bytes();
+        wire.extend_from_slice(hdr);
+        wire.extend_from_slice(b"pay\r\n");
+        let mut p = LeafParser::default();
+        let cmds = p.parse(&wire).unwrap();
+        assert_eq!(cmds.len(), 1);
+        match &cmds[0] {
+            LeafCommand::Hmsg {
+                subject,
+                reply,
+                queues,
+                headers,
+                payload,
+            } => {
+                assert_eq!(subject, "foo");
+                assert!(reply.is_none());
+                assert!(queues.is_empty());
+                assert_eq!(headers, hdr);
+                assert_eq!(payload, b"pay");
+            }
+            other => panic!("expected Hmsg, got {:?}", other),
+        }
+        // hdr > total is rejected (Go parity).
+        assert!(p.parse(b"HMSG foo 10 5\r\n").is_err());
+    }
+
+    #[test]
+    fn lmsg_fragmented_with_binary_payload() {
+        // Payload containing CRLF must survive byte-at-a-time feeding.
+        let payload: Vec<u8> = vec![1, 2, b'\r', b'\n', 3, b'\r', b'\n', 4];
+        let mut wire = format!("LMSG bin {}\r\n", payload.len()).into_bytes();
+        wire.extend_from_slice(&payload);
+        wire.extend_from_slice(b"\r\nPING\r\n");
+        let mut p = LeafParser::default();
+        let mut all = Vec::new();
+        for chunk in wire.chunks(3) {
+            all.extend(p.parse(chunk).unwrap());
+        }
+        assert_eq!(all.len(), 2);
+        assert_eq!(
+            all[0],
+            LeafCommand::Lmsg {
+                subject: "bin".into(),
+                reply: None,
+                queues: vec![],
+                payload: payload.clone()
+            }
+        );
+        assert_eq!(all[1], LeafCommand::Ping);
+    }
+
+    #[test]
+    fn zero_len_payload_at_chunk_end() {
+        let mut p = LeafParser::default();
+        let cmds = p.parse(b"LMSG empty 0\r\n").unwrap();
+        assert_eq!(cmds.len(), 1);
+        assert_eq!(
+            cmds[0],
+            LeafCommand::Lmsg {
+                subject: "empty".into(),
+                reply: None,
+                queues: vec![],
+                payload: vec![]
+            }
+        );
+    }
+
+    #[test]
+    fn frames_match_go_format() {
+        assert_eq!(ls_plus_frame("foo", None, 1), "LS+ foo\r\n");
+        assert_eq!(ls_plus_frame("foo", Some("q"), 7), "LS+ foo q 7\r\n");
+        assert_eq!(ls_minus_frame("foo", Some("q")), "LS- foo q\r\n");
+        // Go msgHeaderForRouteOrLeaf: LMSG subj [reply] size / queues via +|.
+        let f = lmsg_frame("foo", None, None, b"hi", &[], true);
+        assert_eq!(&f[..], b"LMSG foo 2\r\nhi\r\n");
+        let f = lmsg_frame("foo", Some("r"), None, b"hi", &[], true);
+        assert_eq!(&f[..], b"LMSG foo r 2\r\nhi\r\n");
+        let f = lmsg_frame(
+            "foo",
+            Some("r"),
+            None,
+            b"hi",
+            &["q1".to_string(), "q2".to_string()],
+            true,
+        );
+        assert_eq!(&f[..], b"LMSG foo + r q1 q2 2\r\nhi\r\n");
+        let f = lmsg_frame("foo", None, None, b"hi", &["q1".to_string()], true);
+        assert_eq!(&f[..], b"LMSG foo | q1 2\r\nhi\r\n");
+        // Headers + capable peer -> HMSG with hdr/total sizes.
+        let h = b"NATS/1.0\r\nK: v\r\n\r\n";
+        let f = lmsg_frame("foo", None, Some(h.as_slice()), b"pay", &[], true);
+        let mut want = format!("HMSG foo {} {}\r\n", h.len(), h.len() + 3).into_bytes();
+        want.extend_from_slice(h);
+        want.extend_from_slice(b"pay\r\n");
+        assert_eq!(&f[..], &want[..]);
+        // Headers + incapable peer -> LMSG with headers stripped.
+        let f = lmsg_frame("foo", None, Some(h.as_slice()), b"pay", &[], false);
+        assert_eq!(&f[..], b"LMSG foo 3\r\npay\r\n");
+    }
+
+    #[test]
+    fn weight_saturates_at_go_max() {
+        let f = ls_plus_frame("foo", Some("q"), u64::MAX);
+        assert_eq!(f, format!("LS+ foo q {}\r\n", MAX_QUEUE_WEIGHT));
+    }
+
+    #[test]
+    fn connect_json_has_no_lang() {
+        let server = Server::new(crate::opts::Options::default());
+        let j = leaf_connect_json(&server);
+        assert!(!j.contains("lang"), "{}", j);
+        assert!(j.contains("\"headers\":true"));
+        assert!(j.contains("\"remote_account\":\"$G\""));
+        let v: serde_json::Value = serde_json::from_str(&j).unwrap();
+        assert!(v.get("lang").is_none());
+    }
+
+    #[test]
+    fn info_json_satisfies_go_leaf_checks() {
+        let server = Server::new(crate::opts::Options {
+            leaf_listen: Some(7422),
+            ..Default::default()
+        });
+        let j = leaf_info_json(&server, 9, "nats-leaf://127.0.0.1:7422");
+        let v: serde_json::Value = serde_json::from_str(&j).unwrap();
+        // Go: info.CID != 0 && (LeafNodeURLs != nil || InfoOnConnect)
+        assert_ne!(v["client_id"].as_u64(), Some(0));
+        assert!(v["leafnode_urls"].is_array());
+        assert_eq!(v["headers"].as_bool(), Some(true));
+    }
+
+    #[test]
+    fn url_normalization() {
+        assert_eq!(
+            normalize_leaf_url("nats-leaf://h:7422").as_deref(),
+            Some("h:7422")
+        );
+        assert_eq!(
+            normalize_leaf_url("leaf://h:7422").as_deref(),
+            Some("h:7422")
+        );
+        assert_eq!(
+            normalize_leaf_url("nats://h:7422").as_deref(),
+            Some("h:7422")
+        );
+        assert_eq!(normalize_leaf_url("h:7422").as_deref(), Some("h:7422"));
+        assert_eq!(normalize_leaf_url("nats-leaf://"), None);
+    }
+}

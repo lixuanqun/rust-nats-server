@@ -37,6 +37,10 @@ OPTIONS:
         --cluster-tls-key <F>   route traffic; both flags required together)
         --cluster-tls-ca <F>    PEM trust anchors for route peers: enables
                                 mutual cert validation (Go's cluster ca_file)
+        --leaf-listen <PORT>    Accept leafnode connections on PORT
+                                (this server acts as the hub)
+        --leaf-remote <URL>     Hub to connect to as a leafnode, e.g.
+                                nats-leaf://host:7422 (repeatable)
         --tls-cert <FILE>       PEM certificate chain (enables client TLS)
         --tls-key <FILE>        PEM private key (with --tls-cert)
     -J, --jetstream             Enable JetStream (persistent streams)
@@ -85,6 +89,12 @@ async fn main() -> Result<()> {
         rust_nats_server::route::start(Arc::clone(&server))
             .await
             .context("failed to start clustering")?;
+    }
+
+    if server.opts.leaf_listen.is_some() || !server.opts.leaf_remotes.is_empty() {
+        rust_nats_server::leaf::start(Arc::clone(&server))
+            .await
+            .context("failed to start leafnodes")?;
     }
 
     if server.js.is_some() {
@@ -196,6 +206,18 @@ fn parse_args() -> Result<Options> {
             }
             "--cluster-tls-ca" => {
                 o.cluster_tls_ca = Some(args.next().context("--cluster-tls-ca requires a value")?);
+            }
+            "--leaf-listen" => {
+                let v = args.next().context("--leaf-listen requires a value")?;
+                o.leaf_listen = Some(v.parse().context("invalid leafnode port")?);
+            }
+            "--leaf-remote" => {
+                let v = args.next().context("--leaf-remote requires a value")?;
+                o.leaf_remotes.extend(
+                    v.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                );
             }
             "--max-payload" => {
                 let v = args.next().context("--max-payload requires a value")?;

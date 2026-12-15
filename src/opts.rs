@@ -89,6 +89,12 @@ pub struct Options {
     /// mutual-TLS behavior Go forces on cluster connections. Without it,
     /// route TLS is encryption-only (any peer certificate is accepted).
     pub cluster_tls_ca: Option<String>,
+    /// Port accepting inbound leafnode connections (this server acts as
+    /// the hub/cluster side). Disabled when `None`.
+    pub leaf_listen: Option<u16>,
+    /// Outbound leafnode remote URLs (e.g. `nats-leaf://host:7422`): this
+    /// server dials each remote hub as a leaf and redials on failure.
+    pub leaf_remotes: Vec<String>,
 }
 
 impl Default for Options {
@@ -114,6 +120,8 @@ impl Default for Options {
             cluster_tls_cert: None,
             cluster_tls_key: None,
             cluster_tls_ca: None,
+            leaf_listen: None,
+            leaf_remotes: Vec::new(),
         }
     }
 }

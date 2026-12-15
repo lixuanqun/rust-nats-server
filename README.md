@@ -75,7 +75,7 @@ with environment — treat these as a baseline, not a verdict.
 | Clustering (full-mesh routes, interest propagation, resync on reconnect) | ✅ |
 | Route wire-compat with Go `nats-server` (mixed clusters, HMSG headers, CI-verified) | ✅ |
 | Gateways / Super Cluster | ⬜ Later |
-| Leaf nodes | ⬜ Later |
+| Leaf nodes (`--leaf-listen` hub / `--leaf-remote` spoke, Go-interop both directions) | ✅ |
 | Auth: JWT accounts (operator-signed users, permissions, nsc/nats-py creds) | ✅ |
 | TLS for client connections (`--tls-cert/--tls-key`, rustls/ring) | ✅ |
 | TLS for routes (`--cluster-tls-cert/--cluster-tls-key`, Go-interop verified) | ✅ |
@@ -412,6 +412,52 @@ cargo build
 python tests/compat/go_cluster_compat.py --go /path/to/nats-server
 ```
 
+## Leafnodes
+
+Edge/branch servers connect to a hub over the leafnode protocol — a compact
+interest-based link (`LS+`/`LS-` + `LMSG`/`HMSG`, no account or sid on the
+wire; the connection is bound to one account). This server speaks it in
+**both roles**:
+
+```bash
+# hub: accept leafnodes on 7422
+cargo run -- --port 4222 --leaf-listen 7422
+# spoke: dial a remote hub (redials forever on failure)
+cargo run -- --port 4223 --leaf-remote nats-leaf://hub.example.com:7422
+```
+
+The implementation follows the Go server's wire behavior closely:
+
+- Hub sends `INFO` immediately on accept — including the non-zero
+  `client_id` and `leafnode_urls` array that Go leaves require (missing
+  either makes a Go spoke close with *"attempted to connect to wrong
+  port"*). The spoke sends `CONNECT` (never `lang` — Go uses that to
+  detect clients on the wrong port) and both sides then exchange their
+  full interest graphs as `LS+` batches.
+- Interest is aggregated per `(subject, queue)` with weights, propagates
+  leaf ↔ hub ↔ routes (a leaf's `LS+` becomes `RS+` toward cluster peers
+  and `LS+` toward other leaves, never back to the origin), and is
+  withdrawn on `LS-` or disconnect.
+- Messages fan out as `LMSG <subject> [reply] <size>` /
+  `LMSG <subject> + <reply> <queues…> <size>` / `| <queues…>` directed
+  forms, and `HMSG` with `<hdr> <total>` when both sides advertised
+  `headers: true` (headers are stripped for header-less peers, like Go).
+  Queue groups get exactly one delivery across locals + routes + leaves
+  via the same weighted pick as clustering.
+- `$LDS.<rand>` loop-detection subjects are advertised per leaf; if one
+  comes back, the link is closed. Same-cluster-name spokes are rejected
+  with Go's `-ERR 'LeafNode Has Same Cluster Name'`.
+- Leaf-origin publishes are captured by JetStream and forwarded to routes
+  (unlike route-origin messages, which are never re-routed).
+
+Interop is verified against the real Go nats-server in **both directions**
+(CI `go-compat` job, [`tests/compat/go_leaf_compat.py`](tests/compat/go_leaf_compat.py)):
+Go leaf → Rust hub and Rust leaf → Go hub, 8 checks each (wildcard pubsub,
+queue groups across the link, request/reply, headers).
+
+Current v0 limits: plaintext only (no leafnode TLS yet), single-account
+binding (`$G`), no compression, no leafnode auth.
+
 ## Development
 
 ```bash
@@ -432,6 +478,7 @@ src/
 ├── server.rs       routing core: registry, publish fan-out, stats
 ├── client.rs       per-connection read loop + writer task (tokio, TLS)
 ├── route.rs        clustering: Go route protocol, HMSG, route TLS
+├── leaf.rs         leafnodes: LS±/LMSG/HMSG protocol, hub + spoke roles
 ├── monitor.rs      hand-rolled HTTP server for /varz /connz /subsz /healthz
 ├── nkeys.rs        strkey codec, nonce, Ed25519 verification
 ├── jwt.rs          NATS JWT v2 decode/verify, account chains, permissions
@@ -453,7 +500,7 @@ Design notes:
 
 1. **Phase 2**: NKey/JWT accounts, route TLS, route pooling.
 2. **Phase 3**: JetStream (WAL-based storage + Raft replicas via `openraft`), KV, object store.
-3. **Later**: MQTT support, leaf nodes, gateways.
+3. **Later**: MQTT support, gateways, leafnode TLS/auth.
 
 ## License
 
