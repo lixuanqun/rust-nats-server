@@ -28,6 +28,7 @@
 //! reply subjects, metadata headers, and 404/408/409/100 status frames.
 
 pub mod consumer;
+pub mod raft;
 pub mod store;
 pub mod stream;
 
