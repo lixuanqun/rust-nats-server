@@ -3,7 +3,8 @@
 //!
 //! v0 scope (documented limits):
 //! - Single node (R1); clustered JetStream (Raft) is future work.
-//! - Pull consumers only; push consumers are rejected with 501.
+//! - Push consumers deliver proactively (idle heartbeats, queue-group
+//!   fan-out via deliver_group); flow-control pacing is not implemented.
 //! - Retention "limits" with max_msgs/max_bytes eviction; workqueue and
 //!   interest retention rejected; max_age not enforced yet.
 //! - Capture is local-publish only (messages arriving via routes are not
@@ -182,6 +183,11 @@ impl JetStream {
                 };
                 (stream, c)
             };
+            if consumer.is_push() {
+                // Go: status frame, empty body.
+                consumer::send_status(server, reply, 409, "Consumer is push based", None);
+                return;
+            }
             consumer.pull(server, &stream, payload, reply);
             return;
         }
@@ -638,7 +644,11 @@ impl JetStream {
                     let consumers: Vec<Arc<Consumer>> =
                         stream.consumers.read().unwrap().values().cloned().collect();
                     for c in consumers {
-                        c.fulfill_waiting(server, &stream);
+                        if c.is_push() {
+                            c.push_pump(server, &stream);
+                        } else {
+                            c.fulfill_waiting(server, &stream);
+                        }
                     }
                 }
                 Err(e) => {

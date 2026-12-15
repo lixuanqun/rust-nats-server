@@ -207,6 +207,23 @@ impl Raw {
         self.send(&format!("UNSUB {}\r\n", sid)).await;
         f
     }
+
+    /// next_frame with an outer timeout. Only use when silence is expected
+    /// (cancelling mid-read could drop a partially read line).
+    async fn next_frame_timeout(&mut self, d: Duration) -> Option<Frame> {
+        tokio::time::timeout(d, self.next_frame()).await.ok()
+    }
+
+    /// PING/PONG barrier: ensures previously sent commands were processed.
+    async fn flush_bar(&mut self) {
+        self.send("PING\r\n").await;
+        loop {
+            let line = self.read_line().await;
+            if line == "PONG" {
+                break;
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -872,5 +889,348 @@ async fn waiting_pull_receives_redelivery() {
         "timer redelivery was not prompt"
     );
     c.send_pub(f2.reply().unwrap(), None, b"").await;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---- push consumers ----
+
+#[tokio::test]
+async fn push_consumer_delivers_spontaneously() {
+    let dir = tmpdir("push1");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.s12",
+        br#"{"name":"s12","subjects":["js12.>"]}"#,
+    )
+    .await
+    .json();
+
+    // Subscribe to the deliver subject, then create the push consumer.
+    c.send("SUB _PUSH1 p1\r\n").await;
+    let v = c
+        .request(
+            "$JS.API.CONSUMER.CREATE.s12.push1",
+            br#"{"stream_name":"s12","config":{"durable_name":"push1","deliver_subject":"_PUSH1","filter_subject":"js12.>"}}"#,
+        )
+        .await
+        .json();
+    assert_eq!(
+        v["type"],
+        "io.nats.jetstream.api.v1.consumer_create_response"
+    );
+    assert_eq!(v["config"]["deliver_subject"], "_PUSH1");
+
+    // Publish: the message must arrive on _PUSH1 with NO MSG.NEXT request.
+    c.send_pub("js12.a", None, b"pushed").await;
+    let f = c.next_frame().await;
+    match &f {
+        Frame::Hmsg {
+            subject,
+            reply,
+            headers,
+            body,
+        } => {
+            assert_eq!(subject, "_PUSH1");
+            assert_eq!(body, b"pushed");
+            assert_eq!(ack_meta(reply.as_ref().unwrap()), (1, 1, 1));
+            let h = String::from_utf8_lossy(headers);
+            assert!(h.contains("Nats-Stream: s12"), "{}", h);
+        }
+        other => panic!("expected HMSG, got {:?}", other),
+    }
+
+    // Ack: consumer state settles.
+    c.send_pub(f.reply().unwrap(), None, b"").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let v = c
+        .request("$JS.API.CONSUMER.INFO.s12.push1", b"")
+        .await
+        .json();
+    assert_eq!(v["num_ack_pending"], 0);
+    assert_eq!(v["ack_floor"]["stream_seq"], 1);
+    assert_eq!(v["delivered"]["stream_seq"], 1);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn push_backlog_delivered_via_timer() {
+    let dir = tmpdir("push2");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.s13",
+        br#"{"name":"s13","subjects":["js13.>"]}"#,
+    )
+    .await
+    .json();
+    for i in 0..2 {
+        c.request("js13.a", format!("b{}", i).as_bytes())
+            .await
+            .json();
+    }
+    c.send("SUB _PUSH2 p2\r\n").await;
+    c.request(
+        "$JS.API.CONSUMER.CREATE.s13.push2",
+        br#"{"stream_name":"s13","config":{"durable_name":"push2","deliver_subject":"_PUSH2"}}"#,
+    )
+    .await
+    .json();
+    // The tick timer pumps the backlog without any client request.
+    let f1 = c.next_frame().await;
+    let f2 = c.next_frame().await;
+    assert_eq!(f1.data(), b"b0");
+    assert_eq!(f2.data(), b"b1");
+    c.send_pub(f1.reply().unwrap(), None, b"").await;
+    c.send_pub(f2.reply().unwrap(), None, b"").await;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn push_queue_group_single_delivery() {
+    let dir = tmpdir("push3");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    let mut q1 = Raw::connect(port).await;
+    let mut q2 = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.s14",
+        br#"{"name":"s14","subjects":["js14.>"]}"#,
+    )
+    .await
+    .json();
+
+    // Two members of the same queue group on the deliver subject.
+    q1.send("SUB _PQ workers w1\r\n").await;
+    q2.send("SUB _PQ workers w2\r\n").await;
+    q1.flush_bar().await;
+    q2.flush_bar().await;
+    c.request(
+        "$JS.API.CONSUMER.CREATE.s14.pushq",
+        br#"{"stream_name":"s14","config":{"durable_name":"pushq","deliver_subject":"_PQ","deliver_group":"workers"}}"#,
+    )
+    .await
+    .json();
+
+    for i in 0..4 {
+        c.send_pub("js14.q", None, format!("q{}", i).as_bytes())
+            .await;
+    }
+    // Exactly one delivery per message across the group.
+    let mut got = Vec::new();
+    while got.len() < 4 {
+        if let Some(f) = q1.next_frame_timeout(Duration::from_millis(700)).await {
+            got.push(String::from_utf8_lossy(f.data()).to_string());
+            if let Some(r) = f.reply() {
+                q1.send_pub(r, None, b"").await;
+            }
+            continue;
+        }
+        if let Some(f) = q2.next_frame_timeout(Duration::from_millis(700)).await {
+            got.push(String::from_utf8_lossy(f.data()).to_string());
+            if let Some(r) = f.reply() {
+                q2.send_pub(r, None, b"").await;
+            }
+            continue;
+        }
+        break;
+    }
+    got.sort();
+    assert_eq!(
+        got,
+        vec!["q0".to_string(), "q1".into(), "q2".into(), "q3".into()],
+        "each message must be delivered exactly once across the queue group"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn push_msg_next_rejected_409() {
+    let dir = tmpdir("push4");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.s15",
+        br#"{"name":"s15","subjects":["js15.>"]}"#,
+    )
+    .await
+    .json();
+    c.request(
+        "$JS.API.CONSUMER.CREATE.s15.push5",
+        br#"{"stream_name":"s15","config":{"durable_name":"push5","deliver_subject":"_PUSH5"}}"#,
+    )
+    .await
+    .json();
+    // Go: MSG.NEXT on a push consumer -> NATS/1.0 409 Consumer is push based
+    let f = c
+        .request("$JS.API.CONSUMER.MSG.NEXT.s15.push5", br#"{"batch":1}"#)
+        .await;
+    assert_eq!(f.status(), Some(409));
+    match &f {
+        Frame::Hmsg { headers, body, .. } => {
+            assert!(body.is_empty());
+            let h = String::from_utf8_lossy(headers);
+            assert!(h.contains("Consumer is push based"), "{}", h);
+        }
+        other => panic!("expected status HMSG, got {:?}", other),
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn push_ack_wait_redelivers_spontaneously() {
+    let dir = tmpdir("push5");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.s16",
+        br#"{"name":"s16","subjects":["js16.>"]}"#,
+    )
+    .await
+    .json();
+    c.send("SUB _PUSH6 p6\r\n").await;
+    c.request(
+        "$JS.API.CONSUMER.CREATE.s16.push6",
+        br#"{"stream_name":"s16","config":{"durable_name":"push6","deliver_subject":"_PUSH6","ack_wait":300000000}}"#,
+    )
+    .await
+    .json();
+    c.send_pub("js16.a", None, b"again").await;
+    let f1 = c.next_frame().await;
+    assert_eq!(f1.data(), b"again");
+    assert_eq!(ack_meta(f1.reply().unwrap()).0, 1);
+    // No ack: the timer must redeliver spontaneously after ack_wait.
+    let f2 = c.next_frame().await;
+    assert_eq!(f2.data(), b"again");
+    assert_eq!(ack_meta(f2.reply().unwrap()).0, 2);
+    c.send_pub(f2.reply().unwrap(), None, b"").await;
+    // Acked: nothing more may arrive.
+    assert!(
+        c.next_frame_timeout(Duration::from_millis(600))
+            .await
+            .is_none(),
+        "no further delivery after ack"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn push_idle_heartbeats() {
+    let dir = tmpdir("push6");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.s17",
+        br#"{"name":"s17","subjects":["js17.>"]}"#,
+    )
+    .await
+    .json();
+    c.send("SUB _PUSH7 p7\r\n").await;
+    c.request(
+        "$JS.API.CONSUMER.CREATE.s17.push7",
+        br#"{"stream_name":"s17","config":{"durable_name":"push7","deliver_subject":"_PUSH7","idle_heartbeat":200000000}}"#,
+    )
+    .await
+    .json();
+    // No messages published: expect periodic 100 Idle Heartbeat frames.
+    for expected in 0..2 {
+        let f = c.next_frame().await;
+        assert_eq!(f.status(), Some(100), "heartbeat #{}", expected);
+        match &f {
+            Frame::Hmsg { headers, body, .. } => {
+                assert!(body.is_empty());
+                assert!(
+                    String::from_utf8_lossy(headers).contains("Idle Heartbeat"),
+                    "{:?}",
+                    headers
+                );
+            }
+            other => panic!("expected HMSG, got {:?}", other),
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn push_deliver_subject_validation() {
+    let dir = tmpdir("push7");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.s18",
+        br#"{"name":"s18","subjects":["js18.>"]}"#,
+    )
+    .await
+    .json();
+    // Wildcards -> Go err_code 10079.
+    let v = c
+        .request(
+            "$JS.API.CONSUMER.CREATE.s18.bad",
+            br#"{"stream_name":"s18","config":{"durable_name":"bad","deliver_subject":"_PB.*"}}"#,
+        )
+        .await
+        .json();
+    assert_eq!(v["error"]["code"], 400);
+    assert_eq!(v["error"]["err_code"], 10079);
+    // Reserved ($JS.*) destination -> Go err_code 10112.
+    let v = c
+        .request(
+            "$JS.API.CONSUMER.CREATE.s18.bad2",
+            br#"{"stream_name":"s18","config":{"durable_name":"bad2","deliver_subject":"$JS.FOO"}}"#,
+        )
+        .await
+        .json();
+    assert_eq!(v["error"]["code"], 400);
+    assert_eq!(v["error"]["err_code"], 10112);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn push_max_ack_pending_gates_delivery() {
+    let dir = tmpdir("push8");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.s19",
+        br#"{"name":"s19","subjects":["js19.>"]}"#,
+    )
+    .await
+    .json();
+    for i in 0..3 {
+        c.request("js19.a", format!("g{}", i).as_bytes())
+            .await
+            .json();
+    }
+    c.send("SUB _PUSH8 p8\r\n").await;
+    c.request(
+        "$JS.API.CONSUMER.CREATE.s19.push8",
+        br#"{"stream_name":"s19","config":{"durable_name":"push8","deliver_subject":"_PUSH8","max_ack_pending":1}}"#,
+    )
+    .await
+    .json();
+    // One in-flight message at a time.
+    let f1 = c.next_frame().await;
+    assert_eq!(f1.data(), b"g0");
+    assert!(
+        c.next_frame_timeout(Duration::from_millis(400))
+            .await
+            .is_none(),
+        "max_ack_pending=1 must gate delivery"
+    );
+    // Ack frees the slot: the next message flows immediately.
+    c.send_pub(f1.reply().unwrap(), None, b"").await;
+    let f2 = c.next_frame().await;
+    assert_eq!(f2.data(), b"g1");
+    c.send_pub(f2.reply().unwrap(), None, b"").await;
+    let f3 = c.next_frame().await;
+    assert_eq!(f3.data(), b"g2");
+    c.send_pub(f3.reply().unwrap(), None, b"").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let v = c
+        .request("$JS.API.CONSUMER.INFO.s19.push8", b"")
+        .await
+        .json();
+    assert_eq!(v["num_ack_pending"], 0);
+    assert_eq!(v["ack_floor"]["stream_seq"], 3);
     std::fs::remove_dir_all(&dir).ok();
 }

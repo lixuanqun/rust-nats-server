@@ -1,13 +1,17 @@
-//! JetStream pull consumers: fetch (MSG.NEXT), ack processing, waiting
-//! pull requests with expiry/heartbeats, and ConsumerInfo reporting.
+//! JetStream consumers: pull fetch (MSG.NEXT), push delivery, ack
+//! processing, waiting pull requests with expiry/heartbeats, and
+//! ConsumerInfo reporting.
 //!
-//! v0 scope: pull-based consumers only (push consumers rejected), explicit
-//! or none ack policy, deliver policies all/last/new/by_start_sequence.
+//! v0 scope: explicit or none ack policy, deliver policies
+//! all/last/new/by_start_sequence. Push consumers deliver proactively to
+//! `deliver_subject` (with `idle_heartbeat` status frames and queue-group
+//! fan-out via the client's SUB); flow-control pacing is not implemented.
 //! Redelivery: in-flight messages expire after `ack_wait` and are offered
-//! again (to parked pull requests via the timer, or on the next fetch);
-//! `-NAK` makes a message immediately eligible (optionally postponed by
-//! `-NAK {"delay": <ns>}`), `+WPI` extends the deadline, and attempts are
-//! capped by `max_deliver` (exceeded messages are dropped, floor advances).
+//! again (to parked pull requests / push subjects via the timer, or on the
+//! next fetch); `-NAK` makes a message immediately eligible (optionally
+//! postponed by `-NAK {"delay": <ns>}`), `+WPI` extends the deadline, and
+//! attempts are capped by `max_deliver` (exceeded messages are dropped,
+//! floor advances).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -18,7 +22,7 @@ use crate::jetstream::stream::{JsError, Stream};
 use crate::jetstream::{now_ns, rfc3339_nanos};
 use crate::opts::GLOBAL_ACCOUNT;
 use crate::server::Server;
-use crate::sublist::subject_matches;
+use crate::sublist::{subject_is_valid, subject_matches};
 
 /// One outstanding pull request (MSG.NEXT with batch/expires).
 #[derive(Debug)]
@@ -47,6 +51,8 @@ pub struct CState {
     /// Stream sequence of the most recent delivery (incl. redeliveries);
     /// reported as ConsumerInfo "delivered".
     pub delivered_sseq: u64,
+    /// Push mode: when the next idle heartbeat is due (Unix ns).
+    pub push_hb_due_ns: Option<u64>,
     pub waiting: VecDeque<Pull>,
 }
 
@@ -76,9 +82,23 @@ pub struct Consumer {
     pub max_deliver: Option<u64>,
     /// Maximum simultaneous unacked (in-flight) messages.
     pub max_ack_pending: usize,
+    /// Push mode: proactive delivery destination; None = pull consumer.
+    pub deliver_subject: Option<String>,
+    /// Queue group name for push delivery (fan-out happens through the
+    /// clients' queue SUBs on the deliver subject; stored for reporting).
+    pub deliver_group: Option<String>,
+    /// Push idle-heartbeat interval (ns), when configured.
+    pub hb_ns: Option<u64>,
     pub state: Mutex<CState>,
     /// `<stream dir>/consumers/<name>` for durables; None for ephemerals.
     pub dir: Option<PathBuf>,
+}
+
+impl Consumer {
+    /// Push consumers deliver proactively; pull consumers answer MSG.NEXT.
+    pub fn is_push(&self) -> bool {
+        self.deliver_subject.is_some()
+    }
 }
 
 /// Resolve the redelivery knobs from a canonicalized consumer config.
@@ -152,17 +172,38 @@ impl Consumer {
             return Err(JsError::bad_request(10013, "invalid consumer name"));
         }
 
-        if config
+        // Push mode: deliver_subject present (empty string = pull).
+        let deliver_subject = config
             .get("deliver_subject")
             .and_then(|v| v.as_str())
-            .is_some()
-        {
-            return Err(JsError {
-                code: 501,
-                err_code: 10020,
-                description: "push consumers not supported in v0; use pull".into(),
-            });
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        if let Some(ds) = &deliver_subject {
+            // Go: subjectIsLiteral -> 10079, IsValidSubject/reserved -> 10112.
+            if ds.contains('*') || ds.contains('>') {
+                return Err(JsError {
+                    code: 400,
+                    err_code: 10079,
+                    description: "consumer deliver subject has wildcards".into(),
+                });
+            }
+            if !subject_is_valid(ds) || ds.starts_with("$JS.") {
+                return Err(JsError {
+                    code: 400,
+                    err_code: 10112,
+                    description: "invalid push consumer deliver subject".into(),
+                });
+            }
         }
+        let deliver_group = config
+            .get("deliver_group")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let hb_ns = config
+            .get("idle_heartbeat")
+            .and_then(|v| v.as_u64())
+            .filter(|n| *n > 0);
 
         // Path filter wins, then config filter_subject / filter_subjects[0].
         let filter = path_filter.or_else(|| {
@@ -265,12 +306,16 @@ impl Consumer {
             ack_wait_ns,
             max_deliver,
             max_ack_pending,
+            deliver_subject,
+            deliver_group,
+            hb_ns,
             state: Mutex::new(CState {
                 next_seq,
                 consumer_seq: 0,
                 ack_floor: next_seq.saturating_sub(1),
                 pending: HashMap::new(),
                 delivered_sseq: next_seq.saturating_sub(1),
+                push_hb_due_ns: None,
                 waiting: VecDeque::new(),
             }),
             dir,
@@ -297,6 +342,20 @@ impl Consumer {
             .unwrap_or("explicit")
             == "none";
         let (ack_wait_ns, max_deliver, max_ack_pending) = config_knobs(&config);
+        let deliver_subject = config
+            .get("deliver_subject")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let deliver_group = config
+            .get("deliver_group")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let hb_ns = config
+            .get("idle_heartbeat")
+            .and_then(|v| v.as_u64())
+            .filter(|n| *n > 0);
         let st = meta.get("state").cloned().unwrap_or(serde_json::json!({}));
         let next_seq = st.get("next_seq").and_then(|v| v.as_u64()).unwrap_or(1);
         let consumer_seq = st.get("consumer_seq").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -340,12 +399,16 @@ impl Consumer {
             ack_wait_ns,
             max_deliver,
             max_ack_pending,
+            deliver_subject,
+            deliver_group,
+            hb_ns,
             state: Mutex::new(CState {
                 next_seq,
                 consumer_seq,
                 ack_floor,
                 pending,
                 delivered_sseq,
+                push_hb_due_ns: None,
                 waiting: VecDeque::new(),
             }),
             dir: Some(dir.to_path_buf()),
@@ -602,6 +665,36 @@ impl Consumer {
         self.persist(&st);
     }
 
+    /// Push mode: proactively deliver everything allowed right now —
+    /// expired redeliveries first, then new messages up to
+    /// max_ack_pending. Delivery goes through normal subject matching on
+    /// the deliver subject, so queue-group fan-out (deliver_group) and
+    /// route forwarding come for free. When nobody is subscribed,
+    /// deliveries fail without consuming state and are retried later.
+    pub fn push_pump(&self, server: &Server, stream: &Stream) {
+        let Some(deliver) = self.deliver_subject.clone() else {
+            return;
+        };
+        let mut st = self.state.lock().unwrap();
+        // O(1) guard: nothing due for redelivery and no new messages.
+        let now = now_ns();
+        let due = st.pending.values().any(|p| now >= p.due_ns);
+        if !due && st.next_seq > stream.store.lock().unwrap().last_seq() {
+            return;
+        }
+        let mut pull = Pull {
+            remaining: u64::MAX,
+            deliver,
+            deadline_ns: None,
+            no_wait: false,
+            hb_ns: None,
+            next_hb_ns: None,
+            delivered_any: false,
+        };
+        Self::fulfill(server, stream, &mut st, &mut pull, self);
+        self.persist(&st);
+    }
+
     /// Process an ack/nak published to the message's $JS.ACK reply subject.
     ///
     /// - empty / `+ACK` / `+TERM`: settle the message, advance the floor.
@@ -614,7 +707,7 @@ impl Consumer {
             return;
         }
         let now = now_ns();
-        let redeliver = {
+        let (redeliver, settled) = {
             let mut st = self.state.lock().unwrap();
             if payload.starts_with(b"-NAK") {
                 // Optional delay: `-NAK {"delay": <ns>}` postpones the retry.
@@ -631,18 +724,18 @@ impl Consumer {
                     st.pending.remove(&sseq);
                     Self::advance_floor(&mut st);
                     self.persist(&st);
-                    false
+                    (false, true)
                 } else {
                     p.due_ns = now + delay_ns;
                     self.persist(&st);
-                    true
+                    (true, false)
                 }
             } else if payload.starts_with(b"+WPI") {
                 if let Some(p) = st.pending.get_mut(&sseq) {
                     p.due_ns = now + self.ack_wait_ns;
                     self.persist(&st);
                 }
-                false
+                (false, false)
             } else {
                 let is_ack = payload.is_empty()
                     || payload.starts_with(b"+ACK")
@@ -656,21 +749,28 @@ impl Consumer {
                 }
                 Self::advance_floor(&mut st);
                 self.persist(&st);
-                false
+                (false, true)
             }
         };
-        if redeliver {
+        if self.is_push() {
+            // Acks free a max_ack_pending slot; NAKs queue a redelivery.
+            if redeliver || settled {
+                self.push_pump(server, stream);
+            }
+        } else if redeliver {
             self.fulfill_waiting(server, stream);
         }
     }
 
     /// Timer hook: drop in-flight messages whose attempt budget is spent,
-    /// redeliver expired ones to parked pulls, expire stale pull requests
-    /// (408) and send idle heartbeats (100).
+    /// then per mode — push consumers send idle heartbeats and continue
+    /// delivery (backlog + expired redeliveries); pull consumers expire
+    /// stale requests (408), send heartbeats (100) and offer expired
+    /// messages to parked pulls.
     pub fn tick(&self, server: &Server, stream: &Stream, now: u64) {
-        {
+        let push_hb = {
             let mut st = self.state.lock().unwrap();
-            // Drop exhausted messages even when no pull is waiting, so the
+            // Drop exhausted messages even when nobody is waiting, so the
             // ack floor keeps advancing and ConsumerInfo stays accurate.
             if let Some(max) = self.max_deliver {
                 let before = st.pending.len();
@@ -681,6 +781,33 @@ impl Consumer {
                     self.persist(&st);
                 }
             }
+            if self.is_push() {
+                match (self.hb_ns, &mut st.push_hb_due_ns) {
+                    (Some(hb), slot) => {
+                        let due = slot.get_or_insert(now + hb);
+                        if now >= *due {
+                            *due = now + hb;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    (None, _) => false,
+                }
+            } else {
+                false
+            }
+        };
+        if self.is_push() {
+            if push_hb {
+                let ds = self.deliver_subject.clone().unwrap_or_default();
+                send_status(server, &ds, 100, "Idle Heartbeat", None);
+            }
+            self.push_pump(server, stream);
+            return;
+        }
+        {
+            let mut st = self.state.lock().unwrap();
             if st.waiting.is_empty() {
                 return;
             }
@@ -758,7 +885,13 @@ impl Consumer {
 }
 
 /// Deliver a NATS status message (empty body, status encoded in headers).
-fn send_status(server: &Server, deliver: &str, code: u16, desc: &str, extra: Option<(&str, &str)>) {
+pub(crate) fn send_status(
+    server: &Server,
+    deliver: &str,
+    code: u16,
+    desc: &str,
+    extra: Option<(&str, &str)>,
+) {
     let mut h = format!("NATS/1.0 {}", code);
     if !desc.is_empty() {
         h.push(' ');

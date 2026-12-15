@@ -144,6 +144,43 @@ async def main():
     print("PASS  nak(delay=0.4) -> redelivery num_delivered=3 -> ack")
     await js.delete_stream("AWSTREAM")
 
+    # --- push consumer via js.subscribe() ---
+    psub = await js.subscribe("py.push", durable="pushcons")
+    await js.publish("py.push", b"p1")
+    msg = await psub.next_msg(timeout=5)
+    assert msg.data == b"p1", msg.data
+    assert msg.metadata.num_delivered == 1, msg.metadata
+    await msg.ack()
+    print("PASS  js.subscribe push: spontaneous delivery + metadata + ack")
+
+    # NAK -> the server pushes the retry spontaneously (no client request).
+    await js.publish("py.push", b"p2")
+    msg = await psub.next_msg(timeout=5)
+    await msg.nak()
+    msg = await psub.next_msg(timeout=5)
+    assert msg.data == b"p2"
+    assert msg.metadata.num_delivered == 2, msg.metadata
+    await msg.ack()
+    print("PASS  push nak -> spontaneous redelivery num_delivered=2")
+
+    # Queue group: two members on one durable, exactly-once per message.
+    q1 = await js.subscribe("py.pushq", queue="workers")
+    q2 = await js.subscribe("py.pushq", queue="workers")
+    for i in range(4):
+        await js.publish("py.pushq", f"q{i}".encode())
+    got = []
+    deadline = asyncio.get_event_loop().time() + 5
+    while len(got) < 4 and asyncio.get_event_loop().time() < deadline:
+        for q in (q1, q2):
+            try:
+                m = await q.next_msg(timeout=0.3)
+                got.append(m.data)
+                await m.ack()
+            except Exception:
+                pass
+    assert sorted(got) == [b"q0", b"q1", b"q2", b"q3"], got
+    print("PASS  push queue group: exactly-once across 2 members")
+
     # --- cleanup ---
     await js.purge_stream("PYSTREAM")
     info = await js.stream_info("PYSTREAM")
@@ -159,7 +196,7 @@ async def main():
     print("PASS  delete_stream -> 404")
 
     await nc.close()
-    print("\nnats-py JetStream compatibility verified (14 checks)")
+    print("\nnats-py JetStream compatibility verified (17 checks)")
 
 
 asyncio.run(main())

@@ -81,7 +81,8 @@ with environment — treat these as a baseline, not a verdict.
 | TLS for routes | ⬜ Phase 2 |
 | JetStream: file-backed streams, pull consumers, replay, ack/nak | ✅ |
 | JetStream: ack_wait redelivery, NAK delay, +WPI, max_deliver, max_ack_pending | ✅ |
-| JetStream: push consumers, KV, object store, clustered (Raft) | ⬜ Phase 3 |
+| JetStream: push consumers (deliver_subject, queue groups, idle heartbeats) | ✅ |
+| JetStream: KV, object store, clustered (Raft), flow-control pacing | ⬜ Phase 3 |
 | MQTT protocol support | ⬜ Phase 3 |
 
 ## Quickstart
@@ -198,10 +199,11 @@ connection's account. JetStream v0 operates in `$G` only; JWT-based accounts
 
 ## JetStream (v0)
 
-Persistent streams and pull consumers, driven by the standard `$JS.API.*`
-surface — the official clients' JetStream APIs work unmodified (verified
-with `nats-py`: add_stream / publish+PubAck / pull_subscribe / fetch /
-ack / nak / purge / delete / ack_wait-expiry & nak-delay redelivery, see
+Persistent streams with pull **and push** consumers, driven by the standard
+`$JS.API.*` surface — the official clients' JetStream APIs work unmodified
+(verified with `nats-py`: add_stream / publish+PubAck / pull_subscribe /
+fetch / subscribe (push) / queue groups / ack / nak / purge / delete /
+ack_wait-expiry & nak-delay redelivery, see
 [`tests/compat/nats_py_jetstream.py`](tests/compat/nats_py_jetstream.py)).
 
 ```bash
@@ -215,6 +217,11 @@ await js.publish("events.a", b"hello")           # -> PubAck(stream=S, seq=1)
 psub = await js.pull_subscribe("events.>", "C")
 msgs = await psub.fetch(10, timeout=5)           # metadata + ack reply built in
 await msgs[0].ack()
+
+# Push consumer: server delivers proactively to the subscription.
+sub = await js.subscribe("events.>", durable="P")
+msg = await sub.next_msg(timeout=5)
+await msg.ack()
 ```
 
 What's in v0:
@@ -228,9 +235,14 @@ What's in v0:
   `batch`/`no_wait`/`expires`/`idle_heartbeat`, 404/408/409-EOB/100 status
   frames, V1 `$JS.ACK` reply subjects, metadata headers, ack floor
   tracking
+- **Push consumers**: proactive delivery to a `deliver_subject` (driven by
+  capture + the server timer), queue-group fan-out via `deliver_group`,
+  `idle_heartbeat` liveness frames, `MSG.NEXT` rejected with `409` (Go
+  compatible), deliver-subject validation (wildcards → 10079, reserved →
+  10112); works with `nats-py`'s `js.subscribe()` including `queue=`
 - **Redelivery**: unacked messages expire after `ack_wait` and are offered
-  again — to parked pull requests via the server timer, or on the next
-  fetch — with the real attempt count in the ack reply
+  again — to parked pull requests / push subjects via the server timer, or
+  on the next fetch — with the real attempt count in the ack reply
   (`num_delivered`); `-NAK` retries immediately (or after
   `-NAK {"delay": <ns>}`), `+WPI` extends the deadline, `max_deliver`
   caps attempts (exhausted messages are dropped and the ack floor
@@ -239,8 +251,8 @@ What's in v0:
 - PubAck on captured publishes; restart replay of streams and durables
 
 v0 limits (documented, on the roadmap): single node (no Raft replication),
-no push consumers, no `max_age`, route forwarding strips headers, and
-routed messages are not captured.
+no flow-control pacing on push consumers, no `max_age`, route forwarding
+strips headers, and routed messages are not captured.
 
 ## Monitoring
 
@@ -335,7 +347,7 @@ src/
     ├── mod.rs      $JS.API router, capture hook, ack routing, timers
     ├── store.rs    append-only CRC-32 log + in-memory store
     ├── stream.rs   stream config/state/capture/retention
-    └── consumer.rs pull consumers: fetch, ack, waiting requests
+    └── consumer.rs pull (fetch/ack/waiting) + push (proactive) consumers
 ```
 
 Design notes:
