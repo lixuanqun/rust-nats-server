@@ -68,16 +68,23 @@ impl ServerCertVerifier for NoVerifier {
     }
 }
 
+/// Per-process counter: guarantees unique cert dirs even when parallel
+/// test threads observe the same clock tick (a nanos-only suffix collided
+/// under load, mixing cert/key files between tests).
+static CERT_DIR_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn write_certs(tag: &str) -> (PathBuf, PathBuf) {
+    let n = CERT_DIR_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "rust-nats-tls-{}-{}-{}",
+        "rust-nats-tls-{}-{}-{}-{}",
         tag,
         std::process::id(),
-        nanos
+        nanos,
+        n
     ));
     std::fs::create_dir_all(&dir).unwrap();
     let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
