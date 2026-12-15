@@ -83,7 +83,8 @@ with environment — treat these as a baseline, not a verdict.
 | JetStream: ack_wait redelivery, NAK delay, +WPI, max_deliver, max_ack_pending | ✅ |
 | JetStream: push consumers (deliver_subject, queue groups, idle heartbeats) | ✅ |
 | JetStream KV: buckets, put/get/delete/purge/history/watch (nats-py verified) | ✅ |
-| JetStream: object store, clustered (Raft), flow-control pacing | ⬜ Phase 3 |
+| JetStream object store: put/get/list/delete, multi-chunk + digests | ✅ |
+| JetStream: clustered (Raft), flow-control pacing | ⬜ Phase 3 |
 | MQTT protocol support | ⬜ Phase 3 |
 
 ## Quickstart
@@ -228,14 +229,14 @@ connection's account. JetStream v0 operates in `$G` only; JWT-based accounts
 
 ## JetStream (v0)
 
-Persistent streams with pull **and push** consumers plus **KeyValue**,
-driven by the standard `$JS.API.*` surface — the official clients'
-JetStream APIs work unmodified (verified with `nats-py`: add_stream /
-publish+PubAck / pull_subscribe / fetch / subscribe (push) / queue groups /
-ack / nak / purge / delete / ack_wait-expiry & nak-delay redelivery /
-create_key_value + put/get/delete/purge/history/watch, see
-[`tests/compat/nats_py_jetstream.py`](tests/compat/nats_py_jetstream.py)
-and [`tests/compat/nats_py_kv.py`](tests/compat/nats_py_kv.py)).
+Persistent streams with pull **and push** consumers plus **KeyValue** and
+**Object Store**, driven by the standard `$JS.API.*` surface — the official
+clients' JetStream APIs work unmodified (verified with `nats-py`:
+add_stream / publish+PubAck / pull_subscribe / fetch / subscribe (push) /
+queue groups / ack / nak / purge / delete / ack_wait-expiry & nak-delay
+redelivery / create_key_value + put/get/delete/purge/history/watch /
+object put/get/list/delete with multi-chunk + SHA-256 digests, see
+[`tests/compat/`](tests/compat/)).
 
 ```bash
 cargo run -- --port 4222 -J --store-dir ./data
@@ -291,9 +292,13 @@ What's in v0:
   and `watch` via push consumers with `last_per_subject`. Reads use
   consumer-less `$JS.API.DIRECT.GET` and the JSON `STREAM.MSG.GET`
   fallback
+- **Object Store**: bucket lifecycle, chunked put/get with client-side
+  SHA-256 digest verification, `get_info`/`list` (wildcard last-by-subject
+  reads) and delete tombstones — verified with `nats-py` in
+  [`tests/compat/nats_py_objectstore.py`](tests/compat/nats_py_objectstore.py)
 
-v0 limits (documented, on the roadmap): single node (no Raft replication),
-no flow-control pacing on push consumers, and no object store.
+v0 limits (documented, on the roadmap): single node (no Raft replication)
+and no flow-control pacing on push consumers.
 
 ## Monitoring
 

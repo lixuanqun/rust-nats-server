@@ -600,7 +600,11 @@ impl Consumer {
             };
             st.consumer_seq += 1;
             let cseq = st.consumer_seq;
-            if !Self::send_delivery(server, stream, c, pull, &m, (1, cseq, available)) {
+            // Num-Pending during backfill: remaining initial messages plus
+            // everything after the cursor (matches Go's init accounting,
+            // which ObjectStore.watch relies on to detect end-of-init).
+            let pending_after = st.initial_seqs.len() as u64 + available;
+            if !Self::send_delivery(server, stream, c, pull, &m, (1, cseq, pending_after)) {
                 st.consumer_seq -= 1;
                 st.initial_seqs.push_front(seq);
                 return;

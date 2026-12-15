@@ -64,3 +64,4 @@ jobs:
           done
           python tests/compat/nats_py_jetstream.py 4222
           python tests/compat/nats_py_kv.py 4222
+          python tests/compat/nats_py_objectstore.py 4222

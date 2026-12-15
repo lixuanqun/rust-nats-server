@@ -1830,3 +1830,34 @@ async fn stream_msg_get_non_direct() {
     assert_eq!(v["error"]["err_code"], 10037);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[tokio::test]
+async fn direct_get_wildcard_last_by_subject() {
+    // ObjectStore.watch queries last_by_subj with a wildcard ("$O.b.M.>").
+    let dir = tmpdir("dwild");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.dw",
+        br#"{"name":"dw","subjects":["dw.>"],"allow_direct":true}"#,
+    )
+    .await
+    .json();
+    c.request("dw.a", b"a1").await.json();
+    c.request("dw.b", b"b1").await.json();
+    c.request("dw.a", b"a2").await.json(); // seq 3, newest overall
+
+    // Wildcard last_by_subj returns the newest matching message.
+    let f = c
+        .request("$JS.API.DIRECT.GET.dw", br#"{"last_by_subj":"dw.*"}"#)
+        .await;
+    assert_eq!(f.data(), b"a2");
+    assert_eq!(header_field(&f, "Nats-Sequence").as_deref(), Some("3"));
+
+    // Exact subject still returns that subject's newest.
+    let f = c
+        .request("$JS.API.DIRECT.GET.dw", br#"{"last_by_subj":"dw.b"}"#)
+        .await;
+    assert_eq!(f.data(), b"b1");
+    std::fs::remove_dir_all(&dir).ok();
+}

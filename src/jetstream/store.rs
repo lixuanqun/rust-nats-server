@@ -17,6 +17,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
+use crate::sublist::subject_matches;
+
 /// CRC-32 (IEEE, reflected) — same polynomial as gzip/zip.
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
@@ -71,7 +73,9 @@ pub trait MsgStore: Send {
     /// Soft-delete the oldest live message for one exact subject
     /// (max_msgs_per_subject retention). True when one was removed.
     fn drop_oldest_for_subject(&mut self, subject: &str) -> bool;
-    /// Newest live message for one exact subject (DIRECT.GET last_by_subj).
+    /// Newest live message matching the subject filter — exact subjects
+    /// and wildcards (`*`/`>`), mirroring Go's LoadLastMsg used by
+    /// DIRECT.GET / STREAM.MSG.GET and ObjectStore.watch.
     fn last_for_subject(&mut self, subject: &str) -> Option<StoredMsg>;
     /// Remove everything (STREAM.PURGE); sequences keep advancing.
     fn purge(&mut self) -> std::io::Result<()>;
@@ -193,7 +197,7 @@ impl MsgStore for MemStore {
         self.msgs
             .iter()
             .rev()
-            .find(|m| m.subject == subject)
+            .find(|m| subject_matches(subject, &m.subject))
             .cloned()
     }
 
@@ -530,9 +534,32 @@ impl MsgStore for FileStore {
     }
 
     fn last_for_subject(&mut self, subject: &str) -> Option<StoredMsg> {
-        self.prune_subject_front(subject);
-        let seq = self.subject_seqs.get(subject).and_then(|q| q.back())?;
-        self.get(*seq)
+        if !subject.contains('*') && !subject.contains('>') {
+            self.prune_subject_front(subject);
+            let seq = self.subject_seqs.get(subject).and_then(|q| q.back())?;
+            return self.get(*seq);
+        }
+        // Wildcard filter: newest across every matching subject queue.
+        let keys: Vec<String> = self
+            .subject_seqs
+            .keys()
+            .filter(|s| subject_matches(subject, s))
+            .cloned()
+            .collect();
+        let mut best: Option<u64> = None;
+        for k in keys {
+            self.prune_subject_front(&k);
+            if let Some(seq) = self.subject_seqs.get(&k).and_then(|q| q.back()).copied() {
+                let better = match best {
+                    None => true,
+                    Some(b) => seq > b,
+                };
+                if better {
+                    best = Some(seq);
+                }
+            }
+        }
+        self.get(best?)
     }
 
     fn purge(&mut self) -> std::io::Result<()> {
