@@ -3,13 +3,17 @@
 //!
 //! v0 scope: pull-based consumers only (push consumers rejected), explicit
 //! or none ack policy, deliver policies all/last/new/by_start_sequence.
-//! Redelivery timers (ack_wait expiry) are not implemented — a NAK
-//! rewinds the position for immediate redelivery on the next fetch.
+//! Redelivery: in-flight messages expire after `ack_wait` and are offered
+//! again (to parked pull requests via the timer, or on the next fetch);
+//! `-NAK` makes a message immediately eligible (optionally postponed by
+//! `-NAK {"delay": <ns>}`), `+WPI` extends the deadline, and attempts are
+//! capped by `max_deliver` (exceeded messages are dropped, floor advances).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::jetstream::store::StoredMsg;
 use crate::jetstream::stream::{JsError, Stream};
 use crate::jetstream::{now_ns, rfc3339_nanos};
 use crate::opts::GLOBAL_ACCOUNT;
@@ -38,9 +42,22 @@ pub struct CState {
     pub consumer_seq: u64,
     /// Stream-sequence ack floor.
     pub ack_floor: u64,
-    /// stream_seq -> delivery count, awaiting ack.
-    pub pending: HashMap<u64, u64>,
+    /// stream_seq -> in-flight delivery state, awaiting ack.
+    pub pending: HashMap<u64, Pending>,
+    /// Stream sequence of the most recent delivery (incl. redeliveries);
+    /// reported as ConsumerInfo "delivered".
+    pub delivered_sseq: u64,
     pub waiting: VecDeque<Pull>,
+}
+
+/// In-flight state for a single delivered message awaiting its ack.
+#[derive(Debug, Clone, Copy)]
+pub struct Pending {
+    /// Delivery attempt count (1 on first delivery).
+    pub ndeliv: u64,
+    /// Unix ns at/after which the message is eligible for redelivery
+    /// (delivery time + ack_wait; a NAK resets it to now + delay).
+    pub due_ns: u64,
 }
 
 pub struct Consumer {
@@ -52,9 +69,36 @@ pub struct Consumer {
     pub config: serde_json::Value,
     pub filter: Option<String>,
     pub ack_none: bool,
+    /// Acknowledgement window: an in-flight message not acked within this
+    /// many ns becomes eligible for redelivery.
+    pub ack_wait_ns: u64,
+    /// Delivery-attempt cap; None = unlimited (config max_deliver <= 0).
+    pub max_deliver: Option<u64>,
+    /// Maximum simultaneous unacked (in-flight) messages.
+    pub max_ack_pending: usize,
     pub state: Mutex<CState>,
     /// `<stream dir>/consumers/<name>` for durables; None for ephemerals.
     pub dir: Option<PathBuf>,
+}
+
+/// Resolve the redelivery knobs from a canonicalized consumer config.
+fn config_knobs(config: &serde_json::Value) -> (u64, Option<u64>, usize) {
+    let ack_wait_ns = config
+        .get("ack_wait")
+        .and_then(|v| v.as_u64())
+        .filter(|n| *n > 0)
+        .unwrap_or(30_000_000_000);
+    let max_deliver = config
+        .get("max_deliver")
+        .and_then(|v| v.as_i64())
+        .filter(|n| *n > 0)
+        .map(|n| n as u64);
+    let max_ack_pending = config
+        .get("max_ack_pending")
+        .and_then(|v| v.as_u64())
+        .filter(|n| *n > 0)
+        .unwrap_or(1000) as usize;
+    (ack_wait_ns, max_deliver, max_ack_pending)
 }
 
 /// Default lingering-request lifetime when MSG.NEXT carries no expires.
@@ -209,6 +253,7 @@ impl Consumer {
             (Some(d), true) => Some(d.join("consumers").join(&name)),
             _ => None,
         };
+        let (ack_wait_ns, max_deliver, max_ack_pending) = config_knobs(&config);
         let c = Arc::new(Consumer {
             stream_name: stream.name.clone(),
             name,
@@ -217,11 +262,15 @@ impl Consumer {
             config,
             filter,
             ack_none: ack_policy == "none",
+            ack_wait_ns,
+            max_deliver,
+            max_ack_pending,
             state: Mutex::new(CState {
                 next_seq,
                 consumer_seq: 0,
                 ack_floor: next_seq.saturating_sub(1),
                 pending: HashMap::new(),
+                delivered_sseq: next_seq.saturating_sub(1),
                 waiting: VecDeque::new(),
             }),
             dir,
@@ -247,6 +296,7 @@ impl Consumer {
             .and_then(|v| v.as_str())
             .unwrap_or("explicit")
             == "none";
+        let (ack_wait_ns, max_deliver, max_ack_pending) = config_knobs(&config);
         let st = meta.get("state").cloned().unwrap_or(serde_json::json!({}));
         let next_seq = st.get("next_seq").and_then(|v| v.as_u64()).unwrap_or(1);
         let consumer_seq = st.get("consumer_seq").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -254,6 +304,30 @@ impl Consumer {
             .get("ack_floor")
             .and_then(|v| v.as_u64())
             .unwrap_or(next_seq.saturating_sub(1));
+        let delivered_sseq = st
+            .get("delivered_sseq")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(next_seq.saturating_sub(1));
+        // Restore in-flight deliveries: {"<sseq>": [ndeliv, due_ns], ...}.
+        // Entries whose deadline passed while the server was down become
+        // eligible for redelivery immediately, like the Go server.
+        let mut pending = HashMap::new();
+        if let Some(obj) = st.get("pending").and_then(|v| v.as_object()) {
+            for (k, v) in obj {
+                let (Ok(sseq), Some(arr)) = (k.parse::<u64>(), v.as_array()) else {
+                    continue;
+                };
+                if arr.len() == 2 {
+                    pending.insert(
+                        sseq,
+                        Pending {
+                            ndeliv: arr[0].as_u64().unwrap_or(1).max(1),
+                            due_ns: arr[1].as_u64().unwrap_or(0),
+                        },
+                    );
+                }
+            }
+        }
         let _ = stream;
         Ok(Arc::new(Consumer {
             stream_name: stream.name.clone(),
@@ -263,11 +337,15 @@ impl Consumer {
             config,
             filter,
             ack_none,
+            ack_wait_ns,
+            max_deliver,
+            max_ack_pending,
             state: Mutex::new(CState {
                 next_seq,
                 consumer_seq,
                 ack_floor,
-                pending: HashMap::new(),
+                pending,
+                delivered_sseq,
                 waiting: VecDeque::new(),
             }),
             dir: Some(dir.to_path_buf()),
@@ -277,6 +355,11 @@ impl Consumer {
     fn persist(&self, st: &CState) {
         if let Some(dir) = &self.dir {
             let _ = std::fs::create_dir_all(dir);
+            let pending: serde_json::Map<String, serde_json::Value> = st
+                .pending
+                .iter()
+                .map(|(k, p)| (k.to_string(), serde_json::json!([p.ndeliv, p.due_ns])))
+                .collect();
             let meta = serde_json::json!({
                 "config": self.config,
                 "created_ns": self.created_ns,
@@ -284,6 +367,8 @@ impl Consumer {
                     "next_seq": st.next_seq,
                     "consumer_seq": st.consumer_seq,
                     "ack_floor": st.ack_floor,
+                    "delivered_sseq": st.delivered_sseq,
+                    "pending": pending,
                 }
             });
             if let Ok(bytes) = serde_json::to_vec(&meta) {
@@ -346,8 +431,9 @@ impl Consumer {
         st.waiting.push_back(pull);
     }
 
-    /// Deliver available messages into a pull request. Caller holds the
-    /// state lock. Lock order: consumer state -> stream store -> server.
+    /// Deliver messages into a pull request: expired redeliveries first
+    /// (in stream order), then new messages. Caller holds the state lock.
+    /// Lock order: consumer state -> stream store -> server.
     fn fulfill(server: &Server, stream: &Stream, st: &mut CState, pull: &mut Pull, c: &Consumer) {
         // Approximate pending count for the Nats-Num-Pending header.
         let mut available = {
@@ -362,7 +448,64 @@ impl Consumer {
                 })
                 .unwrap_or(0)
         };
+
+        // Phase 1: redeliver in-flight messages whose ack deadline passed
+        // (ack_wait expiry or NAK), oldest sequence first.
+        let now = now_ns();
+        let mut due: Vec<u64> = st
+            .pending
+            .iter()
+            .filter(|(_, p)| now >= p.due_ns)
+            .map(|(seq, _)| *seq)
+            .collect();
+        due.sort_unstable();
+        for seq in due {
+            if pull.remaining == 0 {
+                break;
+            }
+            let Some(p) = st.pending.get(&seq).copied() else {
+                continue;
+            };
+            // Attempt budget exhausted: drop the message and let the ack
+            // floor move past it (Go sends a max-deliver-exceeded advisory;
+            // v0 drops silently).
+            if c.max_deliver.is_some_and(|max| p.ndeliv >= max) {
+                st.pending.remove(&seq);
+                Self::advance_floor(st);
+                continue;
+            }
+            let Some(m) = stream.store.lock().unwrap().get(seq) else {
+                // Purged from the stream while in flight: forget it.
+                st.pending.remove(&seq);
+                Self::advance_floor(st);
+                continue;
+            };
+            let ndeliv = p.ndeliv + 1;
+            st.consumer_seq += 1;
+            let cseq = st.consumer_seq;
+            if !Self::send_delivery(server, stream, c, pull, &m, (ndeliv, cseq, available)) {
+                // Inbox is gone (client disconnected): rewind and abandon;
+                // the stale due entry stays pending for the next pull.
+                st.consumer_seq -= 1;
+                return;
+            }
+            st.pending.insert(
+                seq,
+                Pending {
+                    ndeliv,
+                    due_ns: now + c.ack_wait_ns,
+                },
+            );
+            st.delivered_sseq = seq;
+            pull.remaining -= 1;
+            pull.delivered_any = true;
+        }
+
+        // Phase 2: new messages from the stream.
         while pull.remaining > 0 {
+            if st.pending.len() >= c.max_ack_pending {
+                break;
+            }
             let m = { stream.store.lock().unwrap().next_from(st.next_seq) };
             let Some(m) = m else { break };
             let matches = c
@@ -377,38 +520,66 @@ impl Consumer {
             st.consumer_seq += 1;
             let cseq = st.consumer_seq;
             available = available.saturating_sub(1);
-            // V1 ack reply: $JS.ACK.<stream>.<consumer>.<ndeliv>.<sseq>.<cseq>.<ts>.<pending>
-            let ack_reply = format!(
-                "$JS.ACK.{}.{}.1.{}.{}.{}.{}",
-                stream.name, c.name, m.seq, cseq, m.ts_ns, available
-            );
-            let hdrs = format!(
-                "NATS/1.0\r\nNats-Stream: {}\r\nNats-Sequence: {}\r\nNats-Time-Stamp: {}\r\nNats-Num-Pending: {}\r\nNats-Last-Consumer: {}\r\nNats-Last-Stream: {}\r\n\r\n",
-                stream.name,
-                cseq,
-                rfc3339_nanos(m.ts_ns),
-                available,
-                cseq,
-                m.seq
-            );
-            let delivered = server.deliver_internal(
-                GLOBAL_ACCOUNT,
-                &pull.deliver,
-                Some(&ack_reply),
-                Some(hdrs.as_bytes()),
-                &m.body,
-            );
-            if delivered == 0 {
+            if !Self::send_delivery(server, stream, c, pull, &m, (1, cseq, available)) {
                 // Inbox is gone (client disconnected): rewind and abandon.
                 st.consumer_seq -= 1;
                 return;
             }
             if !c.ack_none {
-                st.pending.insert(m.seq, 1);
+                st.pending.insert(
+                    m.seq,
+                    Pending {
+                        ndeliv: 1,
+                        due_ns: now + c.ack_wait_ns,
+                    },
+                );
             }
+            st.delivered_sseq = m.seq;
             st.next_seq = m.seq + 1;
             pull.remaining -= 1;
             pull.delivered_any = true;
+        }
+    }
+
+    /// Send one (re)delivery to the pull's inbox. `meta` carries
+    /// (ndeliv, consumer_seq, num_pending). Returns false when the inbox
+    /// is gone (client disconnected).
+    fn send_delivery(
+        server: &Server,
+        stream: &Stream,
+        c: &Consumer,
+        pull: &Pull,
+        m: &StoredMsg,
+        meta: (u64, u64, u64),
+    ) -> bool {
+        let (ndeliv, cseq, available) = meta;
+        // V1 ack reply: $JS.ACK.<stream>.<consumer>.<ndeliv>.<sseq>.<cseq>.<ts>.<pending>
+        let ack_reply = format!(
+            "$JS.ACK.{}.{}.{}.{}.{}.{}.{}",
+            stream.name, c.name, ndeliv, m.seq, cseq, m.ts_ns, available
+        );
+        let hdrs = format!(
+            "NATS/1.0\r\nNats-Stream: {}\r\nNats-Sequence: {}\r\nNats-Time-Stamp: {}\r\nNats-Num-Pending: {}\r\nNats-Last-Consumer: {}\r\nNats-Last-Stream: {}\r\n\r\n",
+            stream.name,
+            cseq,
+            rfc3339_nanos(m.ts_ns),
+            available,
+            cseq,
+            m.seq
+        );
+        server.deliver_internal(
+            GLOBAL_ACCOUNT,
+            &pull.deliver,
+            Some(&ack_reply),
+            Some(hdrs.as_bytes()),
+            &m.body,
+        ) > 0
+    }
+
+    /// Advance the ack floor past contiguous non-pending sequences.
+    fn advance_floor(st: &mut CState) {
+        while st.ack_floor + 1 < st.next_seq && !st.pending.contains_key(&(st.ack_floor + 1)) {
+            st.ack_floor += 1;
         }
     }
 
@@ -432,63 +603,114 @@ impl Consumer {
     }
 
     /// Process an ack/nak published to the message's $JS.ACK reply subject.
+    ///
+    /// - empty / `+ACK` / `+TERM`: settle the message, advance the floor.
+    /// - `-NAK` (optionally `-NAK {"delay": <ns>}`): make the message
+    ///   eligible for redelivery immediately (or after the delay), unless
+    ///   the attempt budget (`max_deliver`) is exhausted — then drop it.
+    /// - `+WPI`: work-in-progress, extends the ack deadline by ack_wait.
     pub fn process_ack(&self, server: &Server, stream: &Stream, sseq: u64, payload: &[u8]) {
         if self.ack_none {
             return;
         }
-        let is_nak = payload.starts_with(b"-NAK");
-        let is_ack = payload.is_empty()
-            || payload.starts_with(b"+ACK")
-            || payload.starts_with(b"ACK")
-            || payload.starts_with(b"+TERM");
-        if !is_nak && !is_ack {
-            return; // +WPI and unknown payloads: no state change in v0
-        }
+        let now = now_ns();
         let redeliver = {
             let mut st = self.state.lock().unwrap();
-            if st.pending.remove(&sseq).is_none() {
-                return; // duplicate or unknown ack
-            }
-            if is_nak {
-                st.next_seq = st.next_seq.min(sseq);
-            } else {
-                while st.ack_floor + 1 < st.next_seq
-                    && !st.pending.contains_key(&(st.ack_floor + 1))
-                {
-                    st.ack_floor += 1;
+            if payload.starts_with(b"-NAK") {
+                // Optional delay: `-NAK {"delay": <ns>}` postpones the retry.
+                let delay_ns = payload
+                    .get(4..)
+                    .and_then(|rest| serde_json::from_slice::<serde_json::Value>(rest).ok())
+                    .and_then(|v| v.get("delay").and_then(|d| d.as_u64()))
+                    .unwrap_or(0);
+                let Some(p) = st.pending.get_mut(&sseq) else {
+                    return; // duplicate or unknown nak
+                };
+                if self.max_deliver.is_some_and(|max| p.ndeliv >= max) {
+                    // Last attempt already made: drop and advance the floor.
+                    st.pending.remove(&sseq);
+                    Self::advance_floor(&mut st);
+                    self.persist(&st);
+                    false
+                } else {
+                    p.due_ns = now + delay_ns;
+                    self.persist(&st);
+                    true
                 }
+            } else if payload.starts_with(b"+WPI") {
+                if let Some(p) = st.pending.get_mut(&sseq) {
+                    p.due_ns = now + self.ack_wait_ns;
+                    self.persist(&st);
+                }
+                false
+            } else {
+                let is_ack = payload.is_empty()
+                    || payload.starts_with(b"+ACK")
+                    || payload.starts_with(b"ACK")
+                    || payload.starts_with(b"+TERM");
+                if !is_ack {
+                    return; // unknown payload: no state change
+                }
+                if st.pending.remove(&sseq).is_none() {
+                    return; // duplicate or unknown ack
+                }
+                Self::advance_floor(&mut st);
+                self.persist(&st);
+                false
             }
-            self.persist(&st);
-            is_nak
         };
         if redeliver {
             self.fulfill_waiting(server, stream);
         }
     }
 
-    /// Timer hook: expire stale pull requests (408) and send heartbeats (100).
-    pub fn tick(&self, server: &Server, now: u64) {
-        let mut st = self.state.lock().unwrap();
-        if st.waiting.is_empty() {
-            return;
-        }
-        let mut keep = VecDeque::new();
-        for mut pull in st.waiting.drain(..) {
-            if let (Some(hb), Some(due)) = (pull.hb_ns, pull.next_hb_ns) {
-                if now >= due {
-                    send_status(server, &pull.deliver, 100, "Idle Heartbeat", None);
-                    pull.next_hb_ns = Some(now + hb);
+    /// Timer hook: drop in-flight messages whose attempt budget is spent,
+    /// redeliver expired ones to parked pulls, expire stale pull requests
+    /// (408) and send idle heartbeats (100).
+    pub fn tick(&self, server: &Server, stream: &Stream, now: u64) {
+        {
+            let mut st = self.state.lock().unwrap();
+            // Drop exhausted messages even when no pull is waiting, so the
+            // ack floor keeps advancing and ConsumerInfo stays accurate.
+            if let Some(max) = self.max_deliver {
+                let before = st.pending.len();
+                st.pending
+                    .retain(|_, p| !(now >= p.due_ns && p.ndeliv >= max));
+                if st.pending.len() != before {
+                    Self::advance_floor(&mut st);
+                    self.persist(&st);
                 }
             }
-            if let Some(dl) = pull.deadline_ns {
-                if now >= dl {
-                    send_status(server, &pull.deliver, 408, "Request Timeout", None);
-                    continue; // drop the request
-                }
+            if st.waiting.is_empty() {
+                return;
             }
-            keep.push_back(pull);
+            let mut keep = VecDeque::new();
+            for mut pull in st.waiting.drain(..) {
+                if let (Some(hb), Some(due)) = (pull.hb_ns, pull.next_hb_ns) {
+                    if now >= due {
+                        send_status(server, &pull.deliver, 100, "Idle Heartbeat", None);
+                        pull.next_hb_ns = Some(now + hb);
+                    }
+                }
+                if let Some(dl) = pull.deadline_ns {
+                    if now >= dl {
+                        send_status(server, &pull.deliver, 408, "Request Timeout", None);
+                        continue; // drop the request
+                    }
+                }
+                keep.push_back(pull);
+            }
+            st.waiting = keep;
         }
-        st.waiting = keep;
+        // Expired in-flight messages: offer them to parked pull requests.
+        // (Fetches redeliver them on demand via fulfill phase 1 regardless.)
+        let has_due = {
+            let st = self.state.lock().unwrap();
+            !st.waiting.is_empty() && st.pending.values().any(|p| now >= p.due_ns)
+        };
+        if has_due {
+            self.fulfill_waiting(server, stream);
+        }
     }
 
     pub fn info_json(&self, stream: &Stream) -> serde_json::Value {
@@ -505,6 +727,7 @@ impl Consumer {
                 })
                 .unwrap_or(0)
         };
+        let num_redelivered = st.pending.values().filter(|p| p.ndeliv > 1).count();
         serde_json::json!({
             "type": "io.nats.jetstream.api.v1.consumer_info_response",
             "stream_name": self.stream_name,
@@ -513,14 +736,14 @@ impl Consumer {
             "config": self.config,
             "delivered": {
                 "consumer_seq": st.consumer_seq,
-                "stream_seq": st.next_seq.saturating_sub(1),
+                "stream_seq": st.delivered_sseq,
             },
             "ack_floor": {
                 "consumer_seq": st.consumer_seq.saturating_sub(st.pending.len() as u64),
                 "stream_seq": st.ack_floor,
             },
             "num_ack_pending": st.pending.len(),
-            "num_redelivered": 0,
+            "num_redelivered": num_redelivered,
             "num_waiting": st.waiting.len(),
             "num_pending": available,
             "ts": rfc3339_nanos(now_ns()),

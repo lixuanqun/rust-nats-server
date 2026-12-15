@@ -10,6 +10,7 @@ import asyncio
 import sys
 
 import nats
+from nats.js import api
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 4222
 
@@ -88,12 +89,60 @@ async def main():
     # --- nak + redelivery ---
     await js.publish("py.nak", b"m5")
     msgs = await psub.fetch(1, timeout=5)
+    assert msgs[0].metadata.num_delivered == 1, msgs[0].metadata
     await msgs[0].nak()
     msgs = await psub.fetch(1, timeout=5)
     assert msgs[0].data == b"m5", msgs
-    assert msgs[0].metadata.num_delivered >= 2 or True  # deliver count is best-effort in v0
+    assert msgs[0].metadata.num_delivered == 2, msgs[0].metadata
     await msgs[0].ack()
-    print("PASS  nak -> redelivery -> ack")
+    print("PASS  nak -> redelivery num_delivered=2 -> ack")
+
+    # --- ack_wait expiry / nak(delay) / max_deliver on a dedicated stream ---
+    try:
+        await js.delete_stream("AWSTREAM")
+    except Exception:
+        pass
+    await js.add_stream(name="AWSTREAM", subjects=["aw.>"])
+    await js.add_consumer(
+        "AWSTREAM",
+        api.ConsumerConfig(
+            durable_name="awcons",
+            ack_policy=api.AckPolicy.EXPLICIT,
+            ack_wait=0.5,  # seconds on the client, ns on the wire
+            max_deliver=3,
+            filter_subject="aw.>",
+        ),
+    )
+    cinfo = await js.consumer_info("AWSTREAM", "awcons")
+    assert cinfo.config.ack_wait == 0.5, cinfo.config.ack_wait
+    assert cinfo.config.max_deliver == 3, cinfo.config.max_deliver
+    print("PASS  consumer create with ack_wait/max_deliver (ns<->s roundtrip)")
+
+    awsub = await js.pull_subscribe("aw.>", "awcons", stream="AWSTREAM")
+    await js.publish("aw.a", b"redeliver-me")
+    msgs = await awsub.fetch(1, timeout=5)
+    assert msgs[0].data == b"redeliver-me"
+    assert msgs[0].metadata.num_delivered == 1, msgs[0].metadata
+
+    # No ack: after ack_wait (500ms) the message must be offered again.
+    await asyncio.sleep(0.75)
+    msgs = await awsub.fetch(1, timeout=5)
+    assert msgs[0].data == b"redeliver-me"
+    assert msgs[0].metadata.num_delivered == 2, msgs[0].metadata
+    print("PASS  ack_wait expiry -> redelivery num_delivered=2")
+
+    # NAK with a 400ms delay: not immediately, but after the delay.
+    await msgs[0].nak(delay=0.4)
+    await asyncio.sleep(0.55)
+    msgs = await awsub.fetch(1, timeout=5)
+    assert msgs[0].data == b"redeliver-me"
+    assert msgs[0].metadata.num_delivered == 3, msgs[0].metadata
+    await msgs[0].ack()
+    cinfo = await js.consumer_info("AWSTREAM", "awcons")
+    assert cinfo.num_ack_pending == 0, cinfo
+    assert cinfo.ack_floor.stream_seq == 1, cinfo.ack_floor
+    print("PASS  nak(delay=0.4) -> redelivery num_delivered=3 -> ack")
+    await js.delete_stream("AWSTREAM")
 
     # --- cleanup ---
     await js.purge_stream("PYSTREAM")
@@ -110,7 +159,7 @@ async def main():
     print("PASS  delete_stream -> 404")
 
     await nc.close()
-    print("\nnats-py JetStream compatibility verified (11 checks)")
+    print("\nnats-py JetStream compatibility verified (14 checks)")
 
 
 asyncio.run(main())

@@ -510,6 +510,7 @@ async fn nak_redelivers() {
     .await;
     let f2 = c.next_frame().await;
     assert_eq!(f2.data(), b"redeliver-me");
+    assert_eq!(ack_meta(f2.reply().unwrap()).0, 2, "NAK -> ndeliv=2");
     // This time ack it.
     c.send_pub(f2.reply().unwrap(), None, b"").await;
     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -562,5 +563,314 @@ async fn persistence_across_restart() {
         .json();
     assert_eq!(v["num_pending"], 2);
 
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Parse a V1 ack reply:
+/// `$JS.ACK.<stream>.<consumer>.<ndeliv>.<sseq>.<cseq>.<ts>.<pending>`
+fn ack_meta(reply: &str) -> (u64, u64, u64) {
+    let t: Vec<&str> = reply.split('.').collect();
+    assert_eq!(&t[0..2], &["$JS", "ACK"], "not an ack reply: {}", reply);
+    (
+        t[4].parse().unwrap(),
+        t[5].parse().unwrap(),
+        t[6].parse().unwrap(),
+    )
+}
+
+#[tokio::test]
+async fn ack_wait_redelivers_expired() {
+    let dir = tmpdir("aw");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.s7",
+        br#"{"name":"s7","subjects":["js7.>"]}"#,
+    )
+    .await
+    .json();
+    c.request("js7.a", b"tick-tock").await.json();
+    // 400ms ack window.
+    c.request(
+        "$JS.API.CONSUMER.DURABLE.CREATE.s7.c1",
+        br#"{"stream_name":"s7","config":{"durable_name":"c1","ack_wait":400000000}}"#,
+    )
+    .await
+    .json();
+
+    c.send("SUB _INBOX.a 1\r\n").await;
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.s7.c1",
+        Some("_INBOX.a"),
+        br#"{"batch":1,"no_wait":true}"#,
+    )
+    .await;
+    let f1 = c.next_frame().await;
+    assert_eq!(f1.data(), b"tick-tock");
+    assert_eq!(ack_meta(f1.reply().unwrap()), (1, 1, 1));
+
+    // Before the deadline: nothing eligible.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.s7.c1",
+        Some("_INBOX.a"),
+        br#"{"batch":1,"no_wait":true}"#,
+    )
+    .await;
+    let f = c.next_frame().await;
+    assert_eq!(f.status(), Some(404), "must not redeliver before ack_wait");
+
+    // After the deadline: same message, second attempt, new consumer seq.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.s7.c1",
+        Some("_INBOX.a"),
+        br#"{"batch":1,"no_wait":true}"#,
+    )
+    .await;
+    let f2 = c.next_frame().await;
+    assert_eq!(f2.data(), b"tick-tock");
+    assert_eq!(
+        ack_meta(f2.reply().unwrap()),
+        (2, 1, 2),
+        "redelivery must carry ndeliv=2 and a fresh consumer seq"
+    );
+
+    // ConsumerInfo reflects the in-flight redelivery.
+    let v = c.request("$JS.API.CONSUMER.INFO.s7.c1", b"").await.json();
+    assert_eq!(v["num_ack_pending"], 1);
+    assert_eq!(v["num_redelivered"], 1);
+    assert_eq!(v["delivered"]["stream_seq"], 1);
+
+    // Ack the redelivery: floor advances, nothing pending.
+    c.send_pub(f2.reply().unwrap(), None, b"").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let v = c.request("$JS.API.CONSUMER.INFO.s7.c1", b"").await.json();
+    assert_eq!(v["num_ack_pending"], 0);
+    assert_eq!(v["ack_floor"]["stream_seq"], 1);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn nak_with_delay_postpones_redelivery() {
+    let dir = tmpdir("nakd");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.s8",
+        br#"{"name":"s8","subjects":["js8.>"]}"#,
+    )
+    .await
+    .json();
+    c.request("js8.a", b"later").await.json();
+    c.request(
+        "$JS.API.CONSUMER.DURABLE.CREATE.s8.c1",
+        br#"{"stream_name":"s8","config":{"durable_name":"c1"}}"#,
+    )
+    .await
+    .json();
+
+    c.send("SUB _INBOX.d 1\r\n").await;
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.s8.c1",
+        Some("_INBOX.d"),
+        br#"{"batch":1,"no_wait":true}"#,
+    )
+    .await;
+    let f1 = c.next_frame().await;
+    // NAK with a 400ms delay (default ack_wait is 30s, so only the delay
+    // drives the redelivery timing here).
+    c.send_pub(f1.reply().unwrap(), None, br#"-NAK {"delay": 400000000}"#)
+        .await;
+
+    // Immediately: not eligible yet.
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.s8.c1",
+        Some("_INBOX.d"),
+        br#"{"batch":1,"no_wait":true}"#,
+    )
+    .await;
+    let f = c.next_frame().await;
+    assert_eq!(
+        f.status(),
+        Some(404),
+        "delayed NAK must not redeliver at once"
+    );
+
+    // After the delay: redelivered with ndeliv=2.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.s8.c1",
+        Some("_INBOX.d"),
+        br#"{"batch":1,"no_wait":true}"#,
+    )
+    .await;
+    let f2 = c.next_frame().await;
+    assert_eq!(f2.data(), b"later");
+    assert_eq!(ack_meta(f2.reply().unwrap()).0, 2);
+    c.send_pub(f2.reply().unwrap(), None, b"").await;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn max_deliver_caps_redelivery() {
+    let dir = tmpdir("maxd");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.s9",
+        br#"{"name":"s9","subjects":["js9.>"]}"#,
+    )
+    .await
+    .json();
+    c.request("js9.a", b"two-tries").await.json();
+    c.request(
+        "$JS.API.CONSUMER.DURABLE.CREATE.s9.c1",
+        br#"{"stream_name":"s9","config":{"durable_name":"c1","max_deliver":2,"ack_wait":300000000}}"#,
+    )
+    .await
+    .json();
+
+    c.send("SUB _INBOX.m 1\r\n").await;
+    // Attempt 1.
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.s9.c1",
+        Some("_INBOX.m"),
+        br#"{"batch":1,"no_wait":true}"#,
+    )
+    .await;
+    let f1 = c.next_frame().await;
+    assert_eq!(ack_meta(f1.reply().unwrap()).0, 1);
+    // Attempt 2 after the ack window expires.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.s9.c1",
+        Some("_INBOX.m"),
+        br#"{"batch":1,"no_wait":true}"#,
+    )
+    .await;
+    let f2 = c.next_frame().await;
+    assert_eq!(f2.data(), b"two-tries");
+    assert_eq!(ack_meta(f2.reply().unwrap()).0, 2);
+    // Budget spent: after another expiry the message is dropped.
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.s9.c1",
+        Some("_INBOX.m"),
+        br#"{"batch":1,"no_wait":true}"#,
+    )
+    .await;
+    let f = c.next_frame().await;
+    assert_eq!(f.status(), Some(404), "no delivery beyond max_deliver");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let v = c.request("$JS.API.CONSUMER.INFO.s9.c1", b"").await.json();
+    assert_eq!(v["num_ack_pending"], 0);
+    assert_eq!(
+        v["ack_floor"]["stream_seq"], 1,
+        "floor must advance past the dropped message"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn wpi_extends_ack_deadline() {
+    let dir = tmpdir("wpi");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.s10",
+        br#"{"name":"s10","subjects":["js10.>"]}"#,
+    )
+    .await
+    .json();
+    c.request("js10.a", b"working").await.json();
+    c.request(
+        "$JS.API.CONSUMER.DURABLE.CREATE.s10.c1",
+        br#"{"stream_name":"s10","config":{"durable_name":"c1","ack_wait":600000000}}"#,
+    )
+    .await
+    .json();
+
+    c.send("SUB _INBOX.p 1\r\n").await;
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.s10.c1",
+        Some("_INBOX.p"),
+        br#"{"batch":1,"no_wait":true}"#,
+    )
+    .await;
+    let f1 = c.next_frame().await;
+    // At T+400ms (before the 600ms deadline) signal work-in-progress.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    c.send_pub(f1.reply().unwrap(), None, b"+WPI").await;
+    // T+800ms: the original deadline passed, but WPI moved it to ~T+1000ms.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.s10.c1",
+        Some("_INBOX.p"),
+        br#"{"batch":1,"no_wait":true}"#,
+    )
+    .await;
+    let f = c.next_frame().await;
+    assert_eq!(f.status(), Some(404), "+WPI must extend the ack deadline");
+    // Past the extended deadline: redelivered with ndeliv=2.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.s10.c1",
+        Some("_INBOX.p"),
+        br#"{"batch":1,"no_wait":true}"#,
+    )
+    .await;
+    let f2 = c.next_frame().await;
+    assert_eq!(f2.data(), b"working");
+    assert_eq!(ack_meta(f2.reply().unwrap()).0, 2);
+    c.send_pub(f2.reply().unwrap(), None, b"").await;
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn waiting_pull_receives_redelivery() {
+    let dir = tmpdir("waitred");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.s11",
+        br#"{"name":"s11","subjects":["js11.>"]}"#,
+    )
+    .await
+    .json();
+    c.request("js11.a", b"parked").await.json();
+    c.request(
+        "$JS.API.CONSUMER.DURABLE.CREATE.s11.c1",
+        br#"{"stream_name":"s11","config":{"durable_name":"c1","ack_wait":300000000}}"#,
+    )
+    .await
+    .json();
+
+    c.send("SUB _INBOX.r 1\r\n").await;
+    // Deliver once (attempt 1), never ack.
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.s11.c1",
+        Some("_INBOX.r"),
+        br#"{"batch":1,"no_wait":true}"#,
+    )
+    .await;
+    let f1 = c.next_frame().await;
+    assert_eq!(ack_meta(f1.reply().unwrap()).0, 1);
+    // Park a 5s pull; the server timer must push the expired message in.
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.s11.c1",
+        Some("_INBOX.r"),
+        br#"{"batch":1,"expires":5000000000}"#,
+    )
+    .await;
+    let t0 = std::time::Instant::now();
+    let f2 = c.next_frame().await;
+    assert_eq!(f2.data(), b"parked");
+    assert_eq!(ack_meta(f2.reply().unwrap()).0, 2);
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "timer redelivery was not prompt"
+    );
+    c.send_pub(f2.reply().unwrap(), None, b"").await;
     std::fs::remove_dir_all(&dir).ok();
 }

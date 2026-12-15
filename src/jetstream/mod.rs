@@ -7,8 +7,11 @@
 //! - Retention "limits" with max_msgs/max_bytes eviction; workqueue and
 //!   interest retention rejected; max_age not enforced yet.
 //! - Capture is local-publish only (messages arriving via routes are not
-//!   captured), and no redelivery timers (ack_wait) — NAK redelivers on
-//!   the next fetch.
+//!   captured).
+//!
+//! Redelivery is fully implemented: ack_wait expiry, NAK (with optional
+//! delay), +WPI deadline extension, max_deliver attempt caps, and
+//! max_ack_pending flow control.
 //!
 //! The API surface mirrors the Go server's JSON shapes closely enough for
 //! official clients (verified with nats-py): stream CRUD, consumer CRUD,
@@ -651,8 +654,8 @@ impl JetStream {
         }
     }
 
-    /// Called from the server timer: expire stale pull requests and send
-    /// idle heartbeats.
+    /// Called from the server timer: redeliver ack_wait-expired messages to
+    /// parked pulls, expire stale pull requests and send idle heartbeats.
     pub fn timer_tick(&self, server: &Server) {
         let now = now_ns();
         let streams: Vec<Arc<Stream>> = self.streams.read().unwrap().values().cloned().collect();
@@ -660,7 +663,7 @@ impl JetStream {
             let consumers: Vec<Arc<Consumer>> =
                 s.consumers.read().unwrap().values().cloned().collect();
             for c in consumers {
-                c.tick(server, now);
+                c.tick(server, &s, now);
             }
         }
     }

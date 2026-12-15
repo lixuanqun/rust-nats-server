@@ -80,7 +80,8 @@ with environment — treat these as a baseline, not a verdict.
 | TLS for client connections (`--tls-cert/--tls-key`, rustls/ring) | ✅ |
 | TLS for routes | ⬜ Phase 2 |
 | JetStream: file-backed streams, pull consumers, replay, ack/nak | ✅ |
-| JetStream: push consumers, ack_wait redelivery, KV, object store, clustered (Raft) | ⬜ Phase 3 |
+| JetStream: ack_wait redelivery, NAK delay, +WPI, max_deliver, max_ack_pending | ✅ |
+| JetStream: push consumers, KV, object store, clustered (Raft) | ⬜ Phase 3 |
 | MQTT protocol support | ⬜ Phase 3 |
 
 ## Quickstart
@@ -200,7 +201,7 @@ connection's account. JetStream v0 operates in `$G` only; JWT-based accounts
 Persistent streams and pull consumers, driven by the standard `$JS.API.*`
 surface — the official clients' JetStream APIs work unmodified (verified
 with `nats-py`: add_stream / publish+PubAck / pull_subscribe / fetch /
-ack / nak / purge / delete, see
+ack / nak / purge / delete / ack_wait-expiry & nak-delay redelivery, see
 [`tests/compat/nats_py_jetstream.py`](tests/compat/nats_py_jetstream.py)).
 
 ```bash
@@ -226,12 +227,20 @@ What's in v0:
   `all`/`last`/`new`/`by_start_sequence`, filter subjects, `MSG.NEXT` with
   `batch`/`no_wait`/`expires`/`idle_heartbeat`, 404/408/409-EOB/100 status
   frames, V1 `$JS.ACK` reply subjects, metadata headers, ack floor
-  tracking, NAK redelivery
+  tracking
+- **Redelivery**: unacked messages expire after `ack_wait` and are offered
+  again — to parked pull requests via the server timer, or on the next
+  fetch — with the real attempt count in the ack reply
+  (`num_delivered`); `-NAK` retries immediately (or after
+  `-NAK {"delay": <ns>}`), `+WPI` extends the deadline, `max_deliver`
+  caps attempts (exhausted messages are dropped and the ack floor
+  advances), `max_ack_pending` limits in-flight deliveries; durable
+  consumers persist in-flight state across restarts
 - PubAck on captured publishes; restart replay of streams and durables
 
 v0 limits (documented, on the roadmap): single node (no Raft replication),
-no push consumers, no `ack_wait` redelivery timers, no `max_age`, route
-forwarding strips headers, and routed messages are not captured.
+no push consumers, no `max_age`, route forwarding strips headers, and
+routed messages are not captured.
 
 ## Monitoring
 
