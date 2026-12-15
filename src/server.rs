@@ -47,6 +47,11 @@ pub struct Server {
     pub started_at: i64,
     /// TLS acceptor for client connections (None = plaintext only).
     pub tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+    /// Route (cluster) TLS: when configured, EVERY route connection runs
+    /// inside a TLS tunnel — the handshake precedes all protocol bytes,
+    /// matching the Go server's `cluster { tls { ... } }` behavior.
+    pub route_tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+    pub route_tls_connector: Option<tokio_rustls::TlsConnector>,
     /// JetStream subsystem (None = disabled).
     pub js: Option<Arc<crate::jetstream::JetStream>>,
     /// Per-account subject trees: account name -> sublist. Accounts are
@@ -82,6 +87,7 @@ impl Server {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let tls_acceptor = build_tls_acceptor(&opts);
+        let (route_tls_acceptor, route_tls_connector) = build_route_tls(&opts);
         // JetStream fails fast on invalid storage configuration.
         let js = if opts.jetstream {
             let dir = std::path::PathBuf::from(&opts.store_dir);
@@ -101,6 +107,8 @@ impl Server {
             start: Instant::now(),
             started_at: (nanos / 1_000_000_000) as i64,
             tls_acceptor,
+            route_tls_acceptor,
+            route_tls_connector,
             js,
             subs: RwLock::new(HashMap::new()),
             clients: RwLock::new(HashMap::new()),
@@ -801,4 +809,113 @@ fn build_tls_acceptor(opts: &Options) -> Option<tokio_rustls::TlsAcceptor> {
         .unwrap_or_else(|e| panic!("invalid TLS cert/key pair: {}", e));
     tracing::info!(cert = %cert_path, "client TLS enabled");
     Some(tokio_rustls::TlsAcceptor::from(Arc::new(config)))
+}
+
+/// Route TLS client verifier: encryption-only — any server certificate is
+/// accepted. The Go server validates route peers against its cluster CA
+/// config; a `--cluster-tls-ca` option is on the roadmap. Until then route
+/// TLS guarantees confidentiality/integrity of cluster traffic and assumes
+/// a trusted network (VPN/private subnet), which is documented.
+#[derive(Debug)]
+struct RouteNoVerifier;
+
+impl rustls::client::danger::ServerCertVerifier for RouteNoVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _server_name: &rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        Ok(rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &rustls::pki_types::CertificateDer<'_>,
+        _dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        use rustls::SignatureScheme::*;
+        vec![
+            RSA_PKCS1_SHA256,
+            RSA_PKCS1_SHA384,
+            RSA_PKCS1_SHA512,
+            RSA_PSS_SHA256,
+            RSA_PSS_SHA384,
+            RSA_PSS_SHA512,
+            ECDSA_NISTP256_SHA256,
+            ECDSA_NISTP384_SHA384,
+            ED25519,
+        ]
+    }
+}
+
+/// Build the route TLS acceptor (server side) and connector (dial side)
+/// from `cluster_tls_cert`/`cluster_tls_key`. Both are None when cluster
+/// TLS is not configured; both must be configured together.
+fn build_route_tls(
+    opts: &Options,
+) -> (
+    Option<tokio_rustls::TlsAcceptor>,
+    Option<tokio_rustls::TlsConnector>,
+) {
+    let (cert_path, key_path) = match (&opts.cluster_tls_cert, &opts.cluster_tls_key) {
+        (Some(c), Some(k)) => (c, k),
+        (None, None) => return (None, None),
+        _ => panic!("--cluster-tls-cert and --cluster-tls-key must be specified together"),
+    };
+    let cert_file = std::fs::File::open(cert_path)
+        .unwrap_or_else(|e| panic!("cannot open cluster TLS cert file {}: {}", cert_path, e));
+    let key_file = std::fs::File::open(key_path)
+        .unwrap_or_else(|e| panic!("cannot open cluster TLS key file {}: {}", key_path, e));
+    let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut std::io::BufReader::new(cert_file))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap_or_else(|e| panic!("invalid cluster certificate PEM: {}", e));
+    if certs.is_empty() {
+        panic!("no certificates found in {}", cert_path);
+    }
+    let key = rustls_pemfile::private_key(&mut std::io::BufReader::new(key_file))
+        .unwrap_or_else(|e| panic!("invalid cluster private key PEM: {}", e))
+        .unwrap_or_else(|| panic!("no private key found in {}", key_path));
+    // Same ring-provider rationale as build_tls_acceptor.
+    #[allow(deprecated)]
+    let provider = || Arc::new(rustls::crypto::ring::default_provider());
+    let server_config = rustls::ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .expect("rustls protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(certs.clone(), key.clone_key())
+        .unwrap_or_else(|e| panic!("invalid cluster TLS cert/key pair: {}", e));
+    // Go's cluster TLS FORCES RequireAndVerifyClientCert and mirrors the
+    // root CAs into the client pool (opts.go getTLSConfig), so a Go peer
+    // rejects dialers without a client certificate: present ours. Peer
+    // validation stays encryption-only until --cluster-tls-ca lands.
+    let client_config = rustls::ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .expect("rustls protocol versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(RouteNoVerifier))
+        .with_client_auth_cert(certs, key)
+        .unwrap_or_else(|e| panic!("invalid cluster TLS client cert/key: {}", e));
+    tracing::info!(cert = %cert_path, "route (cluster) TLS enabled");
+    (
+        Some(tokio_rustls::TlsAcceptor::from(Arc::new(server_config))),
+        Some(tokio_rustls::TlsConnector::from(Arc::new(client_config))),
+    )
 }

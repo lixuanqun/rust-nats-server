@@ -78,7 +78,7 @@ with environment — treat these as a baseline, not a verdict.
 | Leaf nodes | ⬜ Later |
 | Auth: NKey / JWT accounts | ⬜ Phase 2 |
 | TLS for client connections (`--tls-cert/--tls-key`, rustls/ring) | ✅ |
-| TLS for routes | ⬜ Phase 2 |
+| TLS for routes (`--cluster-tls-cert/--cluster-tls-key`, Go-interop verified) | ✅ |
 | JetStream: file-backed streams, pull consumers, replay, ack/nak | ✅ |
 | JetStream: ack_wait redelivery, NAK delay, +WPI, max_deliver, max_ack_pending | ✅ |
 | JetStream: push consumers (deliver_subject, queue groups, idle heartbeats) | ✅ |
@@ -132,6 +132,8 @@ client.publish("foo.bar", "hello".into()).await?;
     --cluster-name <NAME>   Cluster name (default: rust-nats-cluster)
     --route <URL>           Remote route to dial, e.g. nats://host:6222
                             (repeatable, comma-separated)
+    --cluster-tls-cert <F>  PEM cert chain for route (cluster) TLS;
+    --cluster-tls-key <F>   encrypts all route traffic (pair required)
 -J, --jetstream             Enable JetStream (persistent streams)
     --store-dir <DIR>       JetStream storage directory
                             (default: rust-nats-jetstream)
@@ -154,7 +156,28 @@ nats pub -s tls://localhost:4222 foo bar     # official CLI
 Backed by [rustls](https://github.com/rustls/rustls) with the `ring`
 provider (TLS 1.2/1.3). Verified with a raw rustls client in
 [`tests/tls.rs`](tests/tls.rs) and with the official `nats-py` client over
-`tls://`. Route TLS is on the roadmap.
+`tls://`.
+
+### Route (cluster) TLS
+
+`--cluster-tls-cert/--cluster-tls-key` encrypt **all** route traffic. Like
+the Go server, the TLS handshake precedes every protocol byte — INFO,
+CONNECT, RS±, RMSG/HMSG all travel inside the tunnel — and the dialer
+presents its cluster certificate because Go's cluster TLS forces
+`RequireAndVerifyClientCert`. Mixed Rust↔Go TLS clusters work in both
+dial directions (scenarios C/D of `go_cluster_compat.py`, CI-verified):
+
+```bash
+# node A                      # node B
+cargo run -- -c 6222 \        cargo run -- --port 4223 -c 6223 \
+  --cluster-tls-cert c.pem \    --cluster-tls-cert c.pem \
+  --cluster-tls-key k.pem \     --cluster-tls-key k.pem \
+  --route nats://127.0.0.1:6223 --route nats://127.0.0.1:6222
+```
+
+v0 note: the dialer accepts any peer certificate (encryption-only;
+use inside a trusted network/VPN). Peer CA validation
+(`--cluster-tls-ca`, mirroring Go's `ca_file`) is on the roadmap.
 
 ## Authentication
 
@@ -288,7 +311,9 @@ on reconnect** — so dial retries converge after an outage without clients
 noticing. `curl :8222/varz | jq .routes` shows the route count.
 
 Current v0.1 semantics: full mesh only (messages from a route are never
-re-forwarded), single `$G` global account, no route compression/TLS.
+re-forwarded), no route compression. Accounts ride on routes (interest and
+messages carry the account token), and route TLS is supported
+(`--cluster-tls-cert/--cluster-tls-key`, see [TLS](#tls)).
 
 ### Mixed clusters with the real Go nats-server
 

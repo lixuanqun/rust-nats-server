@@ -1,11 +1,14 @@
 """Mixed-cluster compatibility test: real Go nats-server <-> rust-nats-server.
 
-Two scenarios are run:
+Four scenarios are run:
   A: rust-nats-server dials the Go server   (rust --route)
   B: Go server dials rust-nats-server       (go routes + rust --cluster-port)
+  C: like A, with cluster TLS on both sides (requires openssl)
+  D: like B, with cluster TLS on both sides (requires openssl)
 
 Each scenario verifies: wildcard pub/sub in both directions, a cross-route
-queue group (members on each side), and request/reply across the route.
+queue group (members on each side), request/reply across the route, and
+header-bearing messages across the route (HMSG).
 
 Usage:
     cargo build                                   # once
@@ -14,12 +17,14 @@ Usage:
 
 Requires: nats-py (pip install nats-py), a nats-server binary (build from
 source or download from https://github.com/nats-io/nats-server/releases).
+The TLS scenarios additionally require the openssl CLI (skipped if absent).
 """
 
 import argparse
 import asyncio
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -164,20 +169,54 @@ async def scenario_tests(go_port: int, rust_port: int, label: str):
     return ok
 
 
-def run_scenario(label: str, go_bin: str, rust_bin: str, base: int):
+def make_cluster_certs(workdir: str):
+    """Self-signed cert with SANs for localhost/127.0.0.1 (Go verifies the
+    route peer against the SAN of the dial host). None if openssl is absent."""
+    cert = os.path.join(workdir, "cluster-cert.pem")
+    key = os.path.join(workdir, "cluster-key.pem")
+    try:
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                "-keyout", key, "-out", cert, "-days", "2",
+                "-subj", "/CN=localhost",
+                "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
+            ],
+            check=True, capture_output=True, timeout=60,
+        )
+        return cert, key
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+        print(f"WARN  openssl unavailable, skipping TLS scenarios: {e}", flush=True)
+        return None
+
+
+def run_scenario(label: str, go_bin: str, rust_bin: str, base: int, tls=None):
     go_port, go_cluster = base, base + 2000
     rust_port, rust_cluster, rust_mon = base + 1, base + 2001, base + 4001
-    go_dials = label.startswith("B")
+    go_dials = label.startswith(("B", "D"))
 
     conf = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)
     routes = f'\n  routes: ["nats://127.0.0.1:{rust_cluster}"]' if go_dials else ""
+    if tls:
+        cert, key = (p.replace(os.sep, "/") for p in tls)
+        # ca_file makes Go (when dialing) verify the Rust peer's cert;
+        # without `verify: true` Go does NOT demand a client cert.
+        tls_conf = f"""
+  tls {{
+    cert_file: "{cert}"
+    key_file: "{key}"
+    ca_file: "{cert}"
+    timeout: 5
+  }}"""
+    else:
+        tls_conf = ""
     conf.write(
         f"""
 port: {go_port}
 cluster {{
   name: "{CLUSTER_NAME}"
   listen: 127.0.0.1:{go_cluster}
-  compression: disabled{routes}
+  compression: disabled{routes}{tls_conf}
 }}
 """
     )
@@ -191,6 +230,8 @@ cluster {{
         rust_cmd += ["--cluster-port", str(rust_cluster)]
     else:
         rust_cmd += ["--route", f"nats://127.0.0.1:{go_cluster}"]
+    if tls:
+        rust_cmd += ["--cluster-tls-cert", tls[0], "--cluster-tls-key", tls[1]]
     rust = subprocess.Popen(rust_cmd,
                             stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
     try:
@@ -218,12 +259,23 @@ def main() -> int:
     ap.add_argument("--rust", default=default_rust, help="path to rust-nats-server binary")
     args = ap.parse_args()
 
+    # Cluster-TLS scenarios (C/D) need a self-signed cert with SANs.
+    tls_workdir = tempfile.mkdtemp(prefix="rns-compat-tls-")
+    tls = make_cluster_certs(tls_workdir)
+
+    scenarios = [("A(rust-dials-go)", 24222, None), ("B(go-dials-rust)", 24444, None)]
+    if tls:
+        scenarios += [
+            ("C(rust-dials-go+TLS)", 24666, tls),
+            ("D(go-dials-rust+TLS)", 24888, tls),
+        ]
+
     all_ok = []
     failures = 0
-    for label, base in (("A(rust-dials-go)", 24222), ("B(go-dials-rust)", 24444)):
+    for label, base, stls in scenarios:
         print(f"--- Scenario {label} ---", flush=True)
         try:
-            all_ok += run_scenario(label, args.go, args.rust, base)
+            all_ok += run_scenario(label, args.go, args.rust, base, stls)
         except Exception as e:  # noqa: BLE001 - report and continue
             failures += 1
             print(f"FAIL  {label}: {type(e).__name__}: {e}", flush=True)
@@ -232,6 +284,7 @@ def main() -> int:
     for line in all_ok:
         print(f"PASS  {line}")
     print(f"\n{len(all_ok)} checks passed, {failures} scenario(s) failed")
+    shutil.rmtree(tls_workdir, ignore_errors=True)
     return 1 if failures else 0
 
 

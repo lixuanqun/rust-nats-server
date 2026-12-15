@@ -240,8 +240,26 @@ pub async fn dial_loop(server: Arc<Server>, addr: String) {
     loop {
         match TcpStream::connect(&addr).await {
             Ok(stream) => {
+                let _ = stream.set_nodelay(true);
                 tracing::info!(%addr, "route connected (outbound)");
-                if let Err(e) = handle_route(Arc::clone(&server), stream, true).await {
+                // Cluster TLS: the handshake precedes ALL protocol bytes
+                // (same as Go — INFO/CONNECT travel inside the tunnel).
+                let result = match &server.route_tls_connector {
+                    Some(conn) => {
+                        let host = addr.split(':').next().unwrap_or("localhost");
+                        let name = rustls::pki_types::ServerName::try_from(host.to_string())
+                            .or_else(|_| {
+                                rustls::pki_types::ServerName::try_from("localhost".to_string())
+                            })
+                            .expect("localhost is a valid server name");
+                        match conn.connect(name, stream).await {
+                            Ok(tls) => handle_route(Arc::clone(&server), tls, true).await,
+                            Err(e) => Err(format!("route TLS handshake failed: {}", e)),
+                        }
+                    }
+                    None => handle_route(Arc::clone(&server), stream, true).await,
+                };
+                if let Err(e) = result {
                     tracing::warn!(%addr, error = %e, "route closed");
                 }
             }
@@ -258,25 +276,33 @@ pub async fn accept_routes(server: Arc<Server>, listener: TcpListener) -> std::i
     tracing::info!(%local, "listening for route connections");
     loop {
         let (stream, peer) = listener.accept().await?;
+        let _ = stream.set_nodelay(true);
         let srv = Arc::clone(&server);
         tracing::debug!(%peer, "inbound route connection");
         tokio::spawn(async move {
-            if let Err(e) = handle_route(srv, stream, false).await {
+            // Cluster TLS: handshake first, route protocol inside the tunnel.
+            let result = match &srv.route_tls_acceptor {
+                Some(acc) => match acc.accept(stream).await {
+                    Ok(tls) => handle_route(srv, tls, false).await,
+                    Err(e) => Err(format!("route TLS handshake failed: {}", e)),
+                },
+                None => handle_route(srv, stream, false).await,
+            };
+            if let Err(e) = result {
                 tracing::debug!(%peer, error = %e, "route closed");
             }
         });
     }
 }
 
-/// Drive one route connection through handshake and steady state.
-async fn handle_route(
-    server: Arc<Server>,
-    stream: TcpStream,
-    did_solicit: bool,
-) -> Result<(), String> {
-    let _ = stream.set_nodelay(true);
+/// Drive one route connection through handshake and steady state. The
+/// stream is plain TCP or an established TLS tunnel (cluster TLS).
+async fn handle_route<S>(server: Arc<Server>, stream: S, did_solicit: bool) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let route_id = server.next_route_id();
-    let (rd, wr) = stream.into_split();
+    let (rd, wr) = tokio::io::split(stream);
     let mut reader = tokio::io::BufReader::new(rd);
     let (tx, rx) = mpsc::channel::<Bytes>(OUT_QUEUE);
     let writer = tokio::spawn(route_writer(wr, rx));
@@ -504,7 +530,10 @@ fn register_route(
     Ok(r)
 }
 
-async fn route_writer(mut wr: tokio::net::tcp::OwnedWriteHalf, mut rx: mpsc::Receiver<Bytes>) {
+async fn route_writer<S>(mut wr: tokio::io::WriteHalf<S>, mut rx: mpsc::Receiver<Bytes>)
+where
+    S: tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     // Burst coalescing, same as the client writer: drain the queued burst
     // into one contiguous buffer, single write syscall per batch.
     let mut buf = BytesMut::with_capacity(64 * 1024);
@@ -640,7 +669,7 @@ fn route_info_json(server: &Server) -> String {
         "port": server.opts.cluster_port.unwrap_or(0),
         "headers": true,
         "auth_required": false,
-        "tls_required": false,
+        "tls_required": server.route_tls_acceptor.is_some(),
         "max_payload": server.opts.max_payload,
         "cluster": server.opts.cluster_name,
     })
@@ -654,7 +683,7 @@ fn route_connect_json(server: &Server) -> String {
         "echo": true,
         "verbose": false,
         "pedantic": false,
-        "tls_required": false,
+        "tls_required": server.route_tls_acceptor.is_some(),
         "headers": true,
         "name": server.server_id,
         "cluster": server.opts.cluster_name,

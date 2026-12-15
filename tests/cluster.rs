@@ -21,6 +21,17 @@ struct Node {
 /// Spawn a server node. `cluster_port: Some(0)` picks a free port;
 /// `routes` are dialed in the background with automatic retry.
 async fn spawn_node(cluster_name: &str, want_cluster: bool, routes: Vec<String>) -> Node {
+    spawn_node_tls(cluster_name, want_cluster, routes, None).await
+}
+
+/// Like `spawn_node`, with optional (cert, key) PEM paths enabling cluster
+/// TLS on both the route listener and the dialer.
+async fn spawn_node_tls(
+    cluster_name: &str,
+    want_cluster: bool,
+    routes: Vec<String>,
+    cluster_tls: Option<(String, String)>,
+) -> Node {
     let cl = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client_port = cl.local_addr().unwrap().port();
 
@@ -35,6 +46,8 @@ async fn spawn_node(cluster_name: &str, want_cluster: bool, routes: Vec<String>)
     let opts = Options {
         cluster_port: cport,
         cluster_name: cluster_name.to_string(),
+        cluster_tls_cert: cluster_tls.as_ref().map(|(c, _)| c.clone()),
+        cluster_tls_key: cluster_tls.as_ref().map(|(_, k)| k.clone()),
         routes,
         ..Default::default()
     };
@@ -516,4 +529,84 @@ async fn headers_survive_route_forwarding() {
     let m = sub_b.next_msg().await;
     assert_eq!(m.payload, b"payload-b");
     assert_eq!(m.headers.expect("headers back"), hdrs.to_vec());
+}
+
+// ---- cluster (route) TLS ----
+
+/// Unique cert dir per call (parallel tests must not share files).
+static CERT_DIR_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Self-signed localhost cert/key PEMs for cluster TLS tests.
+fn write_cluster_certs() -> (String, String) {
+    let n = CERT_DIR_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "rust-nats-ctls-{}-{}-{}",
+        std::process::id(),
+        nanos,
+        n
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert = dir.join("cert.pem");
+    let key = dir.join("key.pem");
+    std::fs::write(&cert, ck.cert.pem()).unwrap();
+    std::fs::write(&key, ck.key_pair.serialize_pem()).unwrap();
+    (
+        cert.to_string_lossy().to_string(),
+        key.to_string_lossy().to_string(),
+    )
+}
+
+#[tokio::test]
+async fn cluster_tls_encrypts_routes() {
+    let certs = write_cluster_certs();
+    let a = spawn_node_tls(CLUSTER, true, vec![], Some(certs.clone())).await;
+    let b = spawn_node_tls(
+        CLUSTER,
+        false,
+        vec![format!("127.0.0.1:{}", a.cluster_port.unwrap())],
+        Some(certs),
+    )
+    .await;
+    wait_routes(&a.server, &b.server).await;
+
+    // Pub/sub must work across the encrypted route.
+    let mut sub_a = Raw::connect(a.client_port).await;
+    let mut pub_b = Raw::connect(b.client_port).await;
+    sub_a.send("SUB tls.route 1\r\n").await;
+    sub_a.flush().await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    pub_b.send_pub("tls.route", b"encrypted").await;
+    let m = sub_a.next_msg().await;
+    assert_eq!(m.subject, "tls.route");
+    assert_eq!(m.payload, b"encrypted");
+}
+
+#[tokio::test]
+async fn cluster_tls_rejects_plaintext_peer() {
+    // TLS acceptor; plaintext dialer: handshakes fail, no route forms.
+    let certs = write_cluster_certs();
+    let a = spawn_node_tls(CLUSTER, true, vec![], Some(certs)).await;
+    let b = spawn_node(
+        CLUSTER,
+        false,
+        vec![format!("127.0.0.1:{}", a.cluster_port.unwrap())],
+    )
+    .await;
+    // The dial loop retries; give it several attempts.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        a.server.num_routes(),
+        0,
+        "TLS route accepted a plaintext peer"
+    );
+    assert_eq!(
+        b.server.num_routes(),
+        0,
+        "plaintext peer established a route"
+    );
 }

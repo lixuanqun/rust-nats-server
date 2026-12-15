@@ -68,6 +68,13 @@ pub struct Options {
     pub cluster_name: String,
     /// Outbound route URLs (e.g. `nats://host:6222`) to dial and redial.
     pub routes: Vec<String>,
+    /// PEM certificate chain for route (cluster) TLS. When set with
+    /// `cluster_tls_key`, all route connections — inbound and outbound —
+    /// run inside a TLS tunnel (the whole route protocol is encrypted,
+    /// matching the Go server's `cluster { tls { ... } }`).
+    pub cluster_tls_cert: Option<String>,
+    /// PEM private key file for `cluster_tls_cert`.
+    pub cluster_tls_key: Option<String>,
 }
 
 impl Default for Options {
@@ -88,6 +95,8 @@ impl Default for Options {
             cluster_port: None,
             cluster_name: "rust-nats-cluster".to_string(),
             routes: Vec::new(),
+            cluster_tls_cert: None,
+            cluster_tls_key: None,
         }
     }
 }

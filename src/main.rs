@@ -27,6 +27,8 @@ OPTIONS:
         --cluster-name <NAME>   Cluster name (default: rust-nats-cluster)
         --route <URL>           Remote route to dial, e.g. nats://host:6222
                                 (repeatable)
+        --cluster-tls-cert <F>  PEM cert chain for route TLS (encrypts all
+        --cluster-tls-key <F>   route traffic; both flags required together)
         --tls-cert <FILE>       PEM certificate chain (enables client TLS)
         --tls-key <FILE>        PEM private key (with --tls-cert)
     -J, --jetstream             Enable JetStream (persistent streams)
@@ -54,6 +56,9 @@ async fn main() -> Result<()> {
     let opts = parse_args()?;
     if opts.tls_cert.is_some() != opts.tls_key.is_some() {
         bail!("--tls-cert and --tls-key must be specified together");
+    }
+    if opts.cluster_tls_cert.is_some() != opts.cluster_tls_key.is_some() {
+        bail!("--cluster-tls-cert and --cluster-tls-key must be specified together");
     }
     let server = Server::new(opts);
 
@@ -164,6 +169,14 @@ fn parse_args() -> Result<Options> {
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty()),
                 );
+            }
+            "--cluster-tls-cert" => {
+                o.cluster_tls_cert =
+                    Some(args.next().context("--cluster-tls-cert requires a value")?);
+            }
+            "--cluster-tls-key" => {
+                o.cluster_tls_key =
+                    Some(args.next().context("--cluster-tls-key requires a value")?);
             }
             "--max-payload" => {
                 let v = args.next().context("--max-payload requires a value")?;
