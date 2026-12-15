@@ -39,6 +39,7 @@ jobs:
       - run: nats-server --version
       - run: python tests/compat/go_cluster_compat.py --go nats-server
       - run: python tests/compat/go_leaf_compat.py --go nats-server
+      - run: python tests/compat/go_gateway_compat.py --go nats-server
 
   # JetStream + KV compatibility: the official nats-py client driving the
   # Rust server's $JS.API surface (streams, pull/push consumers, redelivery,

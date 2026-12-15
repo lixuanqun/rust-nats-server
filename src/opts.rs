@@ -120,6 +120,21 @@ pub struct Options {
     /// Spoke side: inline NKey seed ("S...") or path to a file holding
     /// one; the CONNECT carries `nkey` + a `sig` over the hub's nonce.
     pub leaf_nkey_seed: Option<String>,
+    /// Gateway (super-cluster) name. When set, the gateway subsystem is
+    /// enabled; remote clusters are reached by name.
+    pub gateway_name: Option<String>,
+    /// Port accepting inbound gateway connections.
+    pub gateway_listen: Option<u16>,
+    /// Explicit remote gateways to dial: (gateway name, host:port).
+    pub gateway_remotes: Vec<(String, String)>,
+    /// PEM certificate chain for gateway TLS. Like route TLS the handshake
+    /// precedes ALL protocol bytes (INFO/CONNECT travel inside the tunnel).
+    pub gw_tls_cert: Option<String>,
+    /// PEM private key file for `gw_tls_cert`.
+    pub gw_tls_key: Option<String>,
+    /// PEM trust anchors for gateway peers; enables mutual cert
+    /// verification. Without it, gateway TLS is encryption-only.
+    pub gw_tls_ca: Option<String>,
 }
 
 impl Default for Options {
@@ -155,6 +170,12 @@ impl Default for Options {
             leaf_auth_pass: None,
             leaf_creds: None,
             leaf_nkey_seed: None,
+            gateway_name: None,
+            gateway_listen: None,
+            gateway_remotes: Vec::new(),
+            gw_tls_cert: None,
+            gw_tls_key: None,
+            gw_tls_ca: None,
         }
     }
 }

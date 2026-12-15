@@ -1,4 +1,5 @@
 pub mod client;
+pub mod gateway;
 pub mod jetstream;
 pub mod jwt;
 pub mod leaf;

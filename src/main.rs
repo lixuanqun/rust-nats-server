@@ -52,6 +52,14 @@ OPTIONS:
                                 carries jwt + sig over the hub nonce
         --leaf-nkey-seed <S|F>  Spoke: NKey seed (S... inline or file);
                                 CONNECT carries nkey + sig
+        --gateway-name <NAME>   This cluster's gateway name (enables the
+                                super-cluster gateway subsystem)
+        --gateway-listen <PORT> Accept inbound gateway connections on PORT
+        --gateway-remote <R>    Remote gateway to dial: NAME@host:port
+                                (repeatable)
+        --gw-tls-cert <F>       PEM cert chain for gateway TLS (handshake
+        --gw-tls-key <F>        precedes all protocol bytes, like routes)
+        --gw-tls-ca <F>         PEM trust anchors: mutual cert validation
         --tls-cert <FILE>       PEM certificate chain (enables client TLS)
         --tls-key <FILE>        PEM private key (with --tls-cert)
     -J, --jetstream             Enable JetStream (persistent streams)
@@ -89,6 +97,14 @@ async fn main() -> Result<()> {
     if opts.leaf_auth_user.is_some() != opts.leaf_auth_pass.is_some() {
         bail!("--leaf-auth-user and --leaf-auth-pass must be specified together");
     }
+    if opts.gw_tls_cert.is_some() != opts.gw_tls_key.is_some() {
+        bail!("--gw-tls-cert and --gw-tls-key must be specified together");
+    }
+    if (opts.gateway_listen.is_some() || !opts.gateway_remotes.is_empty())
+        && opts.gateway_name.is_none()
+    {
+        bail!("gateways require --gateway-name");
+    }
     let server = Server::new(opts);
 
     if let Some(mport) = server.opts.monitor_port {
@@ -112,6 +128,12 @@ async fn main() -> Result<()> {
         rust_nats_server::leaf::start(Arc::clone(&server))
             .await
             .context("failed to start leafnodes")?;
+    }
+
+    if server.opts.gateway_name.is_some() {
+        rust_nats_server::gateway::start(Arc::clone(&server))
+            .await
+            .context("failed to start gateways")?;
     }
 
     if server.js.is_some() {
@@ -260,6 +282,37 @@ fn parse_args() -> Result<Options> {
             }
             "--leaf-nkey-seed" => {
                 o.leaf_nkey_seed = Some(args.next().context("--leaf-nkey-seed requires a value")?);
+            }
+            "--gateway-name" => {
+                o.gateway_name = Some(args.next().context("--gateway-name requires a value")?);
+            }
+            "--gateway-listen" => {
+                let v = args.next().context("--gateway-listen requires a value")?;
+                o.gateway_listen = Some(v.parse().context("invalid gateway port")?);
+            }
+            "--gateway-remote" => {
+                // NAME@host:port (repeatable; also accepts NAME@nats://host:port)
+                let v = args.next().context("--gateway-remote requires a value")?;
+                for spec in v.split(',').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    let (name, url) = spec.split_once('@').with_context(|| {
+                        format!("--gateway-remote wants NAME@host:port, got {}", spec)
+                    })?;
+                    let url = url
+                        .strip_prefix("nats://")
+                        .unwrap_or(url)
+                        .strip_prefix("nats-leaf://")
+                        .unwrap_or(url);
+                    o.gateway_remotes.push((name.to_string(), url.to_string()));
+                }
+            }
+            "--gw-tls-cert" => {
+                o.gw_tls_cert = Some(args.next().context("--gw-tls-cert requires a value")?);
+            }
+            "--gw-tls-key" => {
+                o.gw_tls_key = Some(args.next().context("--gw-tls-key requires a value")?);
+            }
+            "--gw-tls-ca" => {
+                o.gw_tls_ca = Some(args.next().context("--gw-tls-ca requires a value")?);
             }
             "--max-payload" => {
                 let v = args.next().context("--max-payload requires a value")?;

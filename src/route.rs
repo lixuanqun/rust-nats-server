@@ -410,6 +410,11 @@ where
                         let r = route.as_ref().ok_or("RS- before route handshake")?;
                         r.apply_rs_minus(&account, &subject, queue.as_deref());
                     }
+                    RouteCommand::APlus { .. } | RouteCommand::AMinus { .. } => {
+                        // Unreachable: the route parser rejects A± unless
+                        // allow_a is set (gateway connections only).
+                        return Err("account interest op on route connection".into());
+                    }
                     RouteCommand::Rmsg {
                         account,
                         subject,
@@ -575,9 +580,18 @@ where
     let _ = wr.shutdown().await;
 }
 
-/// Advertise all aggregated local interest to a freshly registered route.
+/// Advertise all aggregated local interest (plus interest received from
+/// remote gateways) to a freshly registered route.
 fn resync_interest(server: &Server, route: &Route) {
     for (account, subject, queue, weight) in server.route_interest_snapshot() {
+        route.send(Bytes::from(rs_plus_frame(
+            &account,
+            &subject,
+            queue.as_deref(),
+            weight,
+        )));
+    }
+    for (account, subject, queue, weight) in server.gw_interest_snapshot() {
         route.send(Bytes::from(rs_plus_frame(
             &account,
             &subject,
@@ -729,6 +743,16 @@ pub enum RouteCommand {
         subject: String,
         queue: Option<String>,
     },
+    /// Gateway-only: the remote cluster has interest in the whole account
+    /// (re-enables sending after an `A-`). Never produced when the parser's
+    /// `allow_a` is false (plain route connections).
+    APlus {
+        account: String,
+    },
+    /// Gateway-only: the remote cluster has NO interest in the account.
+    AMinus {
+        account: String,
+    },
     Rmsg {
         account: String,
         subject: String,
@@ -791,9 +815,22 @@ pub struct RouteParser {
     state: RState,
     line: Vec<u8>,
     payload: Vec<u8>,
+    /// Gateway connections also speak `A+`/`A-` (account interest); plain
+    /// route connections must reject them (Go parser: 'A' is a parse error
+    /// for ROUTER kind). Set true for gateway parsing.
+    pub allow_a: bool,
 }
 
 impl RouteParser {
+    /// Parser for gateway connections: identical grammar plus the
+    /// account-level `A+`/`A-` interest ops.
+    pub fn gateway() -> Self {
+        Self {
+            allow_a: true,
+            ..Default::default()
+        }
+    }
+
     pub fn parse(&mut self, data: &[u8]) -> Result<Vec<RouteCommand>, String> {
         let mut out = Vec::new();
         let mut i = 0;
@@ -845,7 +882,7 @@ impl RouteParser {
                         self.line.extend_from_slice(&data[i..i + pos]);
                         i += pos + 1;
                         let raw = std::mem::take(&mut self.line);
-                        match process_line(&raw)? {
+                        match process_line(&raw, self.allow_a)? {
                             RLineAction::None => RState::Op,
                             RLineAction::Cmd(c) => {
                                 out.push(c);
@@ -920,7 +957,7 @@ impl RouteParser {
     }
 }
 
-fn process_line(raw: &[u8]) -> Result<RLineAction, String> {
+fn process_line(raw: &[u8], allow_a: bool) -> Result<RLineAction, String> {
     let text = String::from_utf8_lossy(raw);
     let text = text.trim_end_matches('\r').trim();
     if text.is_empty() {
@@ -939,6 +976,26 @@ fn process_line(raw: &[u8]) -> Result<RLineAction, String> {
         // Leafnode-origin interest ops: we never advertise support, but
         // tolerate and ignore them instead of dropping the route.
         "LS+" | "LS-" => RLineAction::None,
+        // Gateway account-level interest ops (Go: only valid on GATEWAY
+        // connections; a route receiving them is a parse error).
+        "A+" | "A-" => {
+            if !allow_a {
+                return Err(format!("{} is not valid on a route connection", op));
+            }
+            let args: Vec<&str> = it.collect();
+            if args.len() != 1 {
+                return Err("A+/A- takes exactly one account".into());
+            }
+            if op.ends_with('+') {
+                RLineAction::Cmd(RouteCommand::APlus {
+                    account: args[0].to_string(),
+                })
+            } else {
+                RLineAction::Cmd(RouteCommand::AMinus {
+                    account: args[0].to_string(),
+                })
+            }
+        }
         "RS+" => {
             let args: Vec<&str> = it.collect();
             match args.len() {

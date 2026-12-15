@@ -74,7 +74,7 @@ with environment — treat these as a baseline, not a verdict.
 | Accounts: per-account subject isolation (config users, `$G` default, route-aware) | ✅ |
 | Clustering (full-mesh routes, interest propagation, resync on reconnect) | ✅ |
 | Route wire-compat with Go `nats-server` (mixed clusters, HMSG headers, CI-verified) | ✅ |
-| Gateways / Super Cluster | ⬜ Later |
+| Gateways / Super Cluster (`--gateway-name/--gateway-listen/--gateway-remote`, Go-interop both directions) | ✅ |
 | Leaf nodes (`--leaf-listen` hub / `--leaf-remote` spoke, Go-interop both directions) | ✅ |
 | TLS for leafnodes (`--leaf-tls-cert/--leaf-tls-key/--leaf-tls-ca`, Go-interop verified) | ✅ |
 | Leafnode auth (user/pass, token, nkey+nonce, JWT chain; URL creds/.creds/seed on spokes) | ✅ |
@@ -479,6 +479,64 @@ the link, request/reply, headers — 48/48 locally.
 
 Current v0 limits: single-account binding (`$G`), no compression.
 
+## Gateways (Super Cluster)
+
+Connect independent clusters by name — each pair of clusters uses two
+unidirectional TCP connections (outbound sends, inbound receives), exactly
+like the Go server:
+
+```bash
+# cluster "east" — accepts gateways and dials west
+cargo run -- --port 4222 --gateway-name east --gateway-listen 7522 \
+             --gateway-remote west@127.0.0.1:7523
+# cluster "west"
+cargo run -- --port 4223 --gateway-name west --gateway-listen 7523 \
+             --gateway-remote east@127.0.0.1:7522
+```
+
+Even with only ONE side configured, traffic flows both ways: accepting an
+inbound connection triggers an implicit dial-back using the peer's
+advertised `gateway_urls` (Go's `processImplicitGateway`).
+
+The implementation follows Go's modern gateway behavior:
+
+- **InterestOnly mode only** — since Go 2.9 servers declare
+  `gateway_iom: true` and switch every account to InterestOnly; the
+  legacy optimistic/bounce mode is gone. On registration the inbound side
+  sends the full interest graph bracketed by INFO commands
+  (`gateway_cmd` 2/3, base64 `gateway_cmd_payload` — Go encodes it as
+  `[]byte`), then incremental `RS+ <acc> <subj> [queue weight]` /
+  `RS- <acc> <subj> [queue]` and account-level `A+`/`A-`.
+- **Messages use the exact route frames** (`RMSG`/`HMSG` with `+`/`|`
+  queue guidance and account token), so gateways reuse the clustering
+  wire code; RMSG on an outbound connection (or RS± on an inbound one)
+  is a protocol violation, like Go.
+- **Request/reply across clusters** via `_GR_` mapped replies: replies
+  are prefixed `_GR_.<6-char sha256(gw name)>.<6-char sha256(server id)>.`
+  (Go's base62 digit table), responses are direct-sent to the matching
+  outbound connection by cluster hash, and the origin server strips the
+  prefix and delivers to the original inbox.
+- **Queue groups deliver once per message cluster-wide**: groups already
+  delivered locally/via route/via leaf are excluded from the gateway
+  frame's guidance (Go's `qgroups` semantics).
+- Gateway interest is **non-transitive** (Go parity): interest received
+  from remote cluster A propagates to routes and leaves, but never to
+  other gateways — super-clusters mesh directly.
+- Handshake: TLS is route-style (tunnel precedes all bytes,
+  `--gw-tls-cert/--gw-tls-key`, optional `--gw-tls-ca` mutual
+  verification); outbound validates the peer INFO gateway name and
+  refuses self-connects; a CONNECT without a `gateway` field is rejected
+  as a client/route on the wrong port.
+
+Interop is verified against the real Go nats-server in **both dial
+directions** (CI `go-compat` job,
+[`tests/compat/go_gateway_compat.py`](tests/compat/go_gateway_compat.py)):
+wildcard pubsub, queue groups, request/reply both ways (exercising the
+`_GR_` hashes byte-for-byte), and headers — 16/16 locally.
+
+Current v0 limits: `$G` account only, no gossip-driven discovery beyond
+the implicit dial-back, no gateway auth/TLS-pinned certs.
+
 ## Development
 
 ```bash
@@ -500,6 +558,7 @@ src/
 ├── client.rs       per-connection read loop + writer task (tokio, TLS)
 ├── route.rs        clustering: Go route protocol, HMSG, route TLS
 ├── leaf.rs         leafnodes: LS±/LMSG/HMSG protocol, hub + spoke roles
+├── gateway.rs      super-cluster gateways: InterestOnly, _GR_ reply mapping
 ├── monitor.rs      hand-rolled HTTP server for /varz /connz /subsz /healthz
 ├── nkeys.rs        strkey codec, nonce, Ed25519 verification
 ├── jwt.rs          NATS JWT v2 decode/verify, account chains, permissions
@@ -521,7 +580,8 @@ Design notes:
 
 1. **Phase 2**: NKey/JWT accounts, route TLS, route pooling.
 2. **Phase 3**: JetStream (WAL-based storage + Raft replicas via `openraft`), KV, object store.
-3. **Later**: MQTT support, gateways, leafnode compression.
+3. **Later**: MQTT support, JetStream Raft replication, leafnode
+   compression, multi-account gateways.
 
 ## License
 

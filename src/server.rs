@@ -9,6 +9,7 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 use crate::client;
+use crate::gateway::{gw_hash, Gateway};
 use crate::leaf::{lmsg_frame, ls_minus_frame, ls_plus_frame, Leaf};
 use crate::opts::{Options, GLOBAL_ACCOUNT};
 use crate::route::{hmsg_frame, rmsg_frame, rs_minus_frame, rs_plus_frame, Route};
@@ -75,13 +76,39 @@ pub struct Server {
     /// Mirrors the Go server's interest aggregation; drives RS+/RS- with
     /// account and queue weights toward routes.
     route_interest: RwLock<HashMap<InterestKey, u64>>,
+    /// Aggregated interest received from REMOTE gateways (on outbound
+    /// gateway connections). Kept separate from route_interest: it feeds
+    /// routes and leaves (so cluster peers and edge nodes can serve remote
+    /// clusters) but is never relayed to other gateways — Go keeps
+    /// gateway interest non-transitive (super-clusters are full-mesh).
+    gw_interest: RwLock<HashMap<InterestKey, u64>>,
     /// Established routes by route id.
     routes: RwLock<HashMap<u64, Arc<Route>>>,
     /// Established leafnode connections by leaf id.
     leaves: RwLock<HashMap<u64, Arc<Leaf>>>,
+    /// Outbound gateway connections by remote gateway name: WE send
+    /// messages through these (matched against the remote's interest).
+    gateways_out: RwLock<HashMap<String, Arc<Gateway>>>,
+    /// Inbound gateway connections by connection id: the remote cluster
+    /// sends messages through these; we advertise our interest on them.
+    gateways_in: RwLock<HashMap<u64, Arc<Gateway>>>,
     next_client_id: AtomicU64,
     next_route_id: AtomicU64,
     next_leaf_id: AtomicU64,
+    next_gateway_id: AtomicU64,
+    /// Gateway TLS: like route TLS the handshake precedes ALL protocol
+    /// bytes (Go: doTLSHandshake before any INFO on gateway conns).
+    pub gw_tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+    pub gw_tls_connector: Option<tokio_rustls::TlsConnector>,
+    /// `_GR_.<6:sha256(gw name)>.<6:sha256(server_id)>.` — the mapped
+    /// reply prefix for cross-gateway request/reply (empty when the
+    /// gateway subsystem is disabled).
+    pub gw_reply_prefix: String,
+    /// sha256-derived 6-char hash of our gateway name (cluster hash in
+    /// `_GR_` subjects).
+    pub gw_cluster_hash: String,
+    /// sha256-derived 6-char hash of our server id.
+    pub gw_server_hash: String,
     /// Global round-robin counter used to pick queue-group members.
     rr: AtomicU64,
     pub total_connections: AtomicU64,
@@ -115,9 +142,30 @@ impl Server {
         } else {
             None
         };
+        let server_id = format!("NR{:X}", nanos);
+        // Gateway reply-mapping identity: _GR_.<cluster hash>.<server hash>.
+        // Hashes are Go's getGWHash: first 6 bytes of sha256 mapped through
+        // the base62 digit table (events.go getHashSize).
+        let gw_name = opts.gateway_name.clone().unwrap_or_default();
+        let gw_cluster_hash = if gw_name.is_empty() {
+            String::new()
+        } else {
+            gw_hash(&gw_name)
+        };
+        let gw_server_hash = if gw_name.is_empty() {
+            String::new()
+        } else {
+            gw_hash(&server_id)
+        };
+        let gw_reply_prefix = if gw_name.is_empty() {
+            String::new()
+        } else {
+            format!("_GR_.{}.{}.", gw_cluster_hash, gw_server_hash)
+        };
+        let (gw_tls_acceptor, gw_tls_connector) = build_gw_tls(&opts);
         let server = Arc::new(Self {
             opts,
-            server_id: format!("NR{:X}", nanos),
+            server_id,
             start: Instant::now(),
             started_at: (nanos / 1_000_000_000) as i64,
             tls_acceptor,
@@ -131,11 +179,20 @@ impl Server {
             clients: RwLock::new(HashMap::new()),
             local_subs: RwLock::new(HashMap::new()),
             route_interest: RwLock::new(HashMap::new()),
+            gw_interest: RwLock::new(HashMap::new()),
             routes: RwLock::new(HashMap::new()),
             leaves: RwLock::new(HashMap::new()),
+            gateways_out: RwLock::new(HashMap::new()),
+            gateways_in: RwLock::new(HashMap::new()),
             next_client_id: AtomicU64::new(1),
             next_route_id: AtomicU64::new(1),
             next_leaf_id: AtomicU64::new(1),
+            next_gateway_id: AtomicU64::new(1),
+            gw_tls_acceptor,
+            gw_tls_connector,
+            gw_reply_prefix,
+            gw_cluster_hash,
+            gw_server_hash,
             rr: AtomicU64::new(0),
             total_connections: AtomicU64::new(0),
             in_msgs: AtomicU64::new(0),
@@ -181,6 +238,10 @@ impl Server {
         self.next_leaf_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    pub fn next_gateway_id(&self) -> u64 {
+        self.next_gateway_id.fetch_add(1, Ordering::Relaxed)
+    }
+
     pub fn info_json(&self, cid: u64, nonce: Option<&str>) -> String {
         let mut v = serde_json::json!({
             "server_id": self.server_id,
@@ -224,6 +285,48 @@ impl Server {
 
     pub fn num_leaves(&self) -> usize {
         self.leaves.read().unwrap().len()
+    }
+
+    /// Total gateway connections (outbound + inbound).
+    pub fn num_gateways(&self) -> usize {
+        self.gateways_out.read().unwrap().len() + self.gateways_in.read().unwrap().len()
+    }
+
+    /// Register an OUTBOUND gateway (we send messages through it).
+    /// Returns false when a gateway with the same name is already
+    /// registered (Go rejects the duplicate; the caller closes the conn).
+    pub fn register_gateway_out(&self, gw: Arc<Gateway>) -> bool {
+        self.gateways_out
+            .write()
+            .unwrap()
+            .insert(gw.name.clone(), gw)
+            .is_none()
+    }
+
+    /// Register an INBOUND gateway (the remote sends messages through it;
+    /// we advertise our interest on it).
+    pub fn register_gateway_in(&self, gw: Arc<Gateway>) {
+        self.gateways_in.write().unwrap().insert(gw.id, gw);
+    }
+
+    /// Drop an outbound gateway by id (no interest cleanup: the remote's
+    /// interest died with the connection).
+    pub fn unregister_gateway_out(&self, id: u64, name: &str) {
+        let mut out = self.gateways_out.write().unwrap();
+        if out.get(name).map(|g| g.id) == Some(id) {
+            out.remove(name);
+        }
+    }
+
+    /// Drop an inbound gateway and withdraw the interest we advertised on
+    /// it — nothing else references that interest, so no fanout needed.
+    pub fn unregister_gateway_in(&self, id: u64) {
+        self.gateways_in.write().unwrap().remove(&id);
+    }
+
+    /// Do we already have an outbound gateway to the named cluster?
+    pub fn has_outbound_gateway(&self, name: &str) -> bool {
+        self.gateways_out.read().unwrap().contains_key(name)
     }
 
     pub fn register_leaf(&self, leaf: Arc<Leaf>) {
@@ -334,9 +437,10 @@ impl Server {
     }
 
     /// Update the aggregated (account, subject, queue) interest counter and
-    /// broadcast the change to all routes (RS+/RS-) and leaves (LS+/LS-).
-    /// Queue interest re-advertises its weight on every change (Go
-    /// replaces the previous entry); plain interest only toggles.
+    /// broadcast the change to all routes (RS+/RS-), leaves (LS+/LS-) and
+    /// inbound gateways (RS+/RS-, $G only in v0). Queue interest
+    /// re-advertises its weight on every change (Go replaces the previous
+    /// entry); plain interest only toggles.
     /// `origin_leaf`: when the change came from a leaf's LS±, that leaf is
     /// excluded from the LS± broadcast (its own interest echoed back).
     pub(crate) fn update_cluster_interest(
@@ -385,10 +489,93 @@ impl Server {
             (rf, lf)
         };
         if let Some(frame) = route_frame {
+            // Gateway RS± uses the exact route syntax (account included);
+            // v0 gateways serve $G only. Sent on INBOUND connections —
+            // the remote's outbound matches its sends against them.
+            if account == GLOBAL_ACCOUNT {
+                self.broadcast_gw_frame(&frame);
+            }
             self.broadcast_route_frame(frame);
         }
         if let Some(frame) = leaf_frame {
             self.broadcast_leaf_frame(account, frame, origin_leaf);
+        }
+    }
+
+    /// Send an RS+/RS- frame to every inbound gateway connection.
+    fn broadcast_gw_frame(&self, frame: &str) {
+        let gws = self.gateways_in.read().unwrap();
+        if gws.is_empty() {
+            return;
+        }
+        let b = Bytes::from(frame.to_string());
+        for g in gws.values() {
+            g.send(b.clone());
+        }
+    }
+
+    /// Snapshot of remote-gateway interest, used to resync freshly
+    /// connected routes (they must know what remote clusters want).
+    pub fn gw_interest_snapshot(&self) -> Vec<(String, String, Option<String>, u64)> {
+        self.gw_interest
+            .read()
+            .unwrap()
+            .iter()
+            .map(|((a, s, q), c)| (a.clone(), s.clone(), q.clone(), *c))
+            .collect()
+    }
+
+    /// Update the aggregated remote-gateway interest counter and propagate
+    /// the change toward routes (RS±) and leaves (LS±) — never toward other
+    /// gateways (Go: gateway interest is not transitive between remote
+    /// clusters; super-clusters mesh directly).
+    pub(crate) fn update_gw_interest(
+        &self,
+        account: &str,
+        subject: &str,
+        queue: Option<&str>,
+        delta: i64,
+    ) {
+        let (route_frame, leaf_frame) = {
+            let key = (
+                account.to_string(),
+                subject.to_string(),
+                queue.map(|q| q.to_string()),
+            );
+            let mut gi = self.gw_interest.write().unwrap();
+            let count = gi.entry(key.clone()).or_insert(0);
+            let new = if delta >= 0 {
+                *count + delta as u64
+            } else {
+                count.saturating_sub((-delta) as u64)
+            };
+            *count = new;
+            let rf = if new == 0 {
+                gi.remove(&key);
+                Some(rs_minus_frame(account, subject, queue))
+            } else if queue.is_some() {
+                Some(rs_plus_frame(account, subject, queue, new))
+            } else if new == 1 {
+                Some(rs_plus_frame(account, subject, None, 1))
+            } else {
+                None
+            };
+            let lf = if new == 0 {
+                Some(ls_minus_frame(subject, queue))
+            } else if queue.is_some() {
+                Some(ls_plus_frame(subject, queue, new))
+            } else if new == 1 {
+                Some(ls_plus_frame(subject, None, 1))
+            } else {
+                None
+            };
+            (rf, lf)
+        };
+        if let Some(frame) = route_frame {
+            self.broadcast_route_frame(frame);
+        }
+        if let Some(frame) = leaf_frame {
+            self.broadcast_leaf_frame(account, frame, None);
         }
     }
 
@@ -514,6 +701,9 @@ impl Server {
 
         let mut delivered = 0u64;
         let mut out_bytes = 0u64;
+        // Queue groups this message was delivered to (any target kind);
+        // gateways exclude these (one delivery per cluster, Go parity).
+        let mut delivered_q: Vec<String> = Vec::new();
 
         // Local plain subscribers always get a copy.
         for s in &m.plain {
@@ -590,6 +780,7 @@ impl Server {
                     );
                     delivered += (n > 0) as u64;
                     out_bytes += n;
+                    delivered_q.push(qname.clone());
                 } else {
                     let mut acc = locals.len() as u64;
                     let mut hit = false;
@@ -601,6 +792,7 @@ impl Server {
                                 .1
                                 .push(qname.clone());
                             hit = true;
+                            delivered_q.push(qname.clone());
                             break;
                         }
                     }
@@ -609,6 +801,7 @@ impl Server {
                             acc += *w;
                             if pick < acc {
                                 leaf_plan.entry(*lid).or_default().push(qname.clone());
+                                delivered_q.push(qname.clone());
                                 break;
                             }
                         }
@@ -664,6 +857,11 @@ impl Server {
                 }
             }
         }
+
+        // Gateway fanout: remote clusters get the message when their
+        // advertised interest matches; queue groups delivered above are
+        // excluded so each remote cluster delivers its own single copy.
+        self.fanout_to_gateways(account, subject, reply, headers, payload, &delivered_q);
 
         self.out_msgs.fetch_add(delivered, Ordering::Relaxed);
         self.out_bytes.fetch_add(out_bytes, Ordering::Relaxed);
@@ -743,33 +941,8 @@ impl Server {
             js.capture(self, account, subject, headers, payload, reply);
         }
 
-        let m: Match = match self.subs.read().unwrap().get(account) {
-            Some(sl) => sl.match_subject(subject),
-            None => Match::default(),
-        };
-        if !m.is_empty() {
-            let clients = self.clients.read().unwrap();
-            let mut delivered = 0u64;
-            let mut out_bytes = 0u64;
-            for s in &m.plain {
-                let n = deliver(&clients, s, subject, reply, headers, payload);
-                delivered += (n > 0) as u64;
-                out_bytes += n;
-            }
-            if !queue_filter.is_empty() {
-                for (qname, members) in &m.queues {
-                    if members.is_empty() || !queue_filter.iter().any(|q| q == qname) {
-                        continue;
-                    }
-                    let idx = (self.rr.fetch_add(1, Ordering::Relaxed) as usize) % members.len();
-                    let n = deliver(&clients, &members[idx], subject, reply, headers, payload);
-                    delivered += (n > 0) as u64;
-                    out_bytes += n;
-                }
-            }
-            self.out_msgs.fetch_add(delivered, Ordering::Relaxed);
-            self.out_bytes.fetch_add(out_bytes, Ordering::Relaxed);
-        }
+        let delivered_q =
+            self.deliver_local_filtered(account, subject, reply, headers, payload, queue_filter);
 
         // Leaves attached to this server receive route-origin messages too
         // (Go parity: leafnodes hang off a server like local subscribers).
@@ -782,6 +955,10 @@ impl Server {
             queue_filter,
             None,
         );
+        // Route-origin messages also cross gateways (Go: processMsgResults
+        // feeds sendMsgToGateways); queue groups already delivered here are
+        // excluded so each remote cluster gets its own single delivery.
+        self.fanout_to_gateways(account, subject, reply, headers, payload, &delivered_q);
     }
 
     /// Handle a message received from a leafnode: local delivery, forward
@@ -818,67 +995,12 @@ impl Server {
         }
 
         // Local delivery with the sender's queue guidance.
-        let m: Match = match self.subs.read().unwrap().get(account) {
-            Some(sl) => sl.match_subject(subject),
-            None => Match::default(),
-        };
-        if !m.is_empty() {
-            let clients = self.clients.read().unwrap();
-            let mut delivered = 0u64;
-            let mut out_bytes = 0u64;
-            for s in &m.plain {
-                let n = deliver(&clients, s, subject, reply, headers, payload);
-                delivered += (n > 0) as u64;
-                out_bytes += n;
-            }
-            if !queue_filter.is_empty() {
-                for (qname, members) in &m.queues {
-                    if members.is_empty() || !queue_filter.iter().any(|q| q == qname) {
-                        continue;
-                    }
-                    let idx = (self.rr.fetch_add(1, Ordering::Relaxed) as usize) % members.len();
-                    let n = deliver(&clients, &members[idx], subject, reply, headers, payload);
-                    delivered += (n > 0) as u64;
-                    out_bytes += n;
-                }
-            }
-            self.out_msgs.fetch_add(delivered, Ordering::Relaxed);
-            self.out_bytes.fetch_add(out_bytes, Ordering::Relaxed);
-        }
+        let delivered_q =
+            self.deliver_local_filtered(account, subject, reply, headers, payload, queue_filter);
 
         // Forward to routes: plain interest gets the message; queue groups
         // only those named in the leaf's guidance that the route advertises.
-        {
-            let routes = self.routes.read().unwrap();
-            if !routes.is_empty() {
-                let hdrs = headers.filter(|h| !h.is_empty());
-                for r in routes.values() {
-                    let ri = r.match_interest(account, subject);
-                    if !ri.has_plain && ri.queues.is_empty() {
-                        continue;
-                    }
-                    let qs: Vec<String> = if queue_filter.is_empty() {
-                        Vec::new()
-                    } else {
-                        queue_filter
-                            .iter()
-                            .filter(|q| ri.queues.iter().any(|(qn, _)| qn == *q))
-                            .cloned()
-                            .collect()
-                    };
-                    if !ri.has_plain && qs.is_empty() {
-                        continue;
-                    }
-                    let frame = match hdrs {
-                        Some(h) if r.peer_headers => {
-                            hmsg_frame(account, subject, reply, h, payload, &qs)
-                        }
-                        _ => rmsg_frame(account, subject, reply, payload, &qs),
-                    };
-                    r.send(frame);
-                }
-            }
-        }
+        self.forward_to_routes(account, subject, reply, headers, payload, &delivered_q);
 
         // Forward to other leaves (origin excluded).
         self.fanout_to_leaves(
@@ -890,6 +1012,9 @@ impl Server {
             queue_filter,
             Some(origin_leaf),
         );
+        // Leaf-origin messages cross gateways too (Go: sendMsgToGateways
+        // with the leaf's queue filter); groups delivered here are excluded.
+        self.fanout_to_gateways(account, subject, reply, headers, payload, &delivered_q);
     }
 
     /// Fan a route/leaf-origin message out to leafnodes bound to `account`.
@@ -942,6 +1067,250 @@ impl Server {
         }
     }
 
+    /// Fan a message out to every OUTBOUND gateway whose remote cluster
+    /// advertised matching interest. Queue semantics differ from routes
+    /// and leaves (Go parity): a queue group is delivered once PER
+    /// CLUSTER — groups already delivered locally/via route/via leaf
+    /// (`delivered_queues`) are excluded, the rest ride along as directed
+    /// guidance. Replies are mapped with our `_GR_` prefix so responses
+    /// find their way back (Go: shouldMapReplyForGatewaySend; we always
+    /// map, which is the safe superset).
+    #[allow(clippy::too_many_arguments)]
+    fn fanout_to_gateways(
+        &self,
+        account: &str,
+        subject: &str,
+        reply: Option<&str>,
+        headers: Option<&[u8]>,
+        payload: &[u8],
+        delivered_queues: &[String],
+    ) {
+        let gws = self.gateways_out.read().unwrap();
+        // v0: gateways serve the global account only.
+        if gws.is_empty() || account != GLOBAL_ACCOUNT {
+            return;
+        }
+        let hdrs = headers.filter(|h| !h.is_empty());
+        // Mapped gateway replies are DIRECT-SENT to the outbound connection
+        // whose cluster hash matches (Go: isGWRoutedReply -> dstHash), never
+        // interest-matched — the originator's inbox is unknown here.
+        if let Some((chash, _, _)) = crate::gateway::split_gw_reply(subject) {
+            for g in gws.values() {
+                if crate::gateway::gw_hash(&g.name) == chash {
+                    let frame = match hdrs {
+                        Some(h) if g.peer_headers => {
+                            hmsg_frame(account, subject, reply, h, payload, &[])
+                        }
+                        _ => rmsg_frame(account, subject, reply, payload, &[]),
+                    };
+                    g.send(frame);
+                    return;
+                }
+            }
+            tracing::debug!(cluster = chash, "no outbound gateway for mapped reply hash");
+            return;
+        }
+        let mapped: Option<String> = reply.map(|r| self.map_gw_reply(r));
+        for g in gws.values() {
+            let gi = g.match_interest(account, subject);
+            if !gi.has_plain && gi.queues.is_empty() {
+                continue;
+            }
+            let qs: Vec<String> = gi
+                .queues
+                .iter()
+                .filter(|(qn, _)| !delivered_queues.iter().any(|d| d == qn))
+                .map(|(qn, _)| qn.clone())
+                .collect();
+            if !gi.has_plain && qs.is_empty() {
+                continue;
+            }
+            let frame = match hdrs {
+                Some(h) if g.peer_headers => {
+                    hmsg_frame(account, subject, mapped.as_deref(), h, payload, &qs)
+                }
+                _ => rmsg_frame(account, subject, mapped.as_deref(), payload, &qs),
+            };
+            g.send(frame);
+        }
+    }
+
+    /// Prefix a reply subject with `_GR_.<cluster>.<server>.` unless it is
+    /// already a mapped gateway reply.
+    fn map_gw_reply(&self, reply: &str) -> String {
+        if reply.starts_with("_GR_.") {
+            reply.to_string()
+        } else {
+            format!("{}{}", self.gw_reply_prefix, reply)
+        }
+    }
+
+    /// Deliver to local plain subs + queue groups named in `queue_filter`
+    /// (shared by route/leaf/gateway inbound paths). Returns the queue
+    /// groups actually delivered (needed for gateway exclusion).
+    fn deliver_local_filtered(
+        &self,
+        account: &str,
+        subject: &str,
+        reply: Option<&str>,
+        headers: Option<&[u8]>,
+        payload: &[u8],
+        queue_filter: &[String],
+    ) -> Vec<String> {
+        let m: Match = match self.subs.read().unwrap().get(account) {
+            Some(sl) => sl.match_subject(subject),
+            None => return Vec::new(),
+        };
+        if m.is_empty() {
+            return Vec::new();
+        }
+        let clients = self.clients.read().unwrap();
+        let mut delivered = 0u64;
+        let mut out_bytes = 0u64;
+        let mut delivered_q: Vec<String> = Vec::new();
+        for s in &m.plain {
+            let n = deliver(&clients, s, subject, reply, headers, payload);
+            delivered += (n > 0) as u64;
+            out_bytes += n;
+        }
+        if !queue_filter.is_empty() {
+            for (qname, members) in &m.queues {
+                if members.is_empty() || !queue_filter.iter().any(|q| q == qname) {
+                    continue;
+                }
+                let idx = (self.rr.fetch_add(1, Ordering::Relaxed) as usize) % members.len();
+                let n = deliver(&clients, &members[idx], subject, reply, headers, payload);
+                delivered += (n > 0) as u64;
+                out_bytes += n;
+                delivered_q.push(qname.clone());
+            }
+        }
+        self.out_msgs.fetch_add(delivered, Ordering::Relaxed);
+        self.out_bytes.fetch_add(out_bytes, Ordering::Relaxed);
+        delivered_q
+    }
+
+    /// Forward a leaf/gateway-origin message to routes with interest
+    /// (plain interest always; queue groups only those named in
+    /// `queue_filter` that the route advertises).
+    #[allow(clippy::too_many_arguments)]
+    fn forward_to_routes(
+        &self,
+        account: &str,
+        subject: &str,
+        reply: Option<&str>,
+        headers: Option<&[u8]>,
+        payload: &[u8],
+        queue_filter: &[String],
+    ) {
+        let routes = self.routes.read().unwrap();
+        if routes.is_empty() {
+            return;
+        }
+        let hdrs = headers.filter(|h| !h.is_empty());
+        for r in routes.values() {
+            let ri = r.match_interest(account, subject);
+            if !ri.has_plain && ri.queues.is_empty() {
+                continue;
+            }
+            let qs: Vec<String> = if queue_filter.is_empty() {
+                Vec::new()
+            } else {
+                queue_filter
+                    .iter()
+                    .filter(|q| ri.queues.iter().any(|(qn, _)| qn == *q))
+                    .cloned()
+                    .collect()
+            };
+            if !ri.has_plain && qs.is_empty() {
+                continue;
+            }
+            let frame = match hdrs {
+                Some(h) if r.peer_headers => hmsg_frame(account, subject, reply, h, payload, &qs),
+                _ => rmsg_frame(account, subject, reply, payload, &qs),
+            };
+            r.send(frame);
+        }
+    }
+
+    /// Handle a message received from an inbound gateway connection.
+    /// `_GR_`-prefixed subjects are mapped replies routed back to their
+    /// origin server (prefix stripped, delivered without re-entering the
+    /// gateway). Normal subjects: JetStream capture, local delivery,
+    /// forward to routes and leaves — never re-forwarded to gateways
+    /// (super-cluster is point-to-point per pair, Go parity).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gw_publish(
+        &self,
+        _gw_id: u64,
+        account: &str,
+        subject: &str,
+        reply: Option<&str>,
+        headers: Option<&[u8]>,
+        payload: &[u8],
+        queue_filter: &[String],
+    ) {
+        self.in_msgs.fetch_add(1, Ordering::Relaxed);
+        self.in_bytes
+            .fetch_add(payload.len() as u64, Ordering::Relaxed);
+
+        // Mapped gateway reply: parse _GR_.<cluster hash>.<server hash>.<rest>
+        if let Some((chash, shash, rest)) = crate::gateway::split_gw_reply(subject) {
+            if chash == self.gw_cluster_hash && shash == self.gw_server_hash {
+                // Ours: strip and deliver (local + leaves; never back to gw).
+                self.deliver_local_filtered(account, rest, None, headers, payload, &[]);
+                self.fanout_to_leaves(account, rest, None, headers, payload, &[], None);
+            } else if chash == self.gw_cluster_hash {
+                // Another server in our cluster: v0 clusters are single-node
+                // for gateway purposes; route it and let interest decide.
+                self.forward_to_routes(account, subject, None, headers, payload, &[]);
+            } else {
+                // Different cluster: hand to the outbound gateway whose
+                // cluster hash matches (Go: directSend by dstHash).
+                let gws = self.gateways_out.read().unwrap();
+                for g in gws.values() {
+                    if crate::gateway::gw_hash(&g.name) == chash {
+                        let frame = match headers.filter(|h| !h.is_empty()) {
+                            Some(h) if g.peer_headers => {
+                                hmsg_frame(account, subject, reply, h, payload, &[])
+                            }
+                            _ => rmsg_frame(account, subject, reply, payload, &[]),
+                        };
+                        g.send(frame);
+                        break;
+                    }
+                }
+            }
+            return;
+        }
+
+        // Flow-control replies from clients behind the remote cluster.
+        if subject.starts_with("$JS.FC.") {
+            if let Some(js) = &self.js {
+                js.handle_fc_reply(self, account, subject);
+            }
+            return;
+        }
+
+        // JetStream capture: gateway-origin publishes feed local streams.
+        if let Some(js) = &self.js {
+            js.capture(self, account, subject, headers, payload, reply);
+        }
+
+        let delivered_q =
+            self.deliver_local_filtered(account, subject, reply, headers, payload, queue_filter);
+        self.forward_to_routes(account, subject, reply, headers, payload, &delivered_q);
+        self.fanout_to_leaves(
+            account,
+            subject,
+            reply,
+            headers,
+            payload,
+            queue_filter,
+            None,
+        );
+    }
+
     pub async fn run(self: Arc<Self>) -> std::io::Result<()> {
         let addr = format!("{}:{}", self.opts.host, self.opts.port);
         let listener = TcpListener::bind(&addr).await?;
@@ -987,6 +1356,7 @@ impl Server {
             "total_connections": self.total_connections.load(Ordering::Relaxed),
             "routes": self.num_routes(),
             "leafs": self.num_leaves(),
+            "gateways": self.num_gateways(),
             "subscriptions": self.num_subs(),
             "slow_consumers": self.slow_consumers.load(Ordering::Relaxed),
             "in_msgs": self.in_msgs.load(Ordering::Relaxed),
@@ -1435,4 +1805,20 @@ fn build_leaf_tls(
         _ => panic!("--leaf-tls-cert and --leaf-tls-key must be specified together"),
     };
     build_pair_tls(cert, key, opts.leaf_tls_ca.as_deref(), "leafnode")
+}
+
+/// Gateway TLS: like route TLS the handshake precedes ALL protocol bytes
+/// (Go: createGateway runs doTLSHandshake before any INFO is enqueued).
+fn build_gw_tls(
+    opts: &Options,
+) -> (
+    Option<tokio_rustls::TlsAcceptor>,
+    Option<tokio_rustls::TlsConnector>,
+) {
+    let (cert, key) = match (&opts.gw_tls_cert, &opts.gw_tls_key) {
+        (Some(c), Some(k)) => (c.as_str(), k.as_str()),
+        (None, None) => return (None, None),
+        _ => panic!("--gw-tls-cert and --gw-tls-key must be specified together"),
+    };
+    build_pair_tls(cert, key, opts.gw_tls_ca.as_deref(), "gateway")
 }
