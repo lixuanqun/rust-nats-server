@@ -45,7 +45,7 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Notify};
 
 use crate::server::{Server, OUT_QUEUE};
 use crate::sublist::{subject_is_valid, Sublist, Subscription};
@@ -331,6 +331,11 @@ where
     let mut got_connect = did_solicit;
     let mut pending_info: Option<serde_json::Value> = None;
     let heartbeat_tx = tx.clone();
+    // Wakes the heartbeat task on teardown so it drops its channel clone;
+    // without this the writer (and the cleanup await) would hang until the
+    // next 30s tick — the route task would never exit and dial_loop would
+    // never redial a dropped outbound route.
+    let shutdown = Arc::new(Notify::new());
 
     let result: Result<(), String> = async {
         loop {
@@ -358,6 +363,7 @@ where
                                 &pending_info,
                                 &tx,
                                 &heartbeat_tx,
+                                Arc::clone(&shutdown),
                             )?);
                         }
                     }
@@ -382,6 +388,7 @@ where
                                     &Some(info.clone()),
                                     &tx,
                                     &heartbeat_tx,
+                                    Arc::clone(&shutdown),
                                 )?);
                             }
                         }
@@ -460,8 +467,13 @@ where
     }
     .await;
 
-    // Cleanup: unregister and let the writer drain and exit.
+    // Cleanup: drop EVERY channel sender (the local Route Arc and the
+    // heartbeat task both hold clones) so the writer drains and exits and
+    // the socket halves are released — otherwise this task (and an
+    // outbound dial_loop awaiting it) hangs until the next 30s tick.
+    drop(route);
     server.unregister_route(route_id);
+    shutdown.notify_one();
     drop(heartbeat_tx);
     drop(tx);
     let _ = writer.await;
@@ -469,12 +481,14 @@ where
 }
 
 /// Validate the peer INFO and register + resynchronize the route.
+#[allow(clippy::too_many_arguments)]
 fn register_route(
     server: &Server,
     route_id: u64,
     info: &Option<serde_json::Value>,
     tx: &mpsc::Sender<Bytes>,
     heartbeat_tx: &mpsc::Sender<Bytes>,
+    shutdown: Arc<Notify>,
 ) -> Result<Arc<Route>, String> {
     let v = info.as_ref().ok_or("no peer INFO received")?;
     let remote_id = v["server_id"]
@@ -510,15 +524,20 @@ fn register_route(
         .register_route(Arc::clone(&r))
         .map_err(|e| format!("duplicate route: {}", e))?;
     resync_interest(server, &r);
-    // Periodic heartbeat; ends when the writer channel closes.
+    // Periodic heartbeat; exits on teardown signal or when the writer
+    // channel closes.
     let hb_tx = heartbeat_tx.clone();
     tokio::spawn(async move {
         let mut t = tokio::time::interval(PING_INTERVAL);
         t.tick().await;
         loop {
-            t.tick().await;
-            if hb_tx.send(Bytes::from_static(b"PING\r\n")).await.is_err() {
-                break;
+            tokio::select! {
+                _ = t.tick() => {
+                    if hb_tx.send(Bytes::from_static(b"PING\r\n")).await.is_err() {
+                        break;
+                    }
+                }
+                _ = shutdown.notified() => break,
             }
         }
     });
