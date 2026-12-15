@@ -1,0 +1,566 @@
+//! Integration tests for JetStream v0: stream lifecycle, PubAck, pull
+//! consumers (fetch/ack/status frames), waiting pulls and restart replay.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rust_nats_server::server::Server;
+use rust_nats_server::Options;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+
+#[derive(Debug)]
+#[allow(dead_code)] // fields kept for debuggability
+enum Frame {
+    Msg {
+        subject: String,
+        reply: Option<String>,
+        payload: Vec<u8>,
+    },
+    Hmsg {
+        subject: String,
+        reply: Option<String>,
+        headers: Vec<u8>,
+        body: Vec<u8>,
+    },
+}
+
+impl Frame {
+    /// Body bytes regardless of frame type.
+    fn data(&self) -> &[u8] {
+        match self {
+            Frame::Msg { payload, .. } => payload,
+            Frame::Hmsg { body, .. } => body,
+        }
+    }
+    fn reply(&self) -> Option<&str> {
+        match self {
+            Frame::Msg { reply, .. } | Frame::Hmsg { reply, .. } => reply.as_deref(),
+        }
+    }
+    fn json(&self) -> serde_json::Value {
+        serde_json::from_slice(self.data()).expect("response must be json")
+    }
+    /// For HMSG: the status code if this is a status frame (NATS/1.0 <code>).
+    fn status(&self) -> Option<u16> {
+        match self {
+            Frame::Hmsg { headers, .. } => {
+                let head = String::from_utf8_lossy(headers);
+                let mut it = head.split_whitespace();
+                if it.next() == Some("NATS/1.0") {
+                    it.next().and_then(|c| c.parse().ok())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+struct Raw {
+    r: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    w: tokio::net::tcp::OwnedWriteHalf,
+    inbox_n: u64,
+}
+
+async fn spawn_js(dir: PathBuf) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let opts = Options {
+        jetstream: true,
+        store_dir: dir.to_string_lossy().to_string(),
+        ..Default::default()
+    };
+    let server = Server::new(opts);
+    let srv = Arc::clone(&server);
+    tokio::spawn(async move {
+        let _ = srv.serve(listener).await;
+    });
+    // Pull-request expiry / heartbeat timer.
+    let srv = Arc::clone(&server);
+    tokio::spawn(async move {
+        let mut t = tokio::time::interval(Duration::from_millis(100));
+        loop {
+            t.tick().await;
+            if let Some(js) = &srv.js {
+                js.timer_tick(&srv);
+            }
+        }
+    });
+    port
+}
+
+fn tmpdir(tag: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("rns-js-{}-{}-{}", tag, std::process::id(), nanos))
+}
+
+impl Raw {
+    async fn connect(port: u16) -> Self {
+        let mut s = None;
+        for _ in 0..50 {
+            if let Ok(st) = TcpStream::connect(("127.0.0.1", port)).await {
+                s = Some(st);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let st = s.expect("server did not come up");
+        st.set_nodelay(true).unwrap();
+        let (r, mut w) = st.into_split();
+        let mut r = BufReader::new(r);
+        let mut info = String::new();
+        r.read_line(&mut info).await.unwrap();
+        assert!(info.starts_with("INFO "), "expected INFO, got {}", info);
+        w.write_all(b"CONNECT {\"verbose\":false}\r\n")
+            .await
+            .unwrap();
+        w.flush().await.unwrap();
+        Self { r, w, inbox_n: 0 }
+    }
+
+    async fn send(&mut self, data: &str) {
+        self.w.write_all(data.as_bytes()).await.unwrap();
+        self.w.flush().await.unwrap();
+    }
+
+    async fn send_pub(&mut self, subject: &str, reply: Option<&str>, payload: &[u8]) {
+        let head = match reply {
+            Some(r) => format!("PUB {} {} {}\r\n", subject, r, payload.len()),
+            None => format!("PUB {} {}\r\n", subject, payload.len()),
+        };
+        self.w.write_all(head.as_bytes()).await.unwrap();
+        self.w.write_all(payload).await.unwrap();
+        self.w.write_all(b"\r\n").await.unwrap();
+        self.w.flush().await.unwrap();
+    }
+
+    async fn read_line(&mut self) -> String {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), self.r.read_line(&mut line))
+            .await
+            .expect("read timed out")
+            .unwrap();
+        line.trim_end().to_string()
+    }
+
+    /// Next MSG/HMSG frame, skipping anything else.
+    async fn next_frame(&mut self) -> Frame {
+        loop {
+            let line = self.read_line().await;
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            match parts.first().copied() {
+                Some("MSG") => {
+                    let (subject, reply, nbytes) = match parts.len() {
+                        4 => (parts[1], None, parts[3]),
+                        5 => (parts[1], Some(parts[3]), parts[4]),
+                        _ => panic!("bad MSG: {}", line),
+                    };
+                    let n: usize = nbytes.parse().unwrap();
+                    let mut payload = vec![0u8; n + 2];
+                    self.r.read_exact(&mut payload).await.unwrap();
+                    assert_eq!(&payload[n..], b"\r\n");
+                    payload.truncate(n);
+                    return Frame::Msg {
+                        subject: subject.to_string(),
+                        reply: reply.map(String::from),
+                        payload,
+                    };
+                }
+                Some("HMSG") => {
+                    let (subject, reply, hdrlen, totallen) = match parts.len() {
+                        5 => (parts[1], None, parts[3], parts[4]),
+                        6 => (parts[1], Some(parts[3]), parts[4], parts[5]),
+                        _ => panic!("bad HMSG: {}", line),
+                    };
+                    let h: usize = hdrlen.parse().unwrap();
+                    let t: usize = totallen.parse().unwrap();
+                    let mut buf = vec![0u8; t + 2];
+                    self.r.read_exact(&mut buf).await.unwrap();
+                    assert_eq!(&buf[t..], b"\r\n");
+                    return Frame::Hmsg {
+                        subject: subject.to_string(),
+                        reply: reply.map(String::from),
+                        headers: buf[..h].to_vec(),
+                        body: buf[h..t].to_vec(),
+                    };
+                }
+                // Skip unexpected lines (read_line has its own timeout).
+                _ => continue,
+            }
+        }
+    }
+
+    /// Request/reply over the raw protocol; returns the response frame.
+    async fn request(&mut self, subject: &str, payload: &[u8]) -> Frame {
+        self.inbox_n += 1;
+        let inbox = format!("_INBOX.js.{}", self.inbox_n);
+        let sid = format!("ib{}", self.inbox_n);
+        self.send(&format!("SUB {} {}\r\n", inbox, sid)).await;
+        self.send_pub(subject, Some(&inbox), payload).await;
+        let f = self.next_frame().await;
+        self.send(&format!("UNSUB {}\r\n", sid)).await;
+        f
+    }
+}
+
+#[tokio::test]
+async fn stream_lifecycle_and_puback() {
+    let dir = tmpdir("lc");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+
+    // CREATE
+    let v = c
+        .request(
+            "$JS.API.STREAM.CREATE.s1",
+            br#"{"name":"s1","subjects":["js.test.>"]}"#,
+        )
+        .await
+        .json();
+    assert_eq!(v["type"], "io.nats.jetstream.api.v1.stream_create_response");
+    assert_eq!(v["config"]["name"], "s1");
+    assert_eq!(v["did_create"], true);
+
+    // Idempotent re-create with same subjects
+    let v = c
+        .request(
+            "$JS.API.STREAM.CREATE.s1",
+            br#"{"name":"s1","subjects":["js.test.>"]}"#,
+        )
+        .await
+        .json();
+    assert_eq!(v["did_create"], false);
+
+    // Publish captured -> PubAck on the reply
+    let v = c.request("js.test.a", b"m1").await.json();
+    assert_eq!(v["stream"], "s1");
+    assert_eq!(v["seq"], 1);
+    let v = c.request("js.test.b", b"m2").await.json();
+    assert_eq!(v["seq"], 2);
+
+    // Publish outside the stream subjects -> no PubAck responder, request
+    // would hang; instead verify INFO state.
+    let v = c.request("$JS.API.STREAM.INFO.s1", b"{}").await.json();
+    assert_eq!(v["type"], "io.nats.jetstream.api.v1.stream_info_response");
+    assert_eq!(v["state"]["messages"], 2);
+    assert_eq!(v["state"]["last_seq"], 2);
+
+    // Overlapping subjects rejected
+    let v = c
+        .request(
+            "$JS.API.STREAM.CREATE.sX",
+            br#"{"name":"sX","subjects":["js.test.a"]}"#,
+        )
+        .await
+        .json();
+    assert_eq!(v["error"]["err_code"], 10065);
+
+    // DELETE then INFO -> 404
+    let v = c.request("$JS.API.STREAM.DELETE.s1", b"").await.json();
+    assert_eq!(v["success"], true);
+    let v = c.request("$JS.API.STREAM.INFO.s1", b"").await.json();
+    assert_eq!(v["error"]["code"], 404);
+    assert_eq!(v["error"]["err_code"], 10059);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn pull_fetch_ack_flow() {
+    let dir = tmpdir("pull");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+
+    c.request(
+        "$JS.API.STREAM.CREATE.s2",
+        br#"{"name":"s2","subjects":["js2.>"]}"#,
+    )
+    .await
+    .json();
+    for i in 0..3 {
+        let v = c
+            .request("js2.x", format!("m{}", i).as_bytes())
+            .await
+            .json();
+        assert_eq!(v["seq"], i + 1);
+    }
+
+    // Create a durable consumer via the legacy path nats-py uses.
+    let v = c
+        .request(
+            "$JS.API.CONSUMER.DURABLE.CREATE.s2.c1",
+            br#"{"stream_name":"s2","config":{"durable_name":"c1","filter_subject":"js2.>"}}"#,
+        )
+        .await
+        .json();
+    assert_eq!(
+        v["type"],
+        "io.nats.jetstream.api.v1.consumer_create_response"
+    );
+    assert_eq!(v["name"], "c1");
+    assert_eq!(v["stream_name"], "s2");
+    assert_eq!(v["num_pending"], 3);
+
+    // Fetch batch=2, no_wait: exactly satisfied -> two HMSGs, no status
+    // (EOB/409 is only sent when the batch is NOT fully satisfied).
+    c.send("SUB _INBOX.f 1\r\n").await;
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.s2.c1",
+        Some("_INBOX.f"),
+        br#"{"batch":2,"no_wait":true}"#,
+    )
+    .await;
+
+    let f1 = c.next_frame().await;
+    let f2 = c.next_frame().await;
+    assert_eq!(f1.data(), b"m0");
+    assert_eq!(f2.data(), b"m1");
+
+    // Metadata headers on the first message.
+    match &f1 {
+        Frame::Hmsg { headers, reply, .. } => {
+            let h = String::from_utf8_lossy(headers);
+            assert!(h.starts_with("NATS/1.0\r\n"), "{}", h);
+            assert!(h.contains("Nats-Stream: s2"), "{}", h);
+            assert!(h.contains("Nats-Sequence: 1"), "{}", h);
+            // After delivering m0, two messages (m1, m2) remain pending.
+            assert!(h.contains("Nats-Num-Pending: 2"), "{}", h);
+            let reply = reply.as_ref().unwrap();
+            let t: Vec<&str> = reply.split('.').collect();
+            assert_eq!(t[0..2], ["$JS", "ACK"]);
+            assert_eq!(t[2], "s2");
+            assert_eq!(t[3], "c1");
+            assert_eq!(t[5], "1", "stream seq token");
+        }
+        other => panic!("expected HMSG, got {:?}", other),
+    }
+
+    // Ack both via their reply subjects (empty payload = ack).
+    c.send_pub(f1.reply().unwrap(), None, b"").await;
+    c.send_pub(f2.reply().unwrap(), None, b"").await;
+    // Fetch with an oversized batch: the last message plus a 409 EOB.
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.s2.c1",
+        Some("_INBOX.f"),
+        br#"{"batch":5,"no_wait":true}"#,
+    )
+    .await;
+    let f4 = c.next_frame().await;
+    assert_eq!(f4.data(), b"m2");
+    let eob = c.next_frame().await;
+    assert_eq!(eob.status(), Some(409), "expected EOB, got {:?}", eob);
+    c.send_pub(f4.reply().unwrap(), None, b"").await;
+    // Give the acks a moment, then verify consumer state.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let v = c.request("$JS.API.CONSUMER.INFO.s2.c1", b"").await.json();
+    assert_eq!(v["num_ack_pending"], 0);
+    assert_eq!(v["ack_floor"]["stream_seq"], 3);
+    assert_eq!(v["delivered"]["consumer_seq"], 3);
+    assert_eq!(v["num_pending"], 0);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn fetch_no_wait_404_when_empty() {
+    let dir = tmpdir("404");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.s3",
+        br#"{"name":"s3","subjects":["js3.>"]}"#,
+    )
+    .await
+    .json();
+    c.request(
+        "$JS.API.CONSUMER.DURABLE.CREATE.s3.c1",
+        br#"{"stream_name":"s3","config":{"durable_name":"c1"}}"#,
+    )
+    .await
+    .json();
+
+    c.send("SUB _INBOX.e 1\r\n").await;
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.s3.c1",
+        Some("_INBOX.e"),
+        br#"{"batch":1,"no_wait":true}"#,
+    )
+    .await;
+    let f = c.next_frame().await;
+    assert_eq!(f.status(), Some(404));
+    assert!(f.data().is_empty());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn waiting_pull_receives_new_message() {
+    let dir = tmpdir("wait");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.s4",
+        br#"{"name":"s4","subjects":["js4.>"]}"#,
+    )
+    .await
+    .json();
+    c.request(
+        "$JS.API.CONSUMER.DURABLE.CREATE.s4.c1",
+        br#"{"stream_name":"s4","config":{"durable_name":"c1"}}"#,
+    )
+    .await
+    .json();
+
+    c.send("SUB _INBOX.w 1\r\n").await;
+    // Lingering request with a 3s expiry.
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.s4.c1",
+        Some("_INBOX.w"),
+        br#"{"batch":1,"expires":3000000000}"#,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Publish while the pull is waiting — must be delivered immediately.
+    c.send_pub("js4.late", None, b"arrived").await;
+
+    let t0 = std::time::Instant::now();
+    let f = c.next_frame().await;
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "delivery was not prompt"
+    );
+    assert_eq!(f.data(), b"arrived");
+    assert!(matches!(f, Frame::Hmsg { .. }), "JS delivery must be HMSG");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn expires_timeout_sends_408() {
+    let dir = tmpdir("408");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.s5",
+        br#"{"name":"s5","subjects":["js5.>"]}"#,
+    )
+    .await
+    .json();
+    c.request(
+        "$JS.API.CONSUMER.DURABLE.CREATE.s5.c1",
+        br#"{"stream_name":"s5","config":{"durable_name":"c1"}}"#,
+    )
+    .await
+    .json();
+    c.send("SUB _INBOX.t 1\r\n").await;
+    // 500ms expiry, nothing published -> timer must emit 408.
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.s5.c1",
+        Some("_INBOX.t"),
+        br#"{"batch":1,"expires":500000000}"#,
+    )
+    .await;
+    let f = c.next_frame().await;
+    assert_eq!(f.status(), Some(408));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn nak_redelivers() {
+    let dir = tmpdir("nak");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.s6",
+        br#"{"name":"s6","subjects":["js6.>"]}"#,
+    )
+    .await
+    .json();
+    c.request("js6.a", b"redeliver-me").await.json();
+    c.request(
+        "$JS.API.CONSUMER.DURABLE.CREATE.s6.c1",
+        br#"{"stream_name":"s6","config":{"durable_name":"c1"}}"#,
+    )
+    .await
+    .json();
+
+    c.send("SUB _INBOX.n 1\r\n").await;
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.s6.c1",
+        Some("_INBOX.n"),
+        br#"{"batch":1,"no_wait":true}"#,
+    )
+    .await;
+    let f1 = c.next_frame().await;
+    assert_eq!(f1.data(), b"redeliver-me");
+    // Batch exactly satisfied -> no status frame follows. NAK it.
+    c.send_pub(f1.reply().unwrap(), None, b"-NAK").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Fetch again: same message must come back.
+    c.send_pub(
+        "$JS.API.CONSUMER.MSG.NEXT.s6.c1",
+        Some("_INBOX.n"),
+        br#"{"batch":1,"no_wait":true}"#,
+    )
+    .await;
+    let f2 = c.next_frame().await;
+    assert_eq!(f2.data(), b"redeliver-me");
+    // This time ack it.
+    c.send_pub(f2.reply().unwrap(), None, b"").await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let v = c.request("$JS.API.CONSUMER.INFO.s6.c1", b"").await.json();
+    assert_eq!(v["num_ack_pending"], 0);
+    assert_eq!(v["ack_floor"]["stream_seq"], 1);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn persistence_across_restart() {
+    let dir = tmpdir("persist");
+    let port1 = spawn_js(dir.clone()).await;
+    {
+        let mut c = Raw::connect(port1).await;
+        c.request(
+            "$JS.API.STREAM.CREATE.sp",
+            br#"{"name":"sp","subjects":["p.>"]}"#,
+        )
+        .await
+        .json();
+        for i in 0..2 {
+            let v = c.request("p.a", format!("m{}", i).as_bytes()).await.json();
+            assert_eq!(v["seq"], i + 1);
+        }
+        c.request(
+            "$JS.API.CONSUMER.DURABLE.CREATE.sp.cd",
+            br#"{"stream_name":"sp","config":{"durable_name":"cd"}}"#,
+        )
+        .await
+        .json();
+    }
+
+    // Second server instance on the same store dir replays the log.
+    let port2 = spawn_js(dir.clone()).await;
+    let mut c2 = Raw::connect(port2).await;
+    let v = c2.request("$JS.API.STREAM.INFO.sp", b"").await.json();
+    assert_eq!(v["state"]["messages"], 2);
+    assert_eq!(v["state"]["last_seq"], 2);
+    let v = c2.request("$JS.API.CONSUMER.INFO.sp.cd", b"").await.json();
+    assert_eq!(v["name"], "cd", "durable consumer must survive restart");
+
+    // And a fresh consumer replays from the beginning.
+    let v = c2
+        .request(
+            "$JS.API.CONSUMER.DURABLE.CREATE.sp.fresh",
+            br#"{"stream_name":"sp","config":{"durable_name":"fresh"}}"#,
+        )
+        .await
+        .json();
+    assert_eq!(v["num_pending"], 2);
+
+    std::fs::remove_dir_all(&dir).ok();
+}

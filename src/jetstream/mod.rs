@@ -1,0 +1,732 @@
+//! JetStream: persistent streams and pull consumers, exposed through the
+//! standard `$JS.API.*` request/reply surface.
+//!
+//! v0 scope (documented limits):
+//! - Single node (R1); clustered JetStream (Raft) is future work.
+//! - Pull consumers only; push consumers are rejected with 501.
+//! - Retention "limits" with max_msgs/max_bytes eviction; workqueue and
+//!   interest retention rejected; max_age not enforced yet.
+//! - Capture is local-publish only (messages arriving via routes are not
+//!   captured), and no redelivery timers (ack_wait) — NAK redelivers on
+//!   the next fetch.
+//!
+//! The API surface mirrors the Go server's JSON shapes closely enough for
+//! official clients (verified with nats-py): stream CRUD, consumer CRUD,
+//! MSG.NEXT pull fetches with expires/no_wait/idle_heartbeat, V1 `$JS.ACK`
+//! reply subjects, metadata headers, and 404/408/409/100 status frames.
+
+pub mod consumer;
+pub mod store;
+pub mod stream;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::jetstream::consumer::Consumer;
+use crate::jetstream::stream::{JsError, Stream};
+use crate::server::Server;
+use crate::sublist::{Sublist, Subscription};
+
+pub struct JetStream {
+    pub store_dir: PathBuf,
+    pub streams: RwLock<HashMap<String, Arc<Stream>>>,
+    /// Subject pattern -> stream name (in Subscription.sid) for capture.
+    capture_index: RwLock<Sublist>,
+    eph_counter: AtomicU64,
+}
+
+impl JetStream {
+    /// Create the store directory tree and replay persisted streams and
+    /// durable consumers.
+    pub fn new(store_dir: PathBuf) -> Result<Arc<Self>, JsError> {
+        std::fs::create_dir_all(store_dir.join("streams")).map_err(|e| {
+            JsError::internal(format!(
+                "cannot create store dir {}: {}",
+                store_dir.display(),
+                e
+            ))
+        })?;
+        let js = Arc::new(Self {
+            store_dir,
+            streams: RwLock::new(HashMap::new()),
+            capture_index: RwLock::new(Sublist::new()),
+            eph_counter: AtomicU64::new(0),
+        });
+
+        let root = js.store_dir.join("streams");
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                match Stream::load(name, &path) {
+                    Ok(s) => {
+                        // Restore durable consumers.
+                        if let Some(dir) = &s.dir {
+                            if let Ok(cons) = std::fs::read_dir(dir.join("consumers")) {
+                                for c in cons.flatten() {
+                                    let cpath = c.path();
+                                    let Some(cname) = cpath.file_name().and_then(|n| n.to_str())
+                                    else {
+                                        continue;
+                                    };
+                                    match Consumer::load(&s, cname, &cpath) {
+                                        Ok(c) => {
+                                            s.consumers
+                                                .write()
+                                                .unwrap()
+                                                .insert(cname.to_string(), c);
+                                        }
+                                        Err(e) => tracing::error!(
+                                            consumer = cname,
+                                            error = %e.description,
+                                            "failed to load consumer"
+                                        ),
+                                    }
+                                }
+                            }
+                        }
+                        tracing::info!(stream = name, "restored JetStream stream");
+                        js.register_stream(s);
+                    }
+                    Err(e) => {
+                        tracing::error!(stream = name, error = %e.description, "failed to load stream");
+                    }
+                }
+            }
+        }
+        Ok(js)
+    }
+
+    fn register_stream(&self, s: Arc<Stream>) {
+        let mut idx = self.capture_index.write().unwrap();
+        for subj in &s.subjects {
+            let _ = idx.insert(Subscription::new(0, s.name.clone(), subj.clone(), None));
+        }
+        drop(idx);
+        self.streams.write().unwrap().insert(s.name.clone(), s);
+    }
+
+    fn unregister_stream(&self, name: &str, subjects: &[String]) {
+        {
+            let mut idx = self.capture_index.write().unwrap();
+            for subj in subjects {
+                idx.remove(subj, 0, name);
+            }
+        }
+        self.streams.write().unwrap().remove(name);
+    }
+
+    // ------------------------------------------------------------------
+    // API surface
+    // ------------------------------------------------------------------
+
+    /// Handle a `$JS.API.*` request. MSG.NEXT streams messages to the
+    /// reply inbox; everything else gets a single JSON response.
+    pub fn handle_api(&self, server: &Server, subject: &str, reply: Option<&str>, payload: &[u8]) {
+        let tokens: Vec<&str> = subject.split('.').collect();
+        // $JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>
+        if tokens.len() == 7 && tokens[2] == "CONSUMER" && tokens[3] == "MSG" && tokens[4] == "NEXT"
+        {
+            let Some(reply) = reply else { return };
+            let (stream, consumer) = {
+                let streams = self.streams.read().unwrap();
+                let Some(stream) = streams.get(tokens[5]).cloned() else {
+                    return;
+                };
+                let c = {
+                    let consumers = stream.consumers.read().unwrap();
+                    consumers.get(tokens[6]).cloned()
+                };
+                let Some(c) = c else {
+                    // Unknown consumer: answer with an error so the client
+                    // doesn't just time out.
+                    let resp = JsError::not_found(10014, "consumer not found").json();
+                    if let Ok(body) = serde_json::to_vec(&resp) {
+                        server.deliver_internal(reply, None, None, &body);
+                    }
+                    return;
+                };
+                (stream, c)
+            };
+            consumer.pull(server, &stream, payload, reply);
+            return;
+        }
+
+        let Some(reply) = reply else { return };
+        let resp = self.dispatch(&tokens, payload);
+        if let Ok(body) = serde_json::to_vec(&resp) {
+            server.deliver_internal(reply, None, None, &body);
+        }
+    }
+
+    fn dispatch(&self, tokens: &[&str], payload: &[u8]) -> serde_json::Value {
+        match tokens.get(2).copied() {
+            Some("INFO") if tokens.len() == 3 => self.account_info(),
+            Some("STREAM") => self.stream_api(&tokens[3..], payload),
+            Some("CONSUMER") => self.consumer_api(&tokens[3..], payload),
+            _ => JsError::not_found(10000, "unknown JetStream API subject").json(),
+        }
+    }
+
+    fn account_info(&self) -> serde_json::Value {
+        let streams = self.streams.read().unwrap();
+        let mut storage = 0u64;
+        let mut consumers = 0usize;
+        for s in streams.values() {
+            storage += s.store.lock().unwrap().bytes();
+            consumers += s.consumers.read().unwrap().len();
+        }
+        serde_json::json!({
+            "type": "io.nats.jetstream.api.v1.account_info_response",
+            "memory": 0,
+            "storage": storage,
+            "streams": streams.len(),
+            "consumers": consumers,
+            "limits": { "max_memory": -1, "max_storage": -1 },
+            "reserved_memory": 0,
+            "reserved_storage": 0,
+            "domain": "",
+            "tier": "R1",
+        })
+    }
+
+    fn stream_api(&self, t: &[&str], payload: &[u8]) -> serde_json::Value {
+        let op = match t.first().copied() {
+            Some(op) => op,
+            None => return JsError::not_found(10000, "malformed stream API subject").json(),
+        };
+        match op {
+            "CREATE" => {
+                let Some(name) = t.get(1).copied() else {
+                    return JsError::bad_request(10027, "stream name required").json();
+                };
+                let cfg: serde_json::Value = if payload.is_empty() {
+                    serde_json::json!({})
+                } else {
+                    match serde_json::from_slice(payload) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            return JsError::bad_request(10003, &format!("bad json: {}", e)).json()
+                        }
+                    }
+                };
+                // Idempotent create (official clients call add_stream freely).
+                if let Some(existing) = self.streams.read().unwrap().get(name) {
+                    let new_subjects: Vec<String> = cfg
+                        .get("subjects")
+                        .and_then(|s| s.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if new_subjects.is_empty() || new_subjects == existing.subjects {
+                        return existing.info_json(
+                            "io.nats.jetstream.api.v1.stream_create_response",
+                            Some(false),
+                        );
+                    }
+                    return JsError {
+                        code: 400,
+                        err_code: 10058,
+                        description: "stream name already in use with different subjects".into(),
+                    }
+                    .json();
+                }
+                // Subject overlap with other streams is rejected.
+                let new_subjects: Vec<String> = cfg
+                    .get("subjects")
+                    .and_then(|s| s.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                {
+                    let streams = self.streams.read().unwrap();
+                    for other in streams.values() {
+                        for a in &other.subjects {
+                            for b in &new_subjects {
+                                if subjects_overlap(a, b) {
+                                    return JsError {
+                                        code: 400,
+                                        err_code: 10065,
+                                        description: format!(
+                                            "stream subject overlaps with stream {}",
+                                            other.name
+                                        ),
+                                    }
+                                    .json();
+                                }
+                            }
+                        }
+                    }
+                }
+                match Stream::create(name, cfg, &self.store_dir) {
+                    Ok(s) => {
+                        self.register_stream(Arc::clone(&s));
+                        s.info_json(
+                            "io.nats.jetstream.api.v1.stream_create_response",
+                            Some(true),
+                        )
+                    }
+                    Err(e) => e.json(),
+                }
+            }
+            "UPDATE" => JsError {
+                code: 501,
+                err_code: 10057,
+                description: "stream update not supported in v0".into(),
+            }
+            .json(),
+            "INFO" => {
+                let Some(name) = t.get(1).copied() else {
+                    return JsError::bad_request(10027, "stream name required").json();
+                };
+                match self.streams.read().unwrap().get(name) {
+                    Some(s) => s.info_json("io.nats.jetstream.api.v1.stream_info_response", None),
+                    None => JsError::not_found(10059, "stream not found").json(),
+                }
+            }
+            "DELETE" => {
+                let Some(name) = t.get(1).copied() else {
+                    return JsError::bad_request(10027, "stream name required").json();
+                };
+                let removed = self.streams.read().unwrap().get(name).cloned();
+                match removed {
+                    Some(s) => {
+                        self.unregister_stream(name, &s.subjects);
+                        s.destroy_files();
+                        serde_json::json!({
+                            "type": "io.nats.jetstream.api.v1.stream_delete_response",
+                            "success": true
+                        })
+                    }
+                    None => JsError::not_found(10059, "stream not found").json(),
+                }
+            }
+            "PURGE" => {
+                let Some(name) = t.get(1).copied() else {
+                    return JsError::bad_request(10027, "stream name required").json();
+                };
+                let streams = self.streams.read().unwrap();
+                let Some(s) = streams.get(name) else {
+                    return JsError::not_found(10059, "stream not found").json();
+                };
+                let purged = s.store.lock().unwrap().count();
+                let _ = s.store.lock().unwrap().purge();
+                serde_json::json!({
+                    "type": "io.nats.jetstream.api.v1.stream_purge_response",
+                    "success": true,
+                    "purged": purged
+                })
+            }
+            "NAMES" => {
+                let streams = self.streams.read().unwrap();
+                // Official clients filter by subject ({"subject": "..."}).
+                let filter: Option<String> = serde_json::from_slice::<serde_json::Value>(payload)
+                    .ok()
+                    .and_then(|v| v.get("subject").and_then(|s| s.as_str()).map(String::from));
+                let mut names: Vec<&String> = streams
+                    .iter()
+                    .filter(|(name, s)| match &filter {
+                        Some(subj) => s.subjects.iter().any(|pat| subjects_overlap(pat, subj)),
+                        None => {
+                            let _ = name;
+                            true
+                        }
+                    })
+                    .map(|(name, _)| name)
+                    .collect();
+                names.sort();
+                serde_json::json!({
+                    "type": "io.nats.jetstream.api.v1.stream_names_response",
+                    "streams": names,
+                    "total": names.len(),
+                    "offset": 0,
+                    "limit": 1024
+                })
+            }
+            "LIST" => {
+                let streams = self.streams.read().unwrap();
+                let infos: Vec<serde_json::Value> = streams
+                    .values()
+                    .map(|s| s.info_json("io.nats.jetstream.api.v1.stream_info_response", None))
+                    .collect();
+                serde_json::json!({
+                    "type": "io.nats.jetstream.api.v1.stream_list_response",
+                    "streams": infos,
+                    "total": infos.len(),
+                    "offset": 0,
+                    "limit": 1024
+                })
+            }
+            _ => JsError::not_found(10000, "unknown stream API").json(),
+        }
+    }
+
+    fn consumer_api(&self, t: &[&str], payload: &[u8]) -> serde_json::Value {
+        let op = match t.first().copied() {
+            Some(op) => op,
+            None => return JsError::not_found(10000, "malformed consumer API subject").json(),
+        };
+        match op {
+            // CONSUMER.CREATE.<stream>[.<name>[.<filter>]]
+            // CONSUMER.DURABLE.CREATE.<stream>.<durable>
+            "CREATE" | "DURABLE" => {
+                let (stream_name, path_name, path_filter, legacy_durable) = if op == "DURABLE" {
+                    // DURABLE.CREATE.<stream>.<durable>
+                    if t.get(1).copied() != Some("CREATE") {
+                        return JsError::bad_request(10003, "malformed durable create subject")
+                            .json();
+                    }
+                    (
+                        t.get(2).copied(),
+                        t.get(3).copied(),
+                        None,
+                        t.get(3).copied().map(String::from),
+                    )
+                } else {
+                    (
+                        t.get(1).copied(),
+                        t.get(2).copied(),
+                        t.get(3).copied(),
+                        None,
+                    )
+                };
+                let Some(stream_name) = stream_name else {
+                    return JsError::bad_request(10027, "stream name required").json();
+                };
+                let streams = self.streams.read().unwrap();
+                let Some(stream) = streams.get(stream_name).cloned() else {
+                    return JsError::not_found(10059, "stream not found").json();
+                };
+                drop(streams);
+
+                // Resolve the effective consumer name: path token first,
+                // then legacy durable, then the config body; generate an
+                // ephemeral name only when none is given anywhere.
+                let body_cfg: serde_json::Value = serde_json::from_slice(payload)
+                    .ok()
+                    .and_then(|req: serde_json::Value| req.get("config").cloned().or(Some(req)))
+                    .unwrap_or(serde_json::json!({}));
+                let cfg_name = body_cfg
+                    .get("durable_name")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| body_cfg.get("name").and_then(|v| v.as_str()))
+                    .map(String::from);
+                let effective_name = path_name
+                    .map(String::from)
+                    .or(legacy_durable.clone())
+                    .or(cfg_name);
+
+                // Idempotent create: return the existing consumer's info.
+                if let Some(nm) = &effective_name {
+                    if let Some(existing) = stream.consumers.read().unwrap().get(nm) {
+                        let mut resp = existing.info_json(&stream);
+                        resp["type"] =
+                            serde_json::json!("io.nats.jetstream.api.v1.consumer_create_response");
+                        return resp;
+                    }
+                }
+
+                let name_hint = Some(effective_name.unwrap_or_else(|| {
+                    format!(
+                        "eph_{:x}{:x}",
+                        now_ns(),
+                        self.eph_counter.fetch_add(1, Ordering::Relaxed)
+                    )
+                }));
+                match Consumer::create(
+                    &stream,
+                    name_hint,
+                    path_filter.map(String::from),
+                    legacy_durable,
+                    payload,
+                ) {
+                    Ok(c) => {
+                        let mut resp = c.info_json(&stream);
+                        resp["type"] =
+                            serde_json::json!("io.nats.jetstream.api.v1.consumer_create_response");
+                        stream.consumers.write().unwrap().insert(c.name.clone(), c);
+                        resp
+                    }
+                    Err(e) => e.json(),
+                }
+            }
+            "INFO" => {
+                let (Some(sname), Some(cname)) = (t.get(1).copied(), t.get(2).copied()) else {
+                    return JsError::bad_request(10027, "stream and consumer required").json();
+                };
+                match self.lookup_consumer(sname, cname) {
+                    Some((stream, c)) => c.info_json(&stream),
+                    None => self.consumer_missing(sname, cname),
+                }
+            }
+            "DELETE" => {
+                let (Some(sname), Some(cname)) = (t.get(1).copied(), t.get(2).copied()) else {
+                    return JsError::bad_request(10027, "stream and consumer required").json();
+                };
+                let streams = self.streams.read().unwrap();
+                let Some(stream) = streams.get(sname).cloned() else {
+                    return JsError::not_found(10059, "stream not found").json();
+                };
+                drop(streams);
+                let removed = stream.consumers.write().unwrap().remove(cname);
+                match removed {
+                    Some(c) => {
+                        c.destroy_files();
+                        serde_json::json!({
+                            "type": "io.nats.jetstream.api.v1.consumer_delete_response",
+                            "success": true
+                        })
+                    }
+                    None => JsError::not_found(10014, "consumer not found").json(),
+                }
+            }
+            "NAMES" => {
+                let Some(sname) = t.get(1).copied() else {
+                    return JsError::bad_request(10027, "stream required").json();
+                };
+                let streams = self.streams.read().unwrap();
+                let Some(stream) = streams.get(sname) else {
+                    return JsError::not_found(10059, "stream not found").json();
+                };
+                let mut names: Vec<String> =
+                    stream.consumers.read().unwrap().keys().cloned().collect();
+                names.sort();
+                serde_json::json!({
+                    "type": "io.nats.jetstream.api.v1.consumer_names_response",
+                    "consumers": names,
+                    "total": names.len(),
+                    "offset": 0,
+                    "limit": 1024
+                })
+            }
+            _ => JsError::not_found(10000, "unknown consumer API").json(),
+        }
+    }
+
+    fn lookup_consumer(&self, sname: &str, cname: &str) -> Option<(Arc<Stream>, Arc<Consumer>)> {
+        let streams = self.streams.read().unwrap();
+        let stream = streams.get(sname)?.clone();
+        drop(streams);
+        let c = stream.consumers.read().unwrap().get(cname)?.clone();
+        Some((stream, c))
+    }
+
+    fn consumer_missing(&self, sname: &str, _cname: &str) -> serde_json::Value {
+        if self.streams.read().unwrap().contains_key(sname) {
+            JsError::not_found(10014, "consumer not found").json()
+        } else {
+            JsError::not_found(10059, "stream not found").json()
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Publish-path hooks
+    // ------------------------------------------------------------------
+
+    /// Handle a publish to `$JS.ACK.*` (ack/nak of a delivered message).
+    pub fn handle_ack(&self, server: &Server, subject: &str, payload: &[u8]) {
+        let tokens: Vec<&str> = subject.split('.').collect();
+        // V1 (9 tokens): $JS.ACK.<stream>.<consumer>.<ndeliv>.<sseq>.<cseq>.<ts>.<pending>
+        // V2 (11+):      $JS.ACK.<domain>.<acchash>.<stream>.<consumer>...
+        let (si, ci, qi) = if tokens.len() >= 11 {
+            (4usize, 5usize, 7usize)
+        } else {
+            (2usize, 3usize, 5usize)
+        };
+        let (Some(sname), Some(cname), Some(sseq_s)) = (
+            tokens.get(si).copied(),
+            tokens.get(ci).copied(),
+            tokens.get(qi).copied(),
+        ) else {
+            return;
+        };
+        let Ok(sseq) = sseq_s.parse::<u64>() else {
+            return;
+        };
+        let Some((stream, c)) = self.lookup_consumer(sname, cname) else {
+            return;
+        };
+        c.process_ack(server, &stream, sseq, payload);
+    }
+
+    /// Capture a client publish into every stream whose subjects match,
+    /// feed waiting pull requests, and PubAck the reply subject if set.
+    pub fn capture(
+        &self,
+        server: &Server,
+        subject: &str,
+        headers: Option<&[u8]>,
+        payload: &[u8],
+        reply: Option<&str>,
+    ) {
+        let names: Vec<String> = {
+            let idx = self.capture_index.read().unwrap();
+            let m = idx.match_subject(subject);
+            let mut v: Vec<String> = Vec::new();
+            for s in &m.plain {
+                if !v.contains(&s.sid) {
+                    v.push(s.sid.clone());
+                }
+            }
+            v
+        };
+        if names.is_empty() {
+            return;
+        }
+        let ts = now_ns();
+        let mut first_ack: Option<(String, u64)> = None;
+        for name in &names {
+            let stream = {
+                let streams = self.streams.read().unwrap();
+                streams.get(name).cloned()
+            };
+            let Some(stream) = stream else { continue };
+            match stream.capture(subject, headers.unwrap_or(&[]), payload, ts) {
+                Ok(seq) => {
+                    if first_ack.is_none() {
+                        first_ack = Some((name.clone(), seq));
+                    }
+                    let consumers: Vec<Arc<Consumer>> =
+                        stream.consumers.read().unwrap().values().cloned().collect();
+                    for c in consumers {
+                        c.fulfill_waiting(server, &stream);
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(stream = %name, error = %e.description, "capture rejected");
+                }
+            }
+        }
+        if let (Some(reply), Some((name, seq))) = (reply, first_ack) {
+            let ack = serde_json::json!({ "stream": name, "seq": seq });
+            if let Ok(body) = serde_json::to_vec(&ack) {
+                server.deliver_internal(reply, None, None, &body);
+            }
+        }
+    }
+
+    /// Called from the server timer: expire stale pull requests and send
+    /// idle heartbeats.
+    pub fn timer_tick(&self, server: &Server) {
+        let now = now_ns();
+        let streams: Vec<Arc<Stream>> = self.streams.read().unwrap().values().cloned().collect();
+        for s in streams {
+            let consumers: Vec<Arc<Consumer>> =
+                s.consumers.read().unwrap().values().cloned().collect();
+            for c in consumers {
+                c.tick(server, now);
+            }
+        }
+    }
+}
+
+/// Do two subject patterns (possibly containing * and >) intersect?
+pub fn subjects_overlap(a: &str, b: &str) -> bool {
+    let at: Vec<&str> = a.split('.').collect();
+    let bt: Vec<&str> = b.split('.').collect();
+    let n = at.len().max(bt.len());
+    for i in 0..n {
+        match (at.get(i), bt.get(i)) {
+            (Some(&">"), _) | (_, Some(&">")) => return true,
+            (Some(x), Some(y)) => {
+                if *x == "*" || *y == "*" || x == y {
+                    continue;
+                }
+                return false;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Current time as unix nanoseconds.
+pub fn now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// RFC 3339 with nanosecond fraction (Go's default time format);
+/// 0 renders as Go's zero time.
+pub fn rfc3339_nanos(ns: u64) -> String {
+    if ns == 0 {
+        return "0001-01-01T00:00:00Z".to_string();
+    }
+    let secs = (ns / 1_000_000_000) as i64;
+    let frac = ns % 1_000_000_000;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let (y, mo, d) = civil_from_days(days);
+    if frac == 0 {
+        format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, mo, d, h, m, s)
+    } else {
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:09}Z",
+            y, mo, d, h, m, s, frac
+        )
+    }
+}
+
+/// Howard Hinnant's days -> (year, month, day) civil calendar algorithm.
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlap_detection() {
+        assert!(subjects_overlap("foo.bar", "foo.bar"));
+        assert!(subjects_overlap("foo.*", "foo.bar"));
+        assert!(subjects_overlap("foo.>", "foo.bar.baz"));
+        assert!(subjects_overlap(">", "anything"));
+        assert!(!subjects_overlap("foo.bar", "foo.baz"));
+        assert!(!subjects_overlap("foo.*", "foo.bar.baz"));
+        assert!(!subjects_overlap("foo.bar", "foo"));
+        assert!(subjects_overlap("*", "foo"));
+    }
+
+    #[test]
+    fn rfc3339_formats() {
+        assert_eq!(rfc3339_nanos(0), "0001-01-01T00:00:00Z");
+        // 2021-03-04T05:06:07Z = 1614834367 s
+        assert_eq!(
+            rfc3339_nanos(1_614_834_367_000_000_000),
+            "2021-03-04T05:06:07Z"
+        );
+        assert_eq!(
+            rfc3339_nanos(1_614_834_367_123_456_789),
+            "2021-03-04T05:06:07.123456789Z"
+        );
+        // Unix epoch
+        assert_eq!(rfc3339_nanos(1_000_000_000), "1970-01-01T00:00:01Z");
+    }
+}

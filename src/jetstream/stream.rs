@@ -1,0 +1,324 @@
+//! JetStream streams: configuration, capture, retention and state.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+
+use crate::jetstream::consumer::Consumer;
+use crate::jetstream::store::{FileStore, MemStore, MsgStore};
+
+pub struct Stream {
+    pub name: String,
+    /// Unix nanoseconds of stream creation (persisted across restarts).
+    pub created_ns: u64,
+    /// Canonical config JSON (request merged with defaults) — echoed
+    /// verbatim in API responses.
+    pub config: serde_json::Value,
+    pub subjects: Vec<String>,
+    pub max_msgs: i64,
+    pub max_bytes: i64,
+    pub max_msg_size: i64,
+    pub store: Mutex<Box<dyn MsgStore>>,
+    pub consumers: RwLock<HashMap<String, Arc<Consumer>>>,
+    /// Stream directory (file storage only); holds config.json, msgs.log
+    /// and consumers/<name>/config.json.
+    pub dir: Option<PathBuf>,
+}
+
+/// JetStream API error, rendered as the Go-compatible error envelope.
+#[derive(Debug)]
+pub struct JsError {
+    pub code: u16,
+    pub err_code: u16,
+    pub description: String,
+}
+
+impl JsError {
+    pub fn bad_request(err_code: u16, description: &str) -> Self {
+        Self {
+            code: 400,
+            err_code,
+            description: description.to_string(),
+        }
+    }
+    pub fn not_found(err_code: u16, description: &str) -> Self {
+        Self {
+            code: 404,
+            err_code,
+            description: description.to_string(),
+        }
+    }
+    pub fn internal(description: String) -> Self {
+        Self {
+            code: 500,
+            err_code: 10048,
+            description,
+        }
+    }
+    pub fn json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "type": "io.nats.jetstream.api.v1.error",
+            "error": {
+                "code": self.code,
+                "err_code": self.err_code,
+                "description": self.description,
+            }
+        })
+    }
+}
+
+impl Stream {
+    /// Create a stream for STREAM.CREATE. Validates + applies defaults,
+    /// opens (or replays) storage and persists config.json.
+    pub fn create(
+        name: &str,
+        config: serde_json::Value,
+        store_root: &Path,
+    ) -> Result<Arc<Stream>, JsError> {
+        let dir = Some(store_root.join("streams").join(name));
+        let (config, created_ns) = Self::validate_and_default(name, config, true)?;
+        let s = Self::build(name, config, dir, created_ns)?;
+        s.persist_meta();
+        Ok(s)
+    }
+
+    /// Load a persisted stream at startup: `<dir>/config.json` + msgs.log.
+    pub fn load(name: &str, dir: &Path) -> Result<Arc<Stream>, JsError> {
+        let raw = std::fs::read(dir.join("config.json"))
+            .map_err(|e| JsError::internal(format!("read config.json: {}", e)))?;
+        let meta: serde_json::Value = serde_json::from_slice(&raw)
+            .map_err(|e| JsError::internal(format!("parse config.json: {}", e)))?;
+        let config = meta.get("config").cloned().unwrap_or(serde_json::json!({}));
+        let created_ns = meta.get("created_ns").and_then(|v| v.as_u64()).unwrap_or(0);
+        let (config, _) = Self::validate_and_default(name, config, false)?;
+        let created = if created_ns > 0 {
+            created_ns
+        } else {
+            crate::jetstream::now_ns()
+        };
+        Self::build(name, config, Some(dir.to_path_buf()), created)
+    }
+
+    /// Validate the client config and merge Go-server defaults.
+    /// Returns (canonical config, created_ns for new streams).
+    fn validate_and_default(
+        name: &str,
+        mut config: serde_json::Value,
+        is_new: bool,
+    ) -> Result<(serde_json::Value, u64), JsError> {
+        // No dots allowed: stream names appear as single tokens in $JS.API
+        // subjects.
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            || name.is_empty()
+        {
+            return Err(JsError::bad_request(10027, "invalid stream name"));
+        }
+        let obj = config
+            .as_object_mut()
+            .ok_or_else(|| JsError::bad_request(10003, "stream config must be a JSON object"))?;
+        obj.insert("name".into(), serde_json::json!(name));
+
+        let subjects: Vec<String> = obj
+            .get("subjects")
+            .and_then(|s| s.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if subjects.is_empty() {
+            return Err(JsError::bad_request(
+                10030,
+                "stream needs at least one subject",
+            ));
+        }
+        for s in &subjects {
+            if !crate::sublist::subject_is_valid(s) {
+                return Err(JsError::bad_request(10032, "invalid stream subject"));
+            }
+        }
+
+        let storage = obj
+            .get("storage")
+            .and_then(|s| s.as_str())
+            .unwrap_or("file")
+            .to_string();
+        if storage != "file" && storage != "memory" {
+            return Err(JsError::bad_request(10036, "unsupported storage type"));
+        }
+        let retention = obj
+            .get("retention")
+            .and_then(|s| s.as_str())
+            .unwrap_or("limits");
+        if retention != "limits" {
+            return Err(JsError {
+                code: 501,
+                err_code: 10034,
+                description: format!("retention policy '{}' not supported in v0", retention),
+            });
+        }
+        let replicas = obj
+            .get("num_replicas")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(1);
+        if replicas != 1 {
+            return Err(JsError {
+                code: 501,
+                err_code: 10037,
+                description: "num_replicas > 1 not supported in v0 (R1 only)".into(),
+            });
+        }
+
+        // Fill Go-compatible defaults so responses round-trip through
+        // official clients.
+        let defaults = [
+            ("retention", serde_json::json!("limits")),
+            ("max_consumers", serde_json::json!(-1)),
+            ("max_msgs", serde_json::json!(-1)),
+            ("max_bytes", serde_json::json!(-1)),
+            ("max_age", serde_json::json!(0)),
+            ("max_msg_size", serde_json::json!(-1)),
+            ("storage", serde_json::json!(storage)),
+            ("discard", serde_json::json!("old")),
+            ("num_replicas", serde_json::json!(1)),
+            ("duplicate_window", serde_json::json!(0)),
+            ("sealed", serde_json::json!(false)),
+            ("deny_delete", serde_json::json!(false)),
+            ("deny_purge", serde_json::json!(false)),
+            ("allow_rollup_hdrs", serde_json::json!(false)),
+        ];
+        for (k, v) in defaults {
+            if !obj.contains_key(k) {
+                obj.insert(k.into(), v);
+            }
+        }
+        let created_ns = if is_new {
+            crate::jetstream::now_ns()
+        } else {
+            0
+        };
+        Ok((config, created_ns))
+    }
+
+    /// Build the in-memory Stream object and open its store.
+    fn build(
+        name: &str,
+        config: serde_json::Value,
+        dir: Option<PathBuf>,
+        created_ns: u64,
+    ) -> Result<Arc<Stream>, JsError> {
+        let get_i64 = |k: &str, dflt: i64| config.get(k).and_then(|v| v.as_i64()).unwrap_or(dflt);
+        let max_msgs = get_i64("max_msgs", -1);
+        let max_bytes = get_i64("max_bytes", -1);
+        let max_msg_size = get_i64("max_msg_size", -1);
+        let subjects: Vec<String> = config
+            .get("subjects")
+            .and_then(|s| s.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let storage = config
+            .get("storage")
+            .and_then(|s| s.as_str())
+            .unwrap_or("file");
+        let store: Box<dyn MsgStore> = match (storage, &dir) {
+            ("file", Some(d)) => Box::new(
+                FileStore::open(d).map_err(|e| JsError::internal(format!("store open: {}", e)))?,
+            ),
+            _ => Box::new(MemStore::new()),
+        };
+
+        Ok(Arc::new(Stream {
+            name: name.to_string(),
+            created_ns,
+            config,
+            subjects,
+            max_msgs,
+            max_bytes,
+            max_msg_size,
+            store: Mutex::new(store),
+            consumers: RwLock::new(HashMap::new()),
+            dir,
+        }))
+    }
+
+    fn persist_meta(&self) {
+        if let Some(d) = &self.dir {
+            let _ = std::fs::create_dir_all(d);
+            let meta = serde_json::json!({ "config": self.config, "created_ns": self.created_ns });
+            if let Ok(bytes) = serde_json::to_vec_pretty(&meta) {
+                let _ = std::fs::write(d.join("config.json"), bytes);
+            }
+        }
+    }
+
+    /// Capture one published message; returns the assigned stream sequence.
+    pub fn capture(
+        &self,
+        subject: &str,
+        headers: &[u8],
+        body: &[u8],
+        ts_ns: u64,
+    ) -> Result<u64, JsError> {
+        if self.max_msg_size > 0 && body.len() as i64 > self.max_msg_size {
+            return Err(JsError {
+                code: 400,
+                err_code: 10054,
+                description: "message size exceeds max_msg_size".into(),
+            });
+        }
+        let mut store = self.store.lock().unwrap();
+        let seq = store.append(subject, headers, body, ts_ns);
+        // Retention: evict oldest beyond limits (soft delete).
+        while self.max_msgs > 0 && store.count() as i64 > self.max_msgs {
+            store.drop_first();
+        }
+        while self.max_bytes > 0 && store.bytes() as i64 > self.max_bytes {
+            store.drop_first();
+        }
+        Ok(seq)
+    }
+
+    pub fn state_json(&self) -> serde_json::Value {
+        let store = self.store.lock().unwrap();
+        serde_json::json!({
+            "messages": store.count(),
+            "bytes": store.bytes(),
+            "first_seq": store.first_seq(),
+            "first_ts": crate::jetstream::rfc3339_nanos(0),
+            "last_seq": store.last_seq(),
+            "last_ts": crate::jetstream::rfc3339_nanos(0),
+            "consumer_count": self.consumers.read().unwrap().len(),
+            "num_deleted": 0,
+        })
+    }
+
+    /// StreamInfo envelope; `did_create` is set for create responses.
+    pub fn info_json(&self, resp_type: &str, did_create: Option<bool>) -> serde_json::Value {
+        let mut v = serde_json::json!({
+            "type": resp_type,
+            "config": self.config,
+            "state": self.state_json(),
+            "created": crate::jetstream::rfc3339_nanos(self.created_ns),
+            "ts": crate::jetstream::rfc3339_nanos(crate::jetstream::now_ns()),
+        });
+        if let Some(dc) = did_create {
+            v["did_create"] = serde_json::json!(dc);
+        }
+        v
+    }
+
+    /// Delete the stream's on-disk directory (file storage).
+    pub fn destroy_files(&self) {
+        if let Some(d) = &self.dir {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}

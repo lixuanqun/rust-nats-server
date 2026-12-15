@@ -66,7 +66,26 @@ pub fn subject_is_valid(subject: &str) -> bool {
     subject_tokens(subject).is_ok()
 }
 
-/// Result of matching a concrete subject against the tree.
+/// Match a concrete subject against a filter pattern that may contain
+/// `*` (one token) and a trailing `>` (remaining tokens, including none —
+/// consistent with the sublist's fwc semantics).
+pub fn subject_matches(filter: &str, subject: &str) -> bool {
+    let mut ft = filter.split('.');
+    let mut st = subject.split('.');
+    loop {
+        match (ft.next(), st.next()) {
+            (None, None) => return true,
+            (Some(">"), _) => return true,
+            (Some(f), Some(s)) => {
+                if f != "*" && f != s {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
 /// Result of matching a concrete subject against the tree.
 /// Subscriptions are shared via `Arc` so matching costs an atomic
 /// refcount bump instead of cloning strings (hot path: every publish).

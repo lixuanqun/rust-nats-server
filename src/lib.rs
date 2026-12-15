@@ -1,4 +1,5 @@
 pub mod client;
+pub mod jetstream;
 pub mod monitor;
 pub mod nkeys;
 pub mod opts;

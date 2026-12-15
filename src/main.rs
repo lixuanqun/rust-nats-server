@@ -27,6 +27,9 @@ OPTIONS:
                                 (repeatable)
         --tls-cert <FILE>       PEM certificate chain (enables client TLS)
         --tls-key <FILE>        PEM private key (with --tls-cert)
+    -J, --jetstream             Enable JetStream (persistent streams)
+        --store-dir <DIR>       JetStream storage directory
+                                (default: rust-nats-jetstream)
         --max-payload <BYTES>   Maximum payload size (default: 1048576)
         --name <NAME>           Server name reported in INFO
     -h, --help                  Print this help message
@@ -67,6 +70,20 @@ async fn main() -> Result<()> {
         rust_nats_server::route::start(Arc::clone(&server))
             .await
             .context("failed to start clustering")?;
+    }
+
+    if server.js.is_some() {
+        // Timer for pull-request expiry (408) and idle heartbeats (100).
+        let srv = Arc::clone(&server);
+        tokio::spawn(async move {
+            let mut t = tokio::time::interval(std::time::Duration::from_millis(250));
+            loop {
+                t.tick().await;
+                if let Some(js) = &srv.js {
+                    js.timer_tick(&srv);
+                }
+            }
+        });
     }
 
     server.run().await.context("server failed")
@@ -140,6 +157,12 @@ fn parse_args() -> Result<Options> {
             }
             "--tls-key" => {
                 o.tls_key = Some(args.next().context("--tls-key requires a value")?);
+            }
+            "-J" | "--jetstream" => {
+                o.jetstream = true;
+            }
+            "--store-dir" => {
+                o.store_dir = args.next().context("--store-dir requires a value")?;
             }
             "--name" => {
                 o.server_name = args.next().context("--name requires a value")?;

@@ -25,6 +25,10 @@ pub struct Options {
     pub tls_cert: Option<String>,
     /// PEM private key file for `tls_cert`.
     pub tls_key: Option<String>,
+    /// Enable JetStream (persistent streams + pull consumers).
+    pub jetstream: bool,
+    /// JetStream storage directory.
+    pub store_dir: String,
     /// Port accepting inbound route connections. Clustering is disabled
     /// when `None`.
     pub cluster_port: Option<u16>,
@@ -47,6 +51,8 @@ impl Default for Options {
             nkeys: Vec::new(),
             tls_cert: None,
             tls_key: None,
+            jetstream: false,
+            store_dir: "rust-nats-jetstream".to_string(),
             cluster_port: None,
             cluster_name: "rust-nats-cluster".to_string(),
             routes: Vec::new(),

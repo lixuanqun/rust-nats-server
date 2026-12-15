@@ -41,6 +41,8 @@ pub struct Server {
     pub started_at: i64,
     /// TLS acceptor for client connections (None = plaintext only).
     pub tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
+    /// JetStream subsystem (None = disabled).
+    pub js: Option<Arc<crate::jetstream::JetStream>>,
     subs: RwLock<Sublist>,
     clients: RwLock<HashMap<u64, Arc<ClientState>>>,
     /// Every client subscription on this server, keyed by `cid:sid`.
@@ -71,12 +73,26 @@ impl Server {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let tls_acceptor = build_tls_acceptor(&opts);
+        // JetStream fails fast on invalid storage configuration.
+        let js = if opts.jetstream {
+            let dir = std::path::PathBuf::from(&opts.store_dir);
+            match crate::jetstream::JetStream::new(dir.clone()) {
+                Ok(js) => {
+                    tracing::info!(store = %dir.display(), "JetStream enabled");
+                    Some(js)
+                }
+                Err(e) => panic!("JetStream init failed: {}", e.description),
+            }
+        } else {
+            None
+        };
         Arc::new(Self {
             opts,
             server_id: format!("NR{:X}", nanos),
             start: Instant::now(),
             started_at: (nanos / 1_000_000_000) as i64,
             tls_acceptor,
+            js,
             subs: RwLock::new(Sublist::new()),
             clients: RwLock::new(HashMap::new()),
             local_subs: RwLock::new(HashMap::new()),
@@ -260,12 +276,9 @@ impl Server {
 
     // ---- publishing ----
 
-    /// Route a client-published message: local plain subscribers always get
-    /// a copy; each queue group (local members + remote route weights) gets
-    /// exactly ONE cluster-wide delivery via weighted selection, matching
-    /// the Go server's semantics. Returns local deliveries.
-    /// Note: route forwarding strips headers (route INFO advertises
-    /// headers:false, so peers never expect LMSG) — documented v0.1 limit.
+    /// Route a client-published message: JetStream API/ack subjects are
+    /// intercepted first; otherwise deliver locally + to routes, then
+    /// capture into matching streams. Returns local deliveries.
     pub fn publish(
         &self,
         from: u64,
@@ -284,6 +297,39 @@ impl Server {
                 .fetch_add(payload.len() as u64, Ordering::Relaxed);
         }
 
+        // JetStream interception: API requests and acks are internal.
+        if let Some(js) = &self.js {
+            if subject.starts_with("$JS.API.") {
+                js.handle_api(self, subject, reply, payload);
+                return 0;
+            }
+            if subject.starts_with("$JS.ACK.") {
+                js.handle_ack(self, subject, payload);
+                return 0;
+            }
+        }
+
+        let delivered = self.route_message(subject, reply, headers, payload);
+
+        // Capture into JetStream streams (PubAcks the reply subject if set).
+        if let Some(js) = &self.js {
+            js.capture(self, subject, headers, payload, reply);
+        }
+        delivered
+    }
+
+    /// Local plain subscribers always get a copy; each queue group (local
+    /// members + remote route weights) gets exactly ONE cluster-wide
+    /// delivery via weighted selection, matching the Go server's semantics.
+    /// Note: route forwarding strips headers (route INFO advertises
+    /// headers:false, so peers never expect LMSG) — documented v0.1 limit.
+    fn route_message(
+        &self,
+        subject: &str,
+        reply: Option<&str>,
+        headers: Option<&[u8]>,
+        payload: &[u8],
+    ) -> u64 {
         let m: Match = self.subs.read().unwrap().match_subject(subject);
         let routes = self.routes.read().unwrap();
         let clients = self.clients.read().unwrap();
@@ -373,6 +419,19 @@ impl Server {
         delivered
     }
 
+    /// Delivery of internally generated messages (JetStream API responses,
+    /// PubAcks, pull-fetch deliveries): full local + route delivery without
+    /// in-stats or JetStream capture.
+    pub fn deliver_internal(
+        &self,
+        subject: &str,
+        reply: Option<&str>,
+        headers: Option<&[u8]>,
+        payload: &[u8],
+    ) -> u64 {
+        self.route_message(subject, reply, headers, payload)
+    }
+
     /// Handle a message received from a route: local delivery only, never
     /// re-forwarded (full-mesh v0.1). `queue_filter` is the sender's directed
     /// guidance — queue groups receive the message only if named in it,
@@ -452,6 +511,7 @@ impl Server {
             "port": self.opts.port,
             "http_port": self.opts.monitor_port,
             "cluster": self.opts.cluster_name,
+            "jetstream": self.js.is_some(),
             "max_payload": self.opts.max_payload,
             "start": self.started_at,
             "uptime": fmt_uptime(self.start.elapsed()),
