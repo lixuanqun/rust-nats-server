@@ -88,6 +88,7 @@ with environment — treat these as a baseline, not a verdict.
 | JetStream object store: put/get/list/delete, multi-chunk + digests | ✅ |
 | JetStream: cluster metadata sync (streams visible + captured on every node) | ✅ |
 | JetStream: Raft-replicated streams (num_replicas 2-8, majority-acked PubAcks, openraft over the route fabric) | ✅ |
+| JetStream: durable raft log + crash/restart recovery (CRC journal, fsynced votes, idempotent apply, process-kill tested) | ✅ |
 | MQTT 3.1.1 adapter (`--mqtt-listen`, QoS 0/1/2, retained, wills, takeover, `+`/`#` level-up; paho-verified identical to Go) | ✅ |
 
 ## Quickstart
@@ -360,13 +361,24 @@ What's in v0:
   first N JS nodes by id (recorded in the stream config, synced cluster-
   wide); `STREAM.INFO` reports a `cluster` section with leader and
   replicas; leader loss triggers re-election and writes continue.
+- **Durable raft state + crash recovery**: each group member persists an
+  append-only CRC journal (log entries, votes — fsynced before ack,
+  commit marks, truncate/purge markers with compaction on snapshot),
+  the applied watermark (`sm.json`), snapshot files, and a per-stream
+  `raft-index` marker that makes crash replay idempotent — store appends
+  stay exactly-once even after `kill -9` mid-batch. The server id itself
+  is persisted in `<store_dir>/id` (Go parity), so raft node identity —
+  and therefore group membership — survives restarts. A killed node
+  restarts, rejoins the group, catches up on missed entries and
+  converges with no duplication and no loss (CI runs the real-process
+  test: crash → 2 acked writes while down → restart → exactly 5
+  messages everywhere → writes keep flowing).
 
-v0 limits (documented, on the roadmap): the raft log is in-memory —
-after a full restart the group rebuilds from scratch while stored
-messages persist (uncommitted entries are lost, committed data is not
-replayed); consumers of replicated streams are node-local (durable
-configs are not yet raft-replicated); membership is fixed at creation.
-R1 streams keep the Phase-A async-copy semantics.
+v0 limits (documented, on the roadmap): consumers of replicated streams
+are node-local (durable consumer configs are not yet raft-replicated);
+membership is fixed at creation (no automatic replacement of a
+permanently lost node). R1 streams keep the Phase-A async-copy
+semantics.
 
 ## Monitoring
 
@@ -636,7 +648,8 @@ src/
     ├── store.rs    append-only CRC-32 log + in-memory store
     ├── stream.rs   config/state/capture/retention/direct-get
     ├── consumer.rs pull (fetch/ack/waiting) + push (proactive) consumers
-    └── raft.rs     openraft integration: R>1 groups over $RNS.RAFT.* RPCs
+    └── raft.rs     openraft integration: R>1 groups over $RNS.RAFT.* RPCs,
+                    durable journal + crash-restart recovery
 ```
 
 Design notes:
@@ -650,7 +663,7 @@ Design notes:
 
 1. **Phase 2**: NKey/JWT accounts, route TLS, route pooling.
 2. **Phase 3**: JetStream (WAL-based storage + Raft replicas via `openraft`), KV, object store.
-3. **Later**: durable raft logs + consumer replication, MQTT session /
+3. **Later**: consumer replication for R>1 streams, MQTT session /
    retained persistence via JetStream, leafnode compression,
    multi-account gateways.
 

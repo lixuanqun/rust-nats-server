@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use crate::jetstream::consumer::Consumer;
@@ -40,6 +41,12 @@ pub struct Stream {
     /// Stream directory (file storage only); holds config.json, msgs.log
     /// and consumers/<name>/config.json.
     pub dir: Option<PathBuf>,
+    /// Highest raft log index already applied to this store (R>1 only).
+    /// Persisted in `<dir>/raft-index` so crash-recovery replay of the
+    /// raft journal cannot append the same message twice: the marker is
+    /// written after each applied entry, and entries with
+    /// `index <= last_raft_index` are skipped on replay.
+    pub last_raft_index: AtomicU64,
 }
 
 /// JetStream API error, rendered as the Go-compatible error envelope.
@@ -291,6 +298,15 @@ impl Stream {
             _ => Box::new(MemStore::new()),
         };
 
+        // Raft apply marker (R>1 replicas): the highest log index already
+        // folded into the store, used to skip crash-recovery replays.
+        let last_raft_index = dir
+            .as_ref()
+            .and_then(|d| std::fs::read(d.join("raft-index")).ok())
+            .and_then(|b| b.try_into().ok())
+            .map(u64::from_le_bytes)
+            .unwrap_or(0);
+
         Ok(Arc::new(Stream {
             name: name.to_string(),
             created_ns,
@@ -308,6 +324,7 @@ impl Stream {
             store: Mutex::new(store),
             consumers: RwLock::new(HashMap::new()),
             dir,
+            last_raft_index: AtomicU64::new(last_raft_index),
         }))
     }
 
@@ -455,6 +472,30 @@ impl Stream {
         // Record the msgId for future de-duplication within the window.
         if let Some(id) = msg_id {
             self.dedup.lock().unwrap().insert(id, (seq, ts_ns));
+        }
+        seq
+    }
+
+    /// Apply one raft-committed append (R>1 replicas). Exactly-once even
+    /// across crash recovery: entries whose log index is already covered
+    /// by the persisted `raft-index` marker are skipped (their store
+    /// append happened before the crash), otherwise the message is
+    /// appended and the marker advances.
+    pub fn apply_raft_entry(
+        &self,
+        index: u64,
+        subject: &str,
+        headers: &[u8],
+        body: &[u8],
+        ts_ns: u64,
+    ) -> u64 {
+        if index <= self.last_raft_index.load(Ordering::Relaxed) {
+            return self.store.lock().unwrap().last_seq();
+        }
+        let seq = self.append_committed(subject, headers, body, ts_ns);
+        self.last_raft_index.store(index, Ordering::Relaxed);
+        if let Some(d) = &self.dir {
+            let _ = std::fs::write(d.join("raft-index"), index.to_le_bytes());
         }
         seq
     }

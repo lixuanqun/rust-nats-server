@@ -165,7 +165,25 @@ impl Server {
         } else {
             None
         };
-        let server_id = format!("NR{:X}", nanos);
+        // Server identity. With JetStream enabled it is PERSISTED in
+        // `<store_dir>/id` (Go parity: the Go server keeps its id in the
+        // store dir), so raft node ids — derived from it — and the
+        // raft_members lists stored in replicated stream configs stay
+        // valid across restarts. Without JS the id is per-process.
+        let server_id = match &js {
+            Some(js) => {
+                let id_file = js.store_dir.join("id");
+                match std::fs::read_to_string(&id_file) {
+                    Ok(id) if !id.trim().is_empty() => id.trim().to_string(),
+                    _ => {
+                        let id = format!("NR{:X}", nanos);
+                        let _ = std::fs::write(&id_file, &id);
+                        id
+                    }
+                }
+            }
+            None => format!("NR{:X}", nanos),
+        };
         // Gateway reply-mapping identity: _GR_.<cluster hash>.<server hash>.
         // Hashes are Go's getGWHash: first 6 bytes of sha256 mapped through
         // the base62 digit table (events.go getHashSize).

@@ -40,8 +40,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::jetstream::consumer::Consumer;
 use crate::jetstream::raft::{
-    init_membership, register_raft_node, spawn_leader_watcher, spawn_raft_node, ApplyHook,
-    JsRequest, JsResponse, RaftGroupHandle,
+    init_membership, register_raft_node, spawn_leader_watcher, spawn_raft_node,
+    spawn_raft_node_persistent, ApplyHook, JsRequest, JsResponse, RaftGroupHandle,
 };
 use crate::jetstream::stream::{JsError, Stream};
 use crate::server::Server;
@@ -62,6 +62,10 @@ pub struct JetStream {
     /// route registration, both directions). Used to pick raft group
     /// membership deterministically.
     cluster_nodes: RwLock<std::collections::BTreeSet<u64>>,
+    /// R>1 streams restored from disk whose raft groups must be respawned
+    /// once `attach` wires the engine to a server (name, raft_members
+    /// from the persisted config).
+    pending_groups: Mutex<Vec<(String, Vec<u64>)>>,
     /// Set once by Server::new (the engine is built before the Arc exists).
     server_w: RwLock<Option<Weak<Server>>>,
     self_w: RwLock<Option<Weak<JetStream>>>,
@@ -96,6 +100,7 @@ impl JetStream {
             groups: RwLock::new(HashMap::new()),
             creating: Mutex::new(HashSet::new()),
             cluster_nodes: RwLock::new(std::collections::BTreeSet::new()),
+            pending_groups: Mutex::new(Vec::new()),
             server_w: RwLock::new(None),
             self_w: RwLock::new(None),
         });
@@ -138,6 +143,23 @@ impl JetStream {
                             }
                         }
                         tracing::info!(stream = name, "restored JetStream stream");
+                        // R>1 stream: queue its raft group for respawn once
+                        // the engine is attached to a server (members come
+                        // from the persisted config's raft_members).
+                        if s.num_replicas > 1 {
+                            if let Some(arr) =
+                                s.config.get("raft_members").and_then(|v| v.as_array())
+                            {
+                                let members: Vec<u64> =
+                                    arr.iter().filter_map(|v| v.as_u64()).collect();
+                                if !members.is_empty() {
+                                    js.pending_groups
+                                        .lock()
+                                        .unwrap()
+                                        .push((name.to_string(), members));
+                                }
+                            }
+                        }
                         js.register_stream(s, None);
                     }
                     Err(e) => {
@@ -350,6 +372,13 @@ impl JetStream {
     pub fn attach(&self, server: Weak<Server>, this: Weak<JetStream>) {
         *self.server_w.write().unwrap() = Some(server);
         *self.self_w.write().unwrap() = Some(this);
+        // Restart recovery: respawn raft groups for restored R>1 streams.
+        // The durable journals carry votes/logs, so recovered nodes rejoin
+        // the existing group instead of re-initializing it.
+        let pending = std::mem::take(&mut *self.pending_groups.lock().unwrap());
+        for (name, members) in pending {
+            self.ensure_raft_group(&name, members);
+        }
     }
 
     fn server_arc(&self) -> Option<Arc<Server>> {
@@ -394,41 +423,67 @@ impl JetStream {
         let stream = self.streams.read().unwrap().get(stream_name).cloned();
         let js_w = self.self_w.read().unwrap().clone();
         let group = stream_name.to_string();
+        // Durable raft state per group per node: journal + sm.json +
+        // snapshot.json under <store>/raft/<group>/node-<id>.
+        let raft_dir = self
+            .store_dir
+            .join("raft")
+            .join(&group)
+            .join(format!("node-{}", my_id));
         tokio::spawn(async move {
-            let node = spawn_raft_node(
+            let (node, recovered) = match spawn_raft_node_persistent(
                 Arc::clone(&server),
                 group.clone(),
                 my_id,
                 Self::group_config(),
+                raft_dir.clone(),
             )
-            .await;
+            .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::error!(group = %group, error = %e,
+                        "durable raft log unavailable; falling back to in-memory");
+                    let node = spawn_raft_node(
+                        Arc::clone(&server),
+                        group.clone(),
+                        my_id,
+                        Self::group_config(),
+                    )
+                    .await;
+                    (node, false)
+                }
+            };
             // Apply hook: append committed messages to this replica's store
-            // and wake local consumers (each member serves its own).
+            // and wake local consumers (each member serves its own). The
+            // raft log index de-duplicates crash-recovery replay.
             if let Some(stream) = stream {
                 let sv = Arc::downgrade(&server);
                 node.sm
-                    .set_apply_hook(ApplyHook::new(move |req: &JsRequest| -> JsResponse {
-                        let JsRequest::AppendMsg {
-                            subject,
-                            hdrs,
-                            body,
-                            ts_ns,
-                            ..
-                        } = req;
-                        let seq = stream.append_committed(subject, hdrs, body, *ts_ns);
-                        if let Some(srv) = sv.upgrade() {
-                            let consumers: Vec<Arc<Consumer>> =
-                                stream.consumers.read().unwrap().values().cloned().collect();
-                            for c in consumers {
-                                if c.is_push() {
-                                    c.push_pump(&srv, &stream);
-                                } else {
-                                    c.fulfill_waiting(&srv, &stream);
+                    .set_apply_hook(ApplyHook::new(
+                        move |index: u64, req: &JsRequest| -> JsResponse {
+                            let JsRequest::AppendMsg {
+                                subject,
+                                hdrs,
+                                body,
+                                ts_ns,
+                                ..
+                            } = req;
+                            let seq = stream.apply_raft_entry(index, subject, hdrs, body, *ts_ns);
+                            if let Some(srv) = sv.upgrade() {
+                                let consumers: Vec<Arc<Consumer>> =
+                                    stream.consumers.read().unwrap().values().cloned().collect();
+                                for c in consumers {
+                                    if c.is_push() {
+                                        c.push_pump(&srv, &stream);
+                                    } else {
+                                        c.fulfill_waiting(&srv, &stream);
+                                    }
                                 }
                             }
-                        }
-                        JsResponse { seq }
-                    }))
+                            JsResponse { seq }
+                        },
+                    ))
                     .await;
             }
             register_raft_node(&server, &group, my_id, node.raft.clone());
@@ -448,24 +503,38 @@ impl JetStream {
                     .insert(group.clone(), Arc::clone(&handle));
                 js.creating.lock().unwrap().remove(&group);
             }
-            // Deterministic bootstrap: the lowest-id member initializes.
-            if members.iter().min().copied() == Some(my_id) {
+            // Deterministic bootstrap: the lowest-id member initializes —
+            // but never on restart (the durable log already carries the
+            // membership; re-initializing would fork the group).
+            if !recovered && members.iter().min().copied() == Some(my_id) {
                 let set: std::collections::BTreeSet<u64> = members.into_iter().collect();
                 if let Err(e) = init_membership(&node.raft, set).await {
                     tracing::debug!(group = %group, error = %e, "group initialize skipped");
                 }
             }
-            tracing::info!(group = %group, node = my_id, "raft group member started");
+            tracing::info!(group = %group, node = my_id, recovered, "raft group member started");
         });
     }
 
-    /// Shut a stream's raft group down (stream deleted here or on a peer).
+    /// Shut a stream's raft group down (stream deleted here or on a peer)
+    /// and remove its durable state so a later stream with the same name
+    /// starts a fresh group instead of "recovering" a stale one.
     pub fn shutdown_group(&self, server: &Server, stream_name: &str) {
         if let Some(g) = self.groups.write().unwrap().remove(stream_name) {
             server.unregister_raft_endpoint(stream_name, g.node_id);
             let raft = g.raft.clone();
+            let dir = self.store_dir.join("raft").join(stream_name);
             tokio::spawn(async move {
                 raft.shutdown().await.ok();
+                // The journal file handle dies with the raft core task;
+                // retry briefly (Windows keeps files locked until then).
+                for _ in 0..20 {
+                    match std::fs::remove_dir_all(&dir) {
+                        Ok(()) => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                        Err(_) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+                    }
+                }
             });
         }
         self.creating.lock().unwrap().remove(stream_name);
