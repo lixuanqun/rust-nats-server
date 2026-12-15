@@ -97,10 +97,23 @@ pub struct Server {
     raft_endpoints: RwLock<HashMap<String, Arc<dyn crate::jetstream::raft::RaftEndpoint>>>,
     /// Pending raft RPC responses keyed by reply subject.
     raft_pending: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Vec<u8>>>>,
+    /// Live MQTT sessions keyed by session id (see crate::mqtt).
+    mqtt_sessions: RwLock<HashMap<u64, Arc<crate::mqtt::MqttSession>>>,
+    /// MQTT client_id -> session id, for same-id takeover (Go parity).
+    mqtt_by_client: RwLock<HashMap<String, u64>>,
+    /// Interest of every MQTT subscription (global account, plain subs
+    /// only). Kept apart from `subs`: MQTT delivery is PUBLISH frames,
+    /// not NATS MSG frames, and MQTT has no queue groups.
+    mqtt_subs: RwLock<Sublist>,
+    /// In-memory retained MQTT messages: subject -> (qos, payload).
+    /// v0: server-local, not persisted (Go uses the `$MQTT_rmsgs`
+    /// JetStream stream); documented limitation.
+    mqtt_retained: RwLock<HashMap<String, (u8, Vec<u8>)>>,
     next_client_id: AtomicU64,
     next_route_id: AtomicU64,
     next_leaf_id: AtomicU64,
     next_gateway_id: AtomicU64,
+    next_mqtt_id: AtomicU64,
     /// Gateway TLS: like route TLS the handshake precedes ALL protocol
     /// bytes (Go: doTLSHandshake before any INFO on gateway conns).
     pub gw_tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
@@ -199,10 +212,15 @@ impl Server {
             gateways_in: RwLock::new(HashMap::new()),
             raft_endpoints: RwLock::new(HashMap::new()),
             raft_pending: Mutex::new(HashMap::new()),
+            mqtt_sessions: RwLock::new(HashMap::new()),
+            mqtt_by_client: RwLock::new(HashMap::new()),
+            mqtt_subs: RwLock::new(Sublist::new()),
+            mqtt_retained: RwLock::new(HashMap::new()),
             next_client_id: AtomicU64::new(1),
             next_route_id: AtomicU64::new(1),
             next_leaf_id: AtomicU64::new(1),
             next_gateway_id: AtomicU64::new(1),
+            next_mqtt_id: AtomicU64::new(1),
             gw_tls_acceptor,
             gw_tls_connector,
             gw_reply_prefix,
@@ -999,6 +1017,8 @@ impl Server {
         // advertised interest matches; queue groups delivered above are
         // excluded so each remote cluster delivers its own single copy.
         self.fanout_to_gateways(account, subject, reply, headers, payload, &delivered_q);
+        // MQTT subscribers on this server (plain subs, global account).
+        self.fanout_to_mqtt(account, subject, frame_subject, payload);
 
         self.out_msgs.fetch_add(delivered, Ordering::Relaxed);
         self.out_bytes.fetch_add(out_bytes, Ordering::Relaxed);
@@ -1108,6 +1128,7 @@ impl Server {
         // feeds sendMsgToGateways); queue groups already delivered here are
         // excluded so each remote cluster gets its own single delivery.
         self.fanout_to_gateways(account, subject, reply, headers, payload, &delivered_q);
+        self.fanout_to_mqtt(account, subject, subject, payload);
     }
 
     /// Handle a message received from a leafnode: local delivery, forward
@@ -1176,6 +1197,7 @@ impl Server {
         // Leaf-origin messages cross gateways too (Go: sendMsgToGateways
         // with the leaf's queue filter); groups delivered here are excluded.
         self.fanout_to_gateways(account, subject, reply, headers, payload, &delivered_q);
+        self.fanout_to_mqtt(account, subject, subject, payload);
     }
 
     /// Fan a route/leaf-origin message out to leafnodes bound to `account`.
@@ -1487,6 +1509,7 @@ impl Server {
             queue_filter,
             None,
         );
+        self.fanout_to_mqtt(account, subject, subject, payload);
     }
 
     pub async fn run(self: Arc<Self>) -> std::io::Result<()> {
@@ -1516,6 +1539,113 @@ impl Server {
 
     // ---- monitoring (HTTP/JSON, mirrors the Go server's endpoints) ----
 
+    // ------------------------------------------------------------------
+    // MQTT session registry (protocol handling lives in crate::mqtt)
+    // ------------------------------------------------------------------
+
+    pub(crate) fn mqtt_subs_write(&self) -> std::sync::RwLockWriteGuard<'_, Sublist> {
+        self.mqtt_subs.write().unwrap()
+    }
+
+    pub(crate) fn next_mqtt_id(&self) -> u64 {
+        self.next_mqtt_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Register an MQTT session; returns the PREVIOUS session with the
+    /// same client_id (takeover, Go parity) so the caller can close it.
+    /// The displaced session's subscriptions are cleaned up by its own
+    /// handler when it exits.
+    pub fn register_mqtt_session(
+        &self,
+        sess: Arc<crate::mqtt::MqttSession>,
+    ) -> Option<Arc<crate::mqtt::MqttSession>> {
+        let mut byc = self.mqtt_by_client.write().unwrap();
+        let mut sessions = self.mqtt_sessions.write().unwrap();
+        let old = byc
+            .insert(sess.client_id.clone(), sess.id)
+            .and_then(|old_id| sessions.remove(&old_id));
+        sessions.insert(sess.id, sess);
+        old
+    }
+
+    /// Remove the session and all of its subscriptions. Idempotent: safe
+    /// for sessions displaced by a takeover (already out of the maps).
+    pub fn unregister_mqtt_session(&self, sess: &crate::mqtt::MqttSession) {
+        self.mqtt_sessions.write().unwrap().remove(&sess.id);
+        {
+            let mut byc = self.mqtt_by_client.write().unwrap();
+            if byc.get(&sess.client_id) == Some(&sess.id) {
+                byc.remove(&sess.client_id);
+            }
+        }
+        let mut sl = self.mqtt_subs.write().unwrap();
+        for (sid, subject) in sess.sub_snapshot() {
+            sl.remove(&subject, sess.id, &sid);
+        }
+    }
+
+    /// Deliver a message to matching MQTT subscribers as MQTT PUBLISH
+    /// frames (topic = `display` converted back from the NATS subject;
+    /// matching runs on `subject`). Global account only — MQTT v0 has no
+    /// account mapping. Plain subscribers only; MQTT has no queue groups.
+    pub(crate) fn fanout_to_mqtt(
+        &self,
+        account: &str,
+        subject: &str,
+        display: &str,
+        payload: &[u8],
+    ) {
+        if account != GLOBAL_ACCOUNT {
+            return;
+        }
+        let m = self.mqtt_subs.read().unwrap().match_subject(subject);
+        if m.plain.is_empty() {
+            return;
+        }
+        let sessions = self.mqtt_sessions.read().unwrap();
+        let topic = crate::mqtt::subject_to_mqtt_topic(display);
+        for s in &m.plain {
+            let Some(sess) = sessions.get(&s.client_id) else {
+                continue;
+            };
+            let qos = sess.granted_qos(&s.sid);
+            let pid = (qos > 0).then(|| sess.next_packet_id());
+            sess.send(crate::mqtt::publish_frame(
+                topic.as_bytes(),
+                payload,
+                qos,
+                false,
+                pid,
+            ));
+        }
+    }
+
+    pub fn mqtt_set_retained(&self, subject: String, qos: u8, payload: Vec<u8>) {
+        self.mqtt_retained
+            .write()
+            .unwrap()
+            .insert(subject, (qos, payload));
+    }
+
+    pub fn mqtt_remove_retained(&self, subject: &str) {
+        self.mqtt_retained.write().unwrap().remove(subject);
+    }
+
+    /// Retained messages whose subject matches the subscription pattern.
+    pub fn mqtt_retained_matching(&self, pattern: &str) -> Vec<(String, u8, Vec<u8>)> {
+        self.mqtt_retained
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(k, _)| crate::sublist::subject_matches(pattern, k))
+            .map(|(k, (q, p))| (k.clone(), *q, p.clone()))
+            .collect()
+    }
+
+    pub fn num_mqtt_clients(&self) -> usize {
+        self.mqtt_sessions.read().unwrap().len()
+    }
+
     pub fn varz_json(&self) -> String {
         serde_json::json!({
             "server_id": self.server_id,
@@ -1535,6 +1665,7 @@ impl Server {
             "routes": self.num_routes(),
             "leafs": self.num_leaves(),
             "gateways": self.num_gateways(),
+            "mqtt_clients": self.num_mqtt_clients(),
             "subscriptions": self.num_subs(),
             "slow_consumers": self.slow_consumers.load(Ordering::Relaxed),
             "in_msgs": self.in_msgs.load(Ordering::Relaxed),

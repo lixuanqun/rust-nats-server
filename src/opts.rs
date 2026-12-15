@@ -135,6 +135,9 @@ pub struct Options {
     /// PEM trust anchors for gateway peers; enables mutual cert
     /// verification. Without it, gateway TLS is encryption-only.
     pub gw_tls_ca: Option<String>,
+    /// Port accepting MQTT 3.1.1 clients (adapter bridging MQTT into the
+    /// NATS fabric; see the `mqtt` module). Disabled when `None`.
+    pub mqtt_listen: Option<u16>,
 }
 
 impl Default for Options {
@@ -176,6 +179,7 @@ impl Default for Options {
             gw_tls_cert: None,
             gw_tls_key: None,
             gw_tls_ca: None,
+            mqtt_listen: None,
         }
     }
 }

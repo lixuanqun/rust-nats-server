@@ -29,7 +29,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: pip install nats-py
+      - run: pip install nats-py paho-mqtt
       - name: Download official nats-server
         run: |
           V=v2.15.3
@@ -40,6 +40,7 @@ jobs:
       - run: python tests/compat/go_cluster_compat.py --go nats-server
       - run: python tests/compat/go_leaf_compat.py --go nats-server
       - run: python tests/compat/go_gateway_compat.py --go nats-server
+      - run: python tests/compat/mqtt_compat.py --go nats-server
 
   # JetStream + KV compatibility: the official nats-py client driving the
   # Rust server's $JS.API surface (streams, pull/push consumers, redelivery,

@@ -55,6 +55,7 @@ OPTIONS:
         --gateway-name <NAME>   This cluster's gateway name (enables the
                                 super-cluster gateway subsystem)
         --gateway-listen <PORT> Accept inbound gateway connections on PORT
+        --mqtt-listen <PORT>    Accept MQTT 3.1.1 clients on PORT
         --gateway-remote <R>    Remote gateway to dial: NAME@host:port
                                 (repeatable)
         --gw-tls-cert <F>       PEM cert chain for gateway TLS (handshake
@@ -134,6 +135,12 @@ async fn main() -> Result<()> {
         rust_nats_server::gateway::start(Arc::clone(&server))
             .await
             .context("failed to start gateways")?;
+    }
+
+    if server.opts.mqtt_listen.is_some() {
+        rust_nats_server::mqtt::start(Arc::clone(&server))
+            .await
+            .context("failed to start MQTT")?;
     }
 
     if server.js.is_some() {
@@ -289,6 +296,10 @@ fn parse_args() -> Result<Options> {
             "--gateway-listen" => {
                 let v = args.next().context("--gateway-listen requires a value")?;
                 o.gateway_listen = Some(v.parse().context("invalid gateway port")?);
+            }
+            "--mqtt-listen" => {
+                let v = args.next().context("--mqtt-listen requires a value")?;
+                o.mqtt_listen = Some(v.parse().context("invalid MQTT port")?);
             }
             "--gateway-remote" => {
                 // NAME@host:port (repeatable; also accepts NAME@nats://host:port)

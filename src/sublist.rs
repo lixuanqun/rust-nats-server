@@ -67,15 +67,15 @@ pub fn subject_is_valid(subject: &str) -> bool {
 }
 
 /// Match a concrete subject against a filter pattern that may contain
-/// `*` (one token) and a trailing `>` (remaining tokens, including none —
-/// consistent with the sublist's fwc semantics).
+/// `*` (one token) and a trailing `>` (one or more remaining tokens —
+/// `foo.>` does NOT match `foo` alone, verified against the Go server).
 pub fn subject_matches(filter: &str, subject: &str) -> bool {
     let mut ft = filter.split('.');
     let mut st = subject.split('.');
     loop {
         match (ft.next(), st.next()) {
             (None, None) => return true,
-            (Some(">"), _) => return true,
+            (Some(">"), Some(_)) => return true,
             (Some(f), Some(s)) => {
                 if f != "*" && f != s {
                     return false;
@@ -206,24 +206,19 @@ fn match_str(level: &Level, subject: &str, m: &mut Match) {
     if let Some(n) = level.nodes.get(tok) {
         match rest {
             Some(r) => match_str(n, r, m),
-            None => {
-                add_subs(n, m);
-                // `foo.>` also matches `foo` alone in NATS.
-                if let Some(fwc) = &n.fwc {
-                    collect_all(fwc, m);
-                }
-            }
+            // Subject ends here: only exact subs on this node match. The
+            // node's fwc child (`foo.>`) requires at least one more token
+            // — verified against the Go server, which does NOT deliver a
+            // publish on `foo` to `foo.>` subscribers.
+            None => add_subs(n, m),
         }
     }
     if let Some(p) = &level.pwc {
         match rest {
             Some(r) => match_str(p, r, m),
-            None => {
-                add_subs(p, m);
-                if let Some(fwc) = &p.fwc {
-                    collect_all(fwc, m);
-                }
-            }
+            // Same rule for the pwc node's fwc child (`foo.*.>` needs at
+            // least one token after the `*`).
+            None => add_subs(p, m),
         }
     }
     if let Some(f) = &level.fwc {
@@ -293,6 +288,26 @@ mod tests {
         assert_eq!(sl.match_subject("foo.bar").plain.len(), 1);
         assert_eq!(sl.match_subject("foo.bar.baz").plain.len(), 1);
         assert!(sl.match_subject("baz").is_empty());
+        // `>` consumes one or more tokens: "foo.>" must NOT match "foo"
+        // (Go server parity, verified empirically).
+        assert!(sl.match_subject("foo").is_empty());
+    }
+
+    #[test]
+    fn full_wildcard_needs_a_token_after_pwc() {
+        let mut sl = Sublist::new();
+        sl.insert(sub(1, "a", "foo.*.>")).unwrap();
+        assert!(sl.match_subject("foo.bar").is_empty());
+        assert_eq!(sl.match_subject("foo.bar.baz").plain.len(), 1);
+    }
+
+    #[test]
+    fn subject_matches_fwc_semantics() {
+        assert!(subject_matches("foo.>", "foo.bar"));
+        assert!(!subject_matches("foo.>", "foo"));
+        assert!(!subject_matches("foo.*.>", "foo.bar"));
+        assert!(subject_matches("foo.*.>", "foo.bar.baz"));
+        assert!(subject_matches(">", "anything"));
     }
 
     #[test]

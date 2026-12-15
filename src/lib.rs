@@ -4,6 +4,7 @@ pub mod jetstream;
 pub mod jwt;
 pub mod leaf;
 pub mod monitor;
+pub mod mqtt;
 pub mod nkeys;
 pub mod opts;
 pub mod proto;

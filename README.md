@@ -88,7 +88,7 @@ with environment — treat these as a baseline, not a verdict.
 | JetStream object store: put/get/list/delete, multi-chunk + digests | ✅ |
 | JetStream: cluster metadata sync (streams visible + captured on every node) | ✅ |
 | JetStream: Raft-replicated streams (num_replicas 2-8, majority-acked PubAcks, openraft over the route fabric) | ✅ |
-| MQTT protocol support | ⬜ Phase 3 |
+| MQTT 3.1.1 adapter (`--mqtt-listen`, QoS 0/1/2, retained, wills, takeover, `+`/`#` level-up; paho-verified identical to Go) | ✅ |
 
 ## Quickstart
 
@@ -148,6 +148,7 @@ client.publish("foo.bar", "hello".into()).await?;
 -J, --jetstream             Enable JetStream (persistent streams)
     --store-dir <DIR>       JetStream storage directory
                             (default: rust-nats-jetstream)
+    --mqtt-listen <PORT>    Accept MQTT 3.1.1 clients on PORT
     --max-payload <BYTES>   Maximum payload size (default: 1048576)
     --name <NAME>           Server name reported in INFO
 ```
@@ -562,6 +563,48 @@ wildcard pubsub, queue groups, request/reply both ways (exercising the
 Current v0 limits: `$G` account only, no gossip-driven discovery beyond
 the implicit dial-back, no gateway auth/TLS-pinned certs.
 
+## MQTT
+
+`--mqtt-listen <PORT>` opens an MQTT **3.1.1** listener that bridges MQTT
+clients into the NATS fabric. Topics share the NATS subject space using
+the Go server's exact conversion rules (`mqttToNATSSubjectConversion`):
+
+| MQTT topic | NATS subject | Rule |
+|---|---|---|
+| `foo/bar` | `foo.bar` | `/` → `.` |
+| `/foo` | `/.foo` | leading `/` → `/.` |
+| `foo/` | `foo./` | trailing `/` → `./` |
+| `foo//bar` | `foo./.bar` | doubled `/` → `./.` |
+| `foo.bar` | `foo//bar` | `.` → `//` |
+| `a/+/b` (filter) | `a.*.b` | `+` → `*` |
+| `a/#` (filter) | `a.>` **+** `a` | `#` → `>` plus a level-up sub (`#` matches the parent) |
+
+So an MQTT publish on `sensors/kitchen/temp` is a plain NATS publish on
+`sensors.kitchen.temp`: NATS clients, routes, leafnodes, gateways and
+JetStream capture all see it, and the reverse direction converts subjects
+back to topics on delivery. Whitespace/DEL in topics, wildcards in publish
+topics, and `$MQTT.` internal subjects are rejected like the Go server.
+
+Supported: CONNECT/CONNACK (3.1 + 3.1.1, return codes 0/1/2/4/5),
+username/password mapped onto `--user` credentials, PUBLISH QoS 0/1
+(PUBACK) and inbound QoS 2 (PUBREC/PUBREL/PUBCOMP), SUBSCRIBE/SUBACK
+(QoS 2 requests granted as 1), UNSUBSCRIBE, PINGREQ, DISCONNECT, retained
+messages (empty payload clears), will messages (suppressed on clean
+DISCONNECT and on takeover), same-client-id session takeover, and
+keepalive enforcement (1.5×, [MQTT-3.1.2-22]).
+
+Verified with **paho-mqtt** running the identical check battery against
+this server and the real Go nats-server (CI `go-compat` job,
+[`tests/compat/mqtt_compat.py`](tests/compat/mqtt_compat.py)): pub/sub,
+wildcard level-up, both cross-protocol directions incl. escape
+round-trips, retained, wills, takeover — 18/18 identical.
+
+Current v0 limits (Go persists these in JetStream streams): retained
+messages and sessions are **in-memory, server-local** — no JS-backed
+persistence, no persistent sessions (clean_session semantics only, session
+present always 0), no outbound QoS 2, no shared subscriptions, MQTT 5 is
+rejected with CONNACK code 1.
+
 ## Development
 
 ```bash
@@ -584,6 +627,7 @@ src/
 ├── route.rs        clustering: Go route protocol, HMSG, route TLS
 ├── leaf.rs         leafnodes: LS±/LMSG/HMSG protocol, hub + spoke roles
 ├── gateway.rs      super-cluster gateways: InterestOnly, _GR_ reply mapping
+├── mqtt.rs         MQTT 3.1.1 adapter: codec, sessions, retained, wills
 ├── monitor.rs      hand-rolled HTTP server for /varz /connz /subsz /healthz
 ├── nkeys.rs        strkey codec, nonce, Ed25519 verification
 ├── jwt.rs          NATS JWT v2 decode/verify, account chains, permissions
@@ -606,8 +650,9 @@ Design notes:
 
 1. **Phase 2**: NKey/JWT accounts, route TLS, route pooling.
 2. **Phase 3**: JetStream (WAL-based storage + Raft replicas via `openraft`), KV, object store.
-3. **Later**: MQTT support, durable raft logs + consumer replication,
-   leafnode compression, multi-account gateways.
+3. **Later**: durable raft logs + consumer replication, MQTT session /
+   retained persistence via JetStream, leafnode compression,
+   multi-account gateways.
 
 ## License
 
