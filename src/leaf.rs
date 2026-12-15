@@ -26,7 +26,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Notify};
 
@@ -229,7 +229,7 @@ pub async fn dial_loop(server: Arc<Server>, addr: String) {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
                 tracing::info!(%addr, "leafnode connected (outbound)");
-                if let Err(e) = handle_leaf(Arc::clone(&server), stream, true).await {
+                if let Err(e) = handle_leaf_dial(Arc::clone(&server), stream, &addr).await {
                     tracing::warn!(%addr, error = %e, "leafnode closed");
                 }
             }
@@ -258,36 +258,102 @@ pub async fn accept_leaves(server: Arc<Server>, listener: TcpListener) -> std::i
         let adv = format!("nats-leaf://{}:{}", adv_host, local.port());
         tracing::debug!(%peer, "inbound leafnode connection");
         tokio::spawn(async move {
-            if let Err(e) = handle_leaf_with_url(srv, stream, false, adv).await {
+            if let Err(e) = handle_leaf_accept(srv, stream, adv).await {
                 tracing::debug!(%peer, error = %e, "leafnode closed");
             }
         });
     }
 }
 
-/// Drive one leafnode connection through handshake and steady state.
-async fn handle_leaf<S>(server: Arc<Server>, stream: S, did_solicit: bool) -> Result<(), String>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
-    let adv = format!(
-        "nats-leaf://{}:{}",
-        server.opts.host,
-        server.opts.leaf_listen.unwrap_or(0)
+/// Hub side: send plaintext INFO (carrying `tls_required` when leafnode
+/// TLS is configured), upgrade to TLS if so, then run the steady state.
+/// Go parity: leafnode.go sends INFO via sendProtoNow BEFORE
+/// doTLSServerHandshake — client-style upgrade, not route-style tunnel.
+async fn handle_leaf_accept(
+    server: Arc<Server>,
+    mut stream: TcpStream,
+    advertise_url: String,
+) -> Result<(), String> {
+    let leaf_id = server.next_leaf_id();
+    let info_line = format!(
+        "INFO {}\r\n",
+        leaf_info_json(&server, leaf_id, &advertise_url)
     );
-    handle_leaf_with_url(server, stream, did_solicit, adv).await
+    stream
+        .write_all(info_line.as_bytes())
+        .await
+        .map_err(|e| format!("cannot send leafnode INFO: {}", e))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("cannot flush leafnode INFO: {}", e))?;
+    match &server.leaf_tls_acceptor {
+        Some(acc) => match acc.accept(stream).await {
+            Ok(tls) => steady_leaf(&server, tls, leaf_id, None, Vec::new()).await,
+            Err(e) => Err(format!("leafnode TLS handshake failed: {}", e)),
+        },
+        None => steady_leaf(&server, stream, leaf_id, None, Vec::new()).await,
+    }
 }
 
-async fn handle_leaf_with_url<S>(
+/// Spoke side: read the hub's plaintext INFO, upgrade to TLS when it says
+/// `tls_required`, then send CONNECT (inside the tunnel when upgraded).
+async fn handle_leaf_dial(
     server: Arc<Server>,
+    stream: TcpStream,
+    addr: &str,
+) -> Result<(), String> {
+    let leaf_id = server.next_leaf_id();
+    let (rd, wr) = stream.into_split();
+    let mut br = tokio::io::BufReader::new(rd);
+    let mut info_line = String::new();
+    tokio::time::timeout(Duration::from_secs(10), br.read_line(&mut info_line))
+        .await
+        .map_err(|_| "timed out waiting for hub INFO".to_string())?
+        .map_err(|e| format!("cannot read hub INFO: {}", e))?;
+    if !info_line.starts_with("INFO ") {
+        return Err(format!("expected hub INFO, got: {}", info_line.trim()));
+    }
+    let info: serde_json::Value = serde_json::from_str(info_line["INFO ".len()..].trim())
+        .map_err(|_| "bad hub INFO json".to_string())?;
+    let leftover = br.buffer().to_vec();
+    let rd = br.into_inner();
+    let plain = rd
+        .reunite(wr)
+        .map_err(|_| "leafnode stream halves diverged".to_string())?;
+    if info.get("tls_required").and_then(|t| t.as_bool()) == Some(true) {
+        let conn = server
+            .leaf_tls_connector
+            .as_ref()
+            .ok_or("hub requires leafnode TLS but --leaf-tls-cert/key are not configured")?;
+        let host = addr.split(':').next().unwrap_or("localhost");
+        let name = rustls::pki_types::ServerName::try_from(host.to_string())
+            .or_else(|_| rustls::pki_types::ServerName::try_from("localhost".to_string()))
+            .expect("localhost is a valid server name");
+        match conn.connect(name, plain).await {
+            Ok(tls) => steady_leaf(&server, tls, leaf_id, Some(info), leftover).await,
+            Err(e) => Err(format!("leafnode TLS handshake failed: {}", e)),
+        }
+    } else {
+        steady_leaf(&server, plain, leaf_id, Some(info), leftover).await
+    }
+}
+
+/// Steady state of one leafnode connection. `hub_info` is Some on the
+/// soliciting side (already read during the handshake): the leaf is
+/// registered from it and CONNECT is sent first. On the accept side the
+/// leaf registers when the spoke's CONNECT arrives.
+async fn steady_leaf<S>(
+    server: &Server,
     stream: S,
-    did_solicit: bool,
-    advertise_url: String,
+    leaf_id: u64,
+    hub_info: Option<serde_json::Value>,
+    leftover: Vec<u8>,
 ) -> Result<(), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
-    let leaf_id = server.next_leaf_id();
+    let did_solicit = hub_info.is_some();
     let (rd, wr) = tokio::io::split(stream);
     let mut reader = tokio::io::BufReader::new(rd);
     let (tx, rx) = mpsc::channel::<Bytes>(OUT_QUEUE);
@@ -297,67 +363,66 @@ where
     // next 30s tick — and the connection would never close.
     let shutdown = Arc::new(Notify::new());
 
-    // Handshake. The hub sends INFO immediately; the soliciting side sends
-    // CONNECT (Go's hub has already queued its INFO on accept, so we do not
-    // need to wait for it before speaking).
-    let handshake = if did_solicit {
-        format!("CONNECT {}\r\n", leaf_connect_json(&server))
-    } else {
-        format!(
-            "INFO {}\r\n",
-            leaf_info_json(&server, leaf_id, &advertise_url)
-        )
-    };
-    if tx.send(Bytes::from(handshake)).await.is_err() {
-        return Err("leafnode closed during handshake".into());
-    }
-
     let mut parser = LeafParser::default();
     let mut buf = vec![0u8; 64 * 1024];
     let mut leaf: Option<Arc<Leaf>> = None;
     let heartbeat_tx = tx.clone();
 
+    // Soliciting side: speak CONNECT first — Go hubs reject any LS+ that
+    // arrives before CONNECT ("Authorization Violation", leafnode.go) —
+    // then register, which sends our LS+ snapshot.
+    if let Some(v) = &hub_info {
+        let connect = format!("CONNECT {}\r\n", leaf_connect_json(server));
+        if tx.send(Bytes::from(connect)).await.is_err() {
+            return Err("leafnode closed during handshake".into());
+        }
+        let name = v["server_name"]
+            .as_str()
+            .or_else(|| v["server_id"].as_str())
+            .unwrap_or("hub")
+            .to_string();
+        leaf = Some(register_leaf(
+            server,
+            leaf_id,
+            name,
+            v["headers"].as_bool().unwrap_or(false),
+            GLOBAL_ACCOUNT.to_string(),
+            &tx,
+            &heartbeat_tx,
+            Arc::clone(&shutdown),
+        ));
+    }
+
+    // Bytes the handshake reader buffered past the INFO line.
+    let mut initial: Vec<LeafCommand> = if leftover.is_empty() {
+        Vec::new()
+    } else {
+        parser
+            .parse(&leftover)
+            .map_err(|e| format!("leafnode protocol error: {}", e))?
+    };
+
     let result: Result<(), String> = async {
         loop {
-            let n = match reader.read(&mut buf).await {
-                Ok(0) => return Err("leafnode EOF".into()),
-                Ok(n) => n,
-                Err(e) => return Err(format!("leafnode read error: {}", e)),
+            let cmds: Vec<LeafCommand> = if !initial.is_empty() {
+                std::mem::take(&mut initial)
+            } else {
+                let n = match reader.read(&mut buf).await {
+                    Ok(0) => return Err("leafnode EOF".into()),
+                    Ok(n) => n,
+                    Err(e) => return Err(format!("leafnode read error: {}", e)),
+                };
+                parser
+                    .parse(&buf[..n])
+                    .map_err(|e| format!("leafnode protocol error: {}", e))?
             };
-            let cmds = parser
-                .parse(&buf[..n])
-                .map_err(|e| format!("leafnode protocol error: {}", e))?;
             for cmd in cmds {
                 match cmd {
-                    LeafCommand::Info(json) => {
-                        if leaf.is_some() {
-                            continue; // async INFO updates: ignored in v0
-                        }
-                        if !did_solicit {
-                            // Hubs don't expect INFO from leaves (only during
-                            // compression negotiation, which we don't speak).
-                            continue;
-                        }
-                        let v: serde_json::Value = serde_json::from_str(&json)
-                            .map_err(|_| "bad leafnode INFO json".to_string())?;
-                        if v.get("tls_required").and_then(|t| t.as_bool()) == Some(true) {
-                            return Err("hub requires leafnode TLS (not supported yet)".into());
-                        }
-                        let name = v["server_name"]
-                            .as_str()
-                            .or_else(|| v["server_id"].as_str())
-                            .unwrap_or("hub")
-                            .to_string();
-                        leaf = Some(register_leaf(
-                            &server,
-                            leaf_id,
-                            name,
-                            v["headers"].as_bool().unwrap_or(false),
-                            GLOBAL_ACCOUNT.to_string(),
-                            &tx,
-                            &heartbeat_tx,
-                            Arc::clone(&shutdown),
-                        ));
+                    LeafCommand::Info(_json) => {
+                        // Soliciting side already registered from the INFO
+                        // read during the handshake; later INFOs (hub async
+                        // updates) are ignored in v0.
+                        continue;
                     }
                     LeafCommand::Connect(json) => {
                         if leaf.is_some() || did_solicit {
@@ -403,7 +468,7 @@ where
                             .unwrap_or("leaf")
                             .to_string();
                         leaf = Some(register_leaf(
-                            &server,
+                            server,
                             leaf_id,
                             name,
                             v["headers"].as_bool().unwrap_or(false),
@@ -418,7 +483,12 @@ where
                         queue,
                         weight,
                     } => {
-                        let l = leaf.as_ref().ok_or("LS+ before leafnode handshake")?;
+                        // Go parity: LS+ arriving before CONNECT is a
+                        // protocol violation ("Authorization Violation").
+                        let Some(l) = leaf.as_ref() else {
+                            send_err(&tx, "Authorization Violation");
+                            return Err("LS+ before leafnode handshake".into());
+                        };
                         if subject == l.lds {
                             return Err("leafnode loop detected".into());
                         }
@@ -434,7 +504,10 @@ where
                         }
                     }
                     LeafCommand::LsMinus { subject, queue } => {
-                        let l = leaf.as_ref().ok_or("LS- before leafnode handshake")?;
+                        let Some(l) = leaf.as_ref() else {
+                            send_err(&tx, "Authorization Violation");
+                            return Err("LS- before leafnode handshake".into());
+                        };
                         let removed = l.apply_ls_minus(&subject, queue.as_deref());
                         if removed > 0 {
                             server.update_cluster_interest(
@@ -680,7 +753,7 @@ fn leaf_info_json(server: &Server, leaf_id: u64, advertise_url: &str) -> String 
         "port": server.opts.leaf_listen.unwrap_or(0),
         "headers": true,
         "auth_required": false,
-        "tls_required": false,
+        "tls_required": server.leaf_tls_acceptor.is_some(),
         "max_payload": server.opts.max_payload,
         "client_id": leaf_id,
         "cluster": server.opts.cluster_name,

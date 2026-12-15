@@ -26,6 +26,18 @@ struct Node {
 /// Spawn a server node. `want_leaf` opens a leafnode accept port;
 /// `leaf_remotes` are dialed in the background with automatic retry.
 async fn spawn_leaf_node(cluster: &str, want_leaf: bool, leaf_remotes: Vec<String>) -> Node {
+    spawn_leaf_node_tls(cluster, want_leaf, leaf_remotes, None).await
+}
+
+/// Like `spawn_leaf_node`, with optional (cert, key, ca) PEM paths enabling
+/// leafnode TLS on the listener and the dialer. `ca: Some` turns on mutual
+/// certificate verification (Go's leafnode ca_file behavior).
+async fn spawn_leaf_node_tls(
+    cluster: &str,
+    want_leaf: bool,
+    leaf_remotes: Vec<String>,
+    leaf_tls: Option<(String, String, Option<String>)>,
+) -> Node {
     let cl = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client_port = cl.local_addr().unwrap().port();
 
@@ -41,6 +53,9 @@ async fn spawn_leaf_node(cluster: &str, want_leaf: bool, leaf_remotes: Vec<Strin
         cluster_name: cluster.to_string(),
         leaf_listen: lport,
         leaf_remotes,
+        leaf_tls_cert: leaf_tls.as_ref().map(|(c, _, _)| c.clone()),
+        leaf_tls_key: leaf_tls.as_ref().map(|(_, k, _)| k.clone()),
+        leaf_tls_ca: leaf_tls.as_ref().and_then(|(_, _, ca)| ca.clone()),
         ..Default::default()
     };
     let server = Server::new(opts);
@@ -848,4 +863,141 @@ async fn solicited_leaf_between_two_servers() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Leafnode TLS (client-style upgrade: plaintext INFO first, then handshake)
+// ---------------------------------------------------------------------------
+
+static CERT_DIR_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Self-signed cert with localhost SANs (same generator as the cluster TLS
+/// tests); doubles as its own trust anchor for the mutual-verification case.
+fn write_leaf_certs() -> (String, String) {
+    let n = CERT_DIR_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "rust-nats-ltls-{}-{}-{}",
+        std::process::id(),
+        nanos,
+        n
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    params.subject_alt_names = vec![
+        rcgen::SanType::DnsName("localhost".try_into().unwrap()),
+        rcgen::SanType::IpAddress(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1))),
+    ];
+    let key_pair = rcgen::KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key_pair).unwrap();
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    std::fs::write(&cert_path, cert.pem()).unwrap();
+    std::fs::write(&key_path, key_pair.serialize_pem()).unwrap();
+    (
+        cert_path.to_string_lossy().to_string(),
+        key_path.to_string_lossy().to_string(),
+    )
+}
+
+#[tokio::test]
+async fn leaf_tls_encrypts_link() {
+    let (cert, key) = write_leaf_certs();
+    let certs = (cert, key, None);
+    let hub = spawn_leaf_node_tls(CLUSTER, true, vec![], Some(certs.clone())).await;
+    let spoke = spawn_leaf_node_tls(
+        "leaf-test-spoke",
+        false,
+        vec![format!("nats-leaf://127.0.0.1:{}", hub.leaf_port.unwrap())],
+        Some(certs),
+    )
+    .await;
+    wait_leaves(&hub.server, 1).await;
+
+    // Pub/sub must work across the encrypted leaf link.
+    let mut sub_hub = Raw::connect(hub.client_port).await;
+    sub_hub.send("SUB tls.leaf 1\r\n").await;
+    sub_hub.flush().await;
+    let mut pub_spoke = Raw::connect(spoke.client_port).await;
+    let mut deadline = 0;
+    loop {
+        pub_spoke.send_pub("tls.leaf", b"encrypted").await;
+        match tokio::time::timeout(Duration::from_millis(300), sub_hub.next_msg()).await {
+            Ok(m) => {
+                assert_eq!(m.subject, "tls.leaf");
+                assert_eq!(m.payload, b"encrypted");
+                break;
+            }
+            Err(_) => {
+                deadline += 1;
+                assert!(deadline < 20, "TLS leaf delivery never arrived");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn leaf_tls_ca_mutual_verification() {
+    // Both sides validate peers against the cert as trust anchor: the
+    // spoke checks the hub's server cert, the hub requires + verifies the
+    // spoke's client cert (Go's leafnode ca_file semantics).
+    let (cert, key) = write_leaf_certs();
+    let certs = (cert.clone(), key.clone(), Some(cert));
+    let hub = spawn_leaf_node_tls(CLUSTER, true, vec![], Some(certs.clone())).await;
+    let spoke = spawn_leaf_node_tls(
+        "leaf-test-spoke",
+        false,
+        vec![format!("nats-leaf://127.0.0.1:{}", hub.leaf_port.unwrap())],
+        Some(certs),
+    )
+    .await;
+    wait_leaves(&hub.server, 1).await;
+
+    let mut sub_spoke = Raw::connect(spoke.client_port).await;
+    sub_spoke.send("SUB mtls.leaf 1\r\n").await;
+    sub_spoke.flush().await;
+    let mut pub_hub = Raw::connect(hub.client_port).await;
+    let mut deadline = 0;
+    loop {
+        pub_hub.send_pub("mtls.leaf", b"mutual").await;
+        match tokio::time::timeout(Duration::from_millis(300), sub_spoke.next_msg()).await {
+            Ok(m) => {
+                assert_eq!(m.payload, b"mutual");
+                break;
+            }
+            Err(_) => {
+                deadline += 1;
+                assert!(deadline < 20, "mTLS leaf delivery never arrived");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn leaf_tls_rejects_plaintext_spoke() {
+    // TLS hub; plaintext spoke: the spoke reads tls_required but has no
+    // connector configured, so no link may form on either side.
+    let (cert, key) = write_leaf_certs();
+    let hub = spawn_leaf_node_tls(CLUSTER, true, vec![], Some((cert, key, None))).await;
+    let spoke = spawn_leaf_node(
+        "leaf-test-spoke",
+        false,
+        vec![format!("nats-leaf://127.0.0.1:{}", hub.leaf_port.unwrap())],
+    )
+    .await;
+    // The dial loop retries; give it several attempts.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        hub.server.num_leaves(),
+        0,
+        "TLS hub accepted a plaintext spoke"
+    );
+    assert_eq!(
+        spoke.server.num_leaves(),
+        0,
+        "plaintext spoke established a TLS link"
+    );
 }

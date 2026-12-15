@@ -22,6 +22,7 @@ source or download from https://github.com/nats-io/nats-server/releases).
 import argparse
 import asyncio
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -168,31 +169,94 @@ async def scenario_tests(go_port: int, rust_port: int, label: str):
     return ok
 
 
-def run_scenario(label: str, go_bin: str, rust_bin: str, base: int):
+def make_leaf_certs(workdir: str):
+    """Two-tier PKI: a self-signed CA issues a leaf cert with SANs for
+    localhost/127.0.0.1 and both EKUs (rustls/webpki reject CA:TRUE certs
+    in the end-entity role, so CA and leaf must be separate). None if
+    openssl is absent."""
+    ca_cert = os.path.join(workdir, "ca.pem")
+    ca_key = os.path.join(workdir, "ca-key.pem")
+    leaf_cert = os.path.join(workdir, "leaf.pem")
+    leaf_key = os.path.join(workdir, "leaf-key.pem")
+    csr = os.path.join(workdir, "leaf.csr")
+    ext = os.path.join(workdir, "leaf.ext")
+    try:
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", ca_key, "-out", ca_cert, "-days", "2",
+             "-subj", "/CN=leaf-compat-ca"],
+            check=True, capture_output=True, timeout=60,
+        )
+        subprocess.run(
+            ["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", leaf_key, "-out", csr, "-subj", "/CN=localhost"],
+            check=True, capture_output=True, timeout=60,
+        )
+        with open(ext, "w") as f:
+            f.write(
+                "basicConstraints=CA:FALSE\n"
+                "subjectAltName=DNS:localhost,IP:127.0.0.1\n"
+                "extendedKeyUsage=serverAuth,clientAuth\n"
+            )
+        subprocess.run(
+            ["openssl", "x509", "-req", "-in", csr,
+             "-CA", ca_cert, "-CAkey", ca_key, "-CAcreateserial",
+             "-out", leaf_cert, "-days", "2", "-extfile", ext],
+            check=True, capture_output=True, timeout=60,
+        )
+        return leaf_cert, leaf_key, ca_cert
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
+        print(f"WARN  openssl unavailable, skipping TLS scenarios: {e}", flush=True)
+        return None
+
+
+def run_scenario(label: str, go_bin: str, rust_bin: str, base: int, tls=None):
     go_port, go_leaf, go_mon = base, base + 3000, base + 5000
     rust_port, rust_leaf, rust_mon = base + 1, base + 3001, base + 5001
-    go_dials = label.startswith("A")  # A: go is the leaf, rust is the hub
+    go_dials = label in ("A", "C")  # A/C: go is the leaf, rust is the hub
 
     conf = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)
+    if tls:
+        leaf_c, leaf_k, ca_c = (p.replace(os.sep, "/") for p in tls)
+        tls_conf = f"""
+    tls {{
+      cert_file: "{leaf_c}"
+      key_file: "{leaf_k}"
+      ca_file: "{ca_c}"
+      timeout: 5
+    }}"""
+    else:
+        tls_conf = ""
     if go_dials:
-        # Go solicits the Rust hub.
+        # Go solicits the Rust hub (remote-level tls block when TLS).
         conf.write(
             f"""
 port: {go_port}
 leafnodes {{
   remotes [
-    {{ url: "nats-leaf://127.0.0.1:{rust_leaf}" }}
+    {{ url: "nats-leaf://127.0.0.1:{rust_leaf}"{tls_conf} }}
   ]
 }}
 """
         )
     else:
-        # Go accepts; Rust solicits.
+        # Go accepts; Rust solicits (listener-level tls block when TLS).
+        hub_tls = ""
+        if tls:
+            leaf_c, leaf_k, ca_c = (p.replace(os.sep, "/") for p in tls)
+            hub_tls = (
+                "\n  tls {\n"
+                f'    cert_file: "{leaf_c}"\n'
+                f'    key_file: "{leaf_k}"\n'
+                f'    ca_file: "{ca_c}"\n'
+                "    timeout: 5\n"
+                "  }"
+            )
         conf.write(
             f"""
 port: {go_port}
 leafnodes {{
-  listen: 127.0.0.1:{go_leaf}
+  listen: 127.0.0.1:{go_leaf}{hub_tls}
 }}
 """
         )
@@ -207,6 +271,10 @@ leafnodes {{
         rust_cmd += ["--leaf-listen", str(rust_leaf)]
     else:
         rust_cmd += ["--leaf-remote", f"nats-leaf://127.0.0.1:{go_leaf}"]
+    if tls:
+        leaf_c, leaf_k, ca_c = tls
+        rust_cmd += ["--leaf-tls-cert", leaf_c, "--leaf-tls-key", leaf_k,
+                     "--leaf-tls-ca", ca_c]
     rust = subprocess.Popen(rust_cmd, stdout=subprocess.DEVNULL,
                             stderr=subprocess.STDOUT)
 
@@ -234,14 +302,28 @@ def main() -> int:
     ap.add_argument("--rust", default="target/debug/rust-nats-server")
     args = ap.parse_args()
 
+    tls = None
+    workdir = tempfile.mkdtemp(prefix="leaf-compat-tls-")
+    tls = make_leaf_certs(workdir)
+
     total, failed = 0, 0
-    for i, label in enumerate(("A", "B")):
+    scenarios = {
+        "A": ("go dials rust hub", None),
+        "B": ("rust dials go hub", None),
+        "C": ("go dials rust hub + TLS", tls),
+        "D": ("rust dials go hub + TLS", tls),
+    }
+    for i, (label, (desc, stls)) in enumerate(scenarios.items()):
+        if stls is None and label in ("C", "D"):
+            continue
+        if label in ("C", "D") and not tls:
+            print(f"--- scenario {label}: {desc} SKIPPED (no openssl) ---",
+                  flush=True)
+            continue
         base = 15400 + i * 100
-        print(f"--- scenario {label}: "
-              f"{'go dials rust hub' if label == 'A' else 'rust dials go hub'}"
-              f" (ports {base}+) ---", flush=True)
+        print(f"--- scenario {label}: {desc} (ports {base}+) ---", flush=True)
         try:
-            checks = run_scenario(label, args.go, args.rust, base)
+            checks = run_scenario(label, args.go, args.rust, base, stls)
         except Exception as e:  # noqa: BLE001 - report and continue
             print(f"FAIL  scenario {label}: {e}", flush=True)
             failed += 1

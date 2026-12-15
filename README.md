@@ -76,6 +76,7 @@ with environment — treat these as a baseline, not a verdict.
 | Route wire-compat with Go `nats-server` (mixed clusters, HMSG headers, CI-verified) | ✅ |
 | Gateways / Super Cluster | ⬜ Later |
 | Leaf nodes (`--leaf-listen` hub / `--leaf-remote` spoke, Go-interop both directions) | ✅ |
+| TLS for leafnodes (`--leaf-tls-cert/--leaf-tls-key/--leaf-tls-ca`, Go-interop verified) | ✅ |
 | Auth: JWT accounts (operator-signed users, permissions, nsc/nats-py creds) | ✅ |
 | TLS for client connections (`--tls-cert/--tls-key`, rustls/ring) | ✅ |
 | TLS for routes (`--cluster-tls-cert/--cluster-tls-key`, Go-interop verified) | ✅ |
@@ -424,6 +425,8 @@ wire; the connection is bound to one account). This server speaks it in
 cargo run -- --port 4222 --leaf-listen 7422
 # spoke: dial a remote hub (redials forever on failure)
 cargo run -- --port 4223 --leaf-remote nats-leaf://hub.example.com:7422
+# hub with TLS (spokes upgrade after INFO; add --leaf-tls-ca for mutual verification)
+cargo run -- --port 4222 --leaf-listen 7422 --leaf-tls-cert leaf.pem --leaf-tls-key leaf-key.pem
 ```
 
 The implementation follows the Go server's wire behavior closely:
@@ -446,17 +449,26 @@ The implementation follows the Go server's wire behavior closely:
   via the same weighted pick as clustering.
 - `$LDS.<rand>` loop-detection subjects are advertised per leaf; if one
   comes back, the link is closed. Same-cluster-name spokes are rejected
-  with Go's `-ERR 'LeafNode Has Same Cluster Name'`.
+  with Go's `-ERR 'LeafNode Has Same Cluster Name'`, and `LS+` arriving
+  before `CONNECT` gets Go's `-ERR 'Authorization Violation'`.
 - Leaf-origin publishes are captured by JetStream and forwarded to routes
   (unlike route-origin messages, which are never re-routed).
 
-Interop is verified against the real Go nats-server in **both directions**
-(CI `go-compat` job, [`tests/compat/go_leaf_compat.py`](tests/compat/go_leaf_compat.py)):
-Go leaf → Rust hub and Rust leaf → Go hub, 8 checks each (wildcard pubsub,
-queue groups across the link, request/reply, headers).
+**Leafnode TLS** (`--leaf-tls-cert/--leaf-tls-key`, optional `--leaf-tls-ca`)
+uses Go's client-style upgrade: the hub sends plaintext `INFO` carrying
+`tls_required: true`, then both sides handshake — unlike route TLS, which
+tunnels the entire protocol. With `--leaf-tls-ca` the spoke validates the
+hub's certificate and the hub requires + verifies spoke client certificates
+(Go's `ca_file` semantics); without it, the link is encryption-only.
 
-Current v0 limits: plaintext only (no leafnode TLS yet), single-account
-binding (`$G`), no compression, no leafnode auth.
+Interop is verified against the real Go nats-server in **both directions,
+plaintext and TLS** (CI `go-compat` job,
+[`tests/compat/go_leaf_compat.py`](tests/compat/go_leaf_compat.py)):
+4 scenarios × 8 checks — wildcard pubsub both ways, queue groups across
+the link, request/reply, headers — 32/32 locally.
+
+Current v0 limits: single-account binding (`$G`), no compression, no
+leafnode auth.
 
 ## Development
 
@@ -500,7 +512,7 @@ Design notes:
 
 1. **Phase 2**: NKey/JWT accounts, route TLS, route pooling.
 2. **Phase 3**: JetStream (WAL-based storage + Raft replicas via `openraft`), KV, object store.
-3. **Later**: MQTT support, gateways, leafnode TLS/auth.
+3. **Later**: MQTT support, gateways, leafnode auth/compression.
 
 ## License
 

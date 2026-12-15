@@ -95,6 +95,19 @@ pub struct Options {
     /// Outbound leafnode remote URLs (e.g. `nats-leaf://host:7422`): this
     /// server dials each remote hub as a leaf and redials on failure.
     pub leaf_remotes: Vec<String>,
+    /// PEM certificate chain for leafnode TLS. When set with
+    /// `leaf_tls_key`, the hub advertises `tls_required: true` in its
+    /// leafnode INFO and upgrades the connection right after (Go's
+    /// client-style leafnode TLS, unlike route TLS which tunnels the
+    /// whole protocol). Spokes upgrade when the hub's INFO says so.
+    pub leaf_tls_cert: Option<String>,
+    /// PEM private key file for `leaf_tls_cert`.
+    pub leaf_tls_key: Option<String>,
+    /// PEM trust anchors for leafnode peers (Go's leafnode `ca_file`).
+    /// When set, spokes validate the hub's certificate and the hub
+    /// requires + verifies spoke client certificates. Without it,
+    /// leafnode TLS is encryption-only.
+    pub leaf_tls_ca: Option<String>,
 }
 
 impl Default for Options {
@@ -122,6 +135,9 @@ impl Default for Options {
             cluster_tls_ca: None,
             leaf_listen: None,
             leaf_remotes: Vec::new(),
+            leaf_tls_cert: None,
+            leaf_tls_key: None,
+            leaf_tls_ca: None,
         }
     }
 }

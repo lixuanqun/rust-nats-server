@@ -41,6 +41,10 @@ OPTIONS:
                                 (this server acts as the hub)
         --leaf-remote <URL>     Hub to connect to as a leafnode, e.g.
                                 nats-leaf://host:7422 (repeatable)
+        --leaf-tls-cert <F>     PEM cert chain for leafnode TLS (hub sends
+        --leaf-tls-key <F>      INFO first, then upgrades; both together)
+        --leaf-tls-ca <F>       PEM trust anchors for leafnode peers:
+                                enables mutual cert validation
         --tls-cert <FILE>       PEM certificate chain (enables client TLS)
         --tls-key <FILE>        PEM private key (with --tls-cert)
     -J, --jetstream             Enable JetStream (persistent streams)
@@ -71,6 +75,9 @@ async fn main() -> Result<()> {
     }
     if opts.cluster_tls_cert.is_some() != opts.cluster_tls_key.is_some() {
         bail!("--cluster-tls-cert and --cluster-tls-key must be specified together");
+    }
+    if opts.leaf_tls_cert.is_some() != opts.leaf_tls_key.is_some() {
+        bail!("--leaf-tls-cert and --leaf-tls-key must be specified together");
     }
     let server = Server::new(opts);
 
@@ -218,6 +225,15 @@ fn parse_args() -> Result<Options> {
                         .map(|s| s.trim().to_string())
                         .filter(|s| !s.is_empty()),
                 );
+            }
+            "--leaf-tls-cert" => {
+                o.leaf_tls_cert = Some(args.next().context("--leaf-tls-cert requires a value")?);
+            }
+            "--leaf-tls-key" => {
+                o.leaf_tls_key = Some(args.next().context("--leaf-tls-key requires a value")?);
+            }
+            "--leaf-tls-ca" => {
+                o.leaf_tls_ca = Some(args.next().context("--leaf-tls-ca requires a value")?);
             }
             "--max-payload" => {
                 let v = args.next().context("--max-payload requires a value")?;
