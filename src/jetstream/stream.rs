@@ -30,6 +30,9 @@ pub struct Stream {
     /// `Nats-Msg-Id` header seen again within the window are acked with
     /// `duplicate: true` and not re-stored (Go's duplicate_window).
     pub duplicate_window_ns: u64,
+    /// Replica count: 1 = local capture only; >1 = a raft group of this
+    /// many cluster nodes replicates every append (majority-acked).
+    pub num_replicas: u64,
     /// msgId -> (seq, capture-time ns) for de-duplication, pruned lazily.
     dedup: Mutex<HashMap<String, (u64, u64)>>,
     pub store: Mutex<Box<dyn MsgStore>>,
@@ -199,11 +202,13 @@ impl Stream {
             .get("num_replicas")
             .and_then(|v| v.as_i64())
             .unwrap_or(1);
-        if replicas != 1 {
+        // v0: R>1 runs a raft group per stream across the cluster's JS
+        // nodes; membership is clamped to the nodes currently known.
+        if !(1..=8).contains(&replicas) {
             return Err(JsError {
-                code: 501,
+                code: 400,
                 err_code: 10037,
-                description: "num_replicas > 1 not supported in v0 (R1 only)".into(),
+                description: "num_replicas must be between 1 and 8".into(),
             });
         }
 
@@ -260,6 +265,11 @@ impl Stream {
             .get("duplicate_window")
             .and_then(|v| v.as_u64())
             .unwrap_or(0);
+        let num_replicas = config
+            .get("num_replicas")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1)
+            .max(1);
         let subjects: Vec<String> = config
             .get("subjects")
             .and_then(|s| s.as_array())
@@ -293,6 +303,7 @@ impl Stream {
             allow_rollup,
             max_age_ns,
             duplicate_window_ns,
+            num_replicas,
             dedup: Mutex::new(HashMap::new()),
             store: Mutex::new(store),
             consumers: RwLock::new(HashMap::new()),
@@ -321,6 +332,23 @@ impl Stream {
         body: &[u8],
         ts_ns: u64,
     ) -> Result<(u64, bool), JsError> {
+        if let Some(dup) = self.validate_capture(subject, headers, body, ts_ns)? {
+            return Ok(dup);
+        }
+        Ok((self.append_committed(subject, headers, body, ts_ns), false))
+    }
+
+    /// Pre-append validation, shared by the R1 path and the raft LEADER
+    /// before proposing: size cap, de-dup window hit (returns the original
+    /// seq with duplicate=true), and conditional-publish gates.
+    /// `Ok(None)` means "clear to append".
+    pub fn validate_capture(
+        &self,
+        subject: &str,
+        headers: &[u8],
+        body: &[u8],
+        ts_ns: u64,
+    ) -> Result<Option<(u64, bool)>, JsError> {
         if self.max_msg_size > 0 && body.len() as i64 > self.max_msg_size {
             return Err(JsError {
                 code: 400,
@@ -340,7 +368,7 @@ impl Stream {
             let cutoff = ts_ns.saturating_sub(self.duplicate_window_ns);
             dedup.retain(|_, (_, t)| *t >= cutoff);
             if let Some((seq, _)) = dedup.get(id) {
-                return Ok((*seq, true));
+                return Ok(Some((*seq, true)));
             }
         }
         // Conditional publishes (Go parity, KV create/update semantics):
@@ -365,6 +393,20 @@ impl Stream {
                 return Err(wrong_last_seq(current));
             }
         }
+        Ok(None)
+    }
+
+    /// Append an already-validated message and run retention. This is the
+    /// deterministic apply step: R1 calls it after validate_capture, and
+    /// every raft replica calls it from the state machine in commit order
+    /// (so all stores converge with identical sequences).
+    pub fn append_committed(&self, subject: &str, headers: &[u8], body: &[u8], ts_ns: u64) -> u64 {
+        let msg_id = if self.duplicate_window_ns > 0 {
+            header_value(headers, "Nats-Msg-Id")
+        } else {
+            None
+        };
+        let mut store = self.store.lock().unwrap();
         let seq = store.append(subject, headers, body, ts_ns);
         // Retention: evict oldest beyond limits (soft delete).
         while self.max_msgs > 0 && store.count() as i64 > self.max_msgs {
@@ -414,7 +456,7 @@ impl Stream {
         if let Some(id) = msg_id {
             self.dedup.lock().unwrap().insert(id, (seq, ts_ns));
         }
-        Ok((seq, false))
+        seq
     }
 
     /// Evict messages older than `max_age` (periodic sweep from the server

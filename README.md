@@ -87,7 +87,7 @@ with environment — treat these as a baseline, not a verdict.
 | JetStream KV: buckets, put/get/delete/purge/history/watch (nats-py verified) | ✅ |
 | JetStream object store: put/get/list/delete, multi-chunk + digests | ✅ |
 | JetStream: cluster metadata sync (streams visible + captured on every node) | ✅ |
-| JetStream: Raft-replicated streams (num_replicas > 1, majority acks) | ⬜ Phase 3 |
+| JetStream: Raft-replicated streams (num_replicas 2-8, majority-acked PubAcks, openraft over the route fabric) | ✅ |
 | MQTT protocol support | ⬜ Phase 3 |
 
 ## Quickstart
@@ -341,19 +341,31 @@ What's in v0:
   reads) and delete tombstones — verified with `nats-py` in
   [`tests/compat/nats_py_objectstore.py`](tests/compat/nats_py_objectstore.py)
 
-- **Clustered metadata (Phase A)**: stream create/delete/purge propagate
-  to every cluster peer (and leafnode) over the internal `$RNS.JS.CTL`
-  subject; each node independently captures matching publishes, so
+- **Clustered metadata**: stream create/delete/purge propagate to every
+  cluster peer (and leafnode) over the internal `$RNS.JS.CTL` subject;
   streams are cluster-visible and `$JS.API` answers consistently on any
   node. Late joiners receive a full sync on route registration (sent
   directly on the fresh route, since the peer's interest advertisement
   may not have arrived yet). Control ops never cross gateways —
   independent clusters keep independent namespaces.
+- **Raft-replicated streams (`num_replicas` 2–8)**: replicated streams
+  run a per-stream Raft group (openraft 0.10) whose RPCs ride the
+  existing route fabric as internal `$RNS.RAFT.*` messages — no extra
+  ports or connections. Every publish is proposed by the group leader
+  (non-leader members see the routed copy and stay quiet — exactly one
+  proposal per message) and the PubAck returns only after a **majority
+  commit**; each replica's state machine appends to its own store in
+  commit order, so sequences are identical everywhere. Members are the
+  first N JS nodes by id (recorded in the stream config, synced cluster-
+  wide); `STREAM.INFO` reports a `cluster` section with leader and
+  replicas; leader loss triggers re-election and writes continue.
 
-v0 limits (documented, on the roadmap): replicas are async per-node
-copies without a consensus guarantee (Raft-replicated streams with
-majority acks are Phase B); consumers are node-local (durable configs
-are not yet synced).
+v0 limits (documented, on the roadmap): the raft log is in-memory —
+after a full restart the group rebuilds from scratch while stored
+messages persist (uncommitted entries are lost, committed data is not
+replayed); consumers of replicated streams are node-local (durable
+configs are not yet raft-replicated); membership is fixed at creation.
+R1 streams keep the Phase-A async-copy semantics.
 
 ## Monitoring
 
@@ -579,7 +591,8 @@ src/
     ├── mod.rs      $JS.API router, capture hook, ack/FC routing, timers
     ├── store.rs    append-only CRC-32 log + in-memory store
     ├── stream.rs   config/state/capture/retention/direct-get
-    └── consumer.rs pull (fetch/ack/waiting) + push (proactive) consumers
+    ├── consumer.rs pull (fetch/ack/waiting) + push (proactive) consumers
+    └── raft.rs     openraft integration: R>1 groups over $RNS.RAFT.* RPCs
 ```
 
 Design notes:
@@ -593,8 +606,8 @@ Design notes:
 
 1. **Phase 2**: NKey/JWT accounts, route TLS, route pooling.
 2. **Phase 3**: JetStream (WAL-based storage + Raft replicas via `openraft`), KV, object store.
-3. **Later**: MQTT support, JetStream Raft replication, leafnode
-   compression, multi-account gateways.
+3. **Later**: MQTT support, durable raft logs + consumer replication,
+   leafnode compression, multi-account gateways.
 
 ## License
 

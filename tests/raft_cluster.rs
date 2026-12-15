@@ -215,3 +215,269 @@ async fn raft_over_nats_survives_leader_shutdown() {
         n.raft.shutdown().await.ok();
     }
 }
+
+// ---------------------------------------------------------------------------
+// Replicated streams end to end (Phase B2b): R3 stream over three JS nodes
+// ---------------------------------------------------------------------------
+
+use std::path::PathBuf;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+
+fn js_tmpdir(tag: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!("rns-r3-{}-{}-{}", tag, std::process::id(), nanos))
+}
+
+struct JsNode {
+    server: Arc<Server>,
+    client_port: u16,
+    dir: PathBuf,
+}
+
+/// Spawn a JetStream-enabled node with a pre-bound cluster listener.
+async fn spawn_js_node_with(
+    cluster_name: &str,
+    cluster_listener: Option<TcpListener>,
+    routes: Vec<String>,
+    dir: PathBuf,
+) -> JsNode {
+    let cl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client_port = cl.local_addr().unwrap().port();
+    let cport = cluster_listener
+        .as_ref()
+        .map(|l| l.local_addr().unwrap().port());
+    let opts = Options {
+        jetstream: true,
+        store_dir: dir.to_string_lossy().to_string(),
+        cluster_port: cport,
+        cluster_name: cluster_name.to_string(),
+        routes,
+        ..Default::default()
+    };
+    let server = Server::new(opts);
+    let s = Arc::clone(&server);
+    tokio::spawn(async move {
+        let _ = s.serve(cl).await;
+    });
+    if let Some(l) = cluster_listener {
+        let s = Arc::clone(&server);
+        tokio::spawn(async move {
+            let _ = accept_routes(s, l).await;
+        });
+    }
+    for url in &server.opts.routes {
+        let addr = normalize_url(url).unwrap();
+        let s = Arc::clone(&server);
+        tokio::spawn(async move {
+            dial_loop(s, addr).await;
+        });
+    }
+    let s = Arc::clone(&server);
+    tokio::spawn(async move {
+        let mut t = tokio::time::interval(Duration::from_millis(200));
+        loop {
+            t.tick().await;
+            if let Some(js) = &s.js {
+                js.timer_tick(&s);
+            }
+        }
+    });
+    JsNode {
+        server,
+        client_port,
+        dir,
+    }
+}
+
+/// Minimal raw NATS client with JSON request/reply.
+struct Raw {
+    r: BufReader<tokio::net::tcp::OwnedReadHalf>,
+    w: tokio::net::tcp::OwnedWriteHalf,
+    inbox_n: u64,
+}
+
+impl Raw {
+    async fn connect(port: u16) -> Self {
+        let mut s = None;
+        for _ in 0..50 {
+            if let Ok(st) = TcpStream::connect(("127.0.0.1", port)).await {
+                s = Some(st);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let st = s.expect("server did not come up");
+        st.set_nodelay(true).unwrap();
+        let (r, mut w) = st.into_split();
+        let mut r = BufReader::new(r);
+        let mut info = String::new();
+        r.read_line(&mut info).await.unwrap();
+        w.write_all(b"CONNECT {\"verbose\":false}\r\n")
+            .await
+            .unwrap();
+        w.flush().await.unwrap();
+        Self { r, w, inbox_n: 0 }
+    }
+
+    async fn send(&mut self, data: &str) {
+        self.w.write_all(data.as_bytes()).await.unwrap();
+        self.w.flush().await.unwrap();
+    }
+
+    /// Request with a JSON-ish payload; returns the parsed reply.
+    async fn request(&mut self, subject: &str, payload: &[u8]) -> serde_json::Value {
+        self.inbox_n += 1;
+        let inbox = format!("_INBOX.r3.{}", self.inbox_n);
+        let sid = format!("ib{}", self.inbox_n);
+        self.send(&format!("SUB {} {}\r\n", inbox, sid)).await;
+        let head = format!("PUB {} {} {}\r\n", subject, inbox, payload.len());
+        self.w.write_all(head.as_bytes()).await.unwrap();
+        self.w.write_all(payload).await.unwrap();
+        self.w.write_all(b"\r\n").await.unwrap();
+        self.w.flush().await.unwrap();
+        // Wait for the MSG frame.
+        loop {
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(10), self.r.read_line(&mut line))
+                .await
+                .expect("request timed out")
+                .unwrap();
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.first().copied() == Some("MSG") && parts.len() >= 4 {
+                let nbytes: usize = parts[parts.len() - 1].parse().unwrap();
+                let mut body = vec![0u8; nbytes + 2];
+                self.r.read_exact(&mut body).await.unwrap();
+                body.truncate(nbytes);
+                self.send(&format!("UNSUB {}\r\n", sid)).await;
+                return serde_json::from_slice(&body).unwrap_or(serde_json::json!({
+                    "raw": String::from_utf8_lossy(&body)
+                }));
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r3_stream_replicates_via_raft() {
+    // Three JS-enabled servers in a full route mesh.
+    let l1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let l3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let a1 = format!("127.0.0.1:{}", l1.local_addr().unwrap().port());
+    let a2 = format!("127.0.0.1:{}", l2.local_addr().unwrap().port());
+    let a3 = format!("127.0.0.1:{}", l3.local_addr().unwrap().port());
+    let d1 = js_tmpdir("n1");
+    let d2 = js_tmpdir("n2");
+    let d3 = js_tmpdir("n3");
+
+    let n1 = spawn_js_node_with(CLUSTER, Some(l1), vec![a2.clone(), a3.clone()], d1.clone()).await;
+    let n2 = spawn_js_node_with(CLUSTER, Some(l2), vec![a1.clone(), a3.clone()], d2.clone()).await;
+    let n3 = spawn_js_node_with(CLUSTER, Some(l3), vec![a1, a2], d3.clone()).await;
+    let nodes = [&n1, &n2, &n3];
+    for _ in 0..200 {
+        if nodes.iter().all(|n| n.server.num_routes() == 2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        nodes.iter().all(|n| n.server.num_routes() == 2),
+        "mesh not formed"
+    );
+    // Let $RNS.RAFT.NODE.* sentinels converge so membership picks all 3.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    // Create an R3 stream on node 1.
+    let mut c1 = Raw::connect(n1.client_port).await;
+    let v = c1
+        .request(
+            "$JS.API.STREAM.CREATE.r3s",
+            br#"{"name":"r3s","subjects":["r3s.>"],"num_replicas":3}"#,
+        )
+        .await;
+    assert_eq!(v["config"]["num_replicas"].as_u64(), Some(3), "{:?}", v);
+
+    // Wait for the raft group to elect a leader (visible via INFO cluster).
+    let mut leader_seen = false;
+    for _ in 0..100 {
+        let v = c1.request("$JS.API.STREAM.INFO.r3s", b"").await;
+        if !v["cluster"]["leader"].is_null() {
+            leader_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(leader_seen, "R3 group never elected a leader");
+
+    // Publish from node 2 with a PubAck: the write must commit via raft
+    // (leader may be any node; the publish is forwarded and acked after
+    // majority commit).
+    let mut c2 = Raw::connect(n2.client_port).await;
+    for i in 1..=3u64 {
+        let mut ack = serde_json::json!({});
+        for _ in 0..10 {
+            c2.send(&format!("SUB _INBOX.pub.{} p{}\r\n", i, i)).await;
+            let body = format!("m{}", i);
+            c2.send(&format!(
+                "PUB r3s.x _INBOX.pub.{} {}\r\n{}\r\n",
+                i,
+                body.len(),
+                body
+            ))
+            .await;
+            // Read frames until the PubAck MSG arrives.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+            loop {
+                let mut line = String::new();
+                tokio::time::timeout(
+                    deadline.saturating_duration_since(tokio::time::Instant::now()),
+                    c2.r.read_line(&mut line),
+                )
+                .await
+                .expect("puback timed out")
+                .unwrap();
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.first().copied() == Some("MSG") && parts.len() >= 4 {
+                    let nbytes: usize = parts[parts.len() - 1].parse().unwrap();
+                    let mut buf = vec![0u8; nbytes + 2];
+                    c2.r.read_exact(&mut buf).await.unwrap();
+                    buf.truncate(nbytes);
+                    ack = serde_json::from_slice(&buf).unwrap();
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+            }
+            if ack.get("seq").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!(ack["stream"].as_str(), Some("r3s"), "puback: {:?}", ack);
+        assert_eq!(ack["seq"].as_u64(), Some(i), "puback: {:?}", ack);
+    }
+
+    // Every replica's store converged to 3 messages.
+    for n in &nodes {
+        let mut c = Raw::connect(n.client_port).await;
+        let mut count = 0u64;
+        for _ in 0..100 {
+            let v = c.request("$JS.API.STREAM.INFO.r3s", b"").await;
+            count = v["state"]["messages"].as_u64().unwrap_or(0);
+            if count == 3 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert_eq!(count, 3, "replica {:?} did not converge", n.dir);
+    }
+
+    std::fs::remove_dir_all(&d1).ok();
+    std::fs::remove_dir_all(&d2).ok();
+    std::fs::remove_dir_all(&d3).ok();
+}

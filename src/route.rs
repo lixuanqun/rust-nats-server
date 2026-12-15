@@ -93,6 +93,24 @@ impl Route {
         }
     }
 
+    /// Advertised-interest subjects of the peer (in `account`) matching a
+    /// wildcard pattern — used to enumerate cluster-wide sentinels such as
+    /// `$RNS.RAFT.NODE.*` (JS node discovery for raft groups).
+    pub fn interest_subjects(&self, account: &str, pattern: &str) -> Vec<String> {
+        let interest = self.interest.read().unwrap();
+        let Some(sl) = interest.get(account) else {
+            return Vec::new();
+        };
+        let m = sl.match_subject(pattern);
+        let mut out: Vec<String> = m.plain.iter().map(|s| s.subject.clone()).collect();
+        for subs in m.queues.values() {
+            for s in subs {
+                out.push(s.subject.clone());
+            }
+        }
+        out
+    }
+
     /// Detailed interest for weighted queue selection: does the peer have
     /// plain subscribers in this account, and which queue groups (with
     /// total weights)?
@@ -533,7 +551,7 @@ fn register_route(
     // interest-matched: the peer's CTL advertisement may not have arrived
     // yet). Both ends do this on registration; application is idempotent.
     if let Some(js) = &server.js {
-        for frame in js.cluster_sync_frames() {
+        for frame in js.cluster_sync_frames(server) {
             r.send(frame);
         }
     }

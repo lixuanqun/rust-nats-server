@@ -23,6 +23,7 @@ base64 = "0.22"
 bytes = "1"
 futures = "0.3"
 openraft = { version = "0.10.2", features = ["serde", "type-alias"] }
+openraft-rt = "0.10.2"
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"

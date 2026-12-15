@@ -266,6 +266,34 @@ pub struct StateMachineStoreInner<C: RaftTypeConfig> {
     pub last_membership: StoredMembershipOf<C>,
     pub sm: SmData,
     pub current_snapshot: Option<StoredSnapshot<C>>,
+    /// Business hook: when set, committed appends go through it (the JS
+    /// engine appends to the stream's FileStore and pumps consumers)
+    /// instead of the built-in in-memory counters.
+    pub hook: Option<ApplyHook>,
+}
+
+/// Applied-entry hook: takes one committed request, returns its response
+/// (the stream sequence assigned by the local store). Every replica runs
+/// it in commit order, so stores converge identically.
+#[derive(Clone)]
+pub struct ApplyHook(Arc<dyn Fn(&JsRequest) -> JsResponse + Send + Sync>);
+
+impl ApplyHook {
+    pub fn new<F>(f: F) -> Self
+    where
+        F: Fn(&JsRequest) -> JsResponse + Send + Sync + 'static,
+    {
+        Self(Arc::new(f))
+    }
+    pub fn call(&self, req: &JsRequest) -> JsResponse {
+        (self.0)(req)
+    }
+}
+
+impl std::fmt::Debug for ApplyHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ApplyHook(..)")
+    }
 }
 
 impl<C: RaftTypeConfig> Default for StateMachineStoreInner<C> {
@@ -275,6 +303,7 @@ impl<C: RaftTypeConfig> Default for StateMachineStoreInner<C> {
             last_membership: StoredMembershipOf::<C>::default(),
             sm: SmData::default(),
             current_snapshot: None,
+            hook: None,
         }
     }
 }
@@ -294,6 +323,13 @@ impl<C: RaftTypeConfig> StateMachineStore<C> {
     /// Snapshot of the replicated data for assertions/reads.
     pub async fn data(&self) -> SmData {
         self.0.lock().await.sm.clone()
+    }
+}
+
+impl StateMachineStore<JsTypeConfig> {
+    /// Install the business apply hook (before the group starts serving).
+    pub async fn set_apply_hook(&self, hook: ApplyHook) {
+        self.0.lock().await.hook = Some(hook);
     }
 }
 
@@ -358,17 +394,26 @@ where
             inner.last_applied_log = Some(entry.log_id().clone());
             let response = match &entry.payload {
                 EntryPayload::Blank => JsResponse::default(),
-                EntryPayload::Normal(req) => match req {
-                    JsRequest::AppendMsg { stream, .. } => {
-                        let next = {
-                            let seq = inner.sm.stream_seqs.entry(stream.clone()).or_insert(0);
-                            *seq += 1;
-                            *seq
-                        };
-                        inner.sm.applied_count += 1;
-                        JsResponse { seq: next }
-                    }
-                },
+                EntryPayload::Normal(req) => {
+                    let resp = match &inner.hook {
+                        // Business path: append to the stream's store.
+                        Some(hook) => hook.call(req),
+                        // Built-in path (tests without a store attached).
+                        None => match req {
+                            JsRequest::AppendMsg { stream, .. } => {
+                                let next = {
+                                    let seq =
+                                        inner.sm.stream_seqs.entry(stream.clone()).or_insert(0);
+                                    *seq += 1;
+                                    *seq
+                                };
+                                JsResponse { seq: next }
+                            }
+                        },
+                    };
+                    inner.sm.applied_count += 1;
+                    resp
+                }
                 EntryPayload::Membership(mem) => {
                     inner.last_membership =
                         StoredMembershipOf::<C>::new(Some(entry.log_id().clone()), mem.clone());
@@ -599,6 +644,53 @@ pub async fn init_membership(
         .map(|id| (id, BasicNode::default()))
         .collect();
     raft.initialize(m).await
+}
+
+/// One replicated-stream raft group as tracked by the JS engine: the raft
+/// handle, its state machine, the deterministic member list, and a cached
+/// leader id (0 = unknown) refreshed by [`spawn_leader_watcher`].
+pub struct RaftGroupHandle {
+    pub group: String,
+    pub node_id: NodeId,
+    pub members: Vec<NodeId>,
+    pub raft: JsRaft,
+    #[allow(dead_code)] // read by the JS engine for INFO/diagnostics
+    pub sm: StateMachineStore<JsTypeConfig>,
+    pub leader: std::sync::atomic::AtomicU64,
+}
+
+impl RaftGroupHandle {
+    pub fn is_leader(&self) -> bool {
+        self.leader.load(std::sync::atomic::Ordering::Relaxed) == self.node_id
+    }
+
+    pub fn leader_id(&self) -> Option<NodeId> {
+        match self.leader.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            l => Some(l),
+        }
+    }
+}
+
+/// Track the group's leader view in the background so the capture path can
+/// answer "am I leader / who is" without touching openraft's watch API.
+pub fn spawn_leader_watcher(h: &Arc<RaftGroupHandle>) {
+    use openraft_rt::watch::WatchReceiver;
+    let mut rx = h.raft.metrics();
+    let weak = Arc::downgrade(h);
+    tokio::spawn(async move {
+        loop {
+            let leader = {
+                let m = rx.borrow_watched();
+                m.current_leader.unwrap_or(0)
+            };
+            let Some(h) = weak.upgrade() else { break };
+            h.leader.store(leader, std::sync::atomic::Ordering::Relaxed);
+            if rx.changed().await.is_err() {
+                break;
+            }
+        }
+    });
 }
 
 /// Wait until some node reports a leader; returns its id. Uses the raft

@@ -32,13 +32,17 @@ pub mod raft;
 pub mod store;
 pub mod stream;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::jetstream::consumer::Consumer;
+use crate::jetstream::raft::{
+    init_membership, register_raft_node, spawn_leader_watcher, spawn_raft_node, ApplyHook,
+    JsRequest, JsResponse, RaftGroupHandle,
+};
 use crate::jetstream::stream::{JsError, Stream};
 use crate::server::Server;
 use crate::sublist::{Sublist, Subscription};
@@ -49,6 +53,18 @@ pub struct JetStream {
     /// Subject pattern -> stream name (in Subscription.sid) for capture.
     capture_index: RwLock<Sublist>,
     eph_counter: AtomicU64,
+    /// Raft groups of replicated streams (num_replicas > 1), keyed by
+    /// stream name (= raft group name).
+    groups: RwLock<HashMap<String, Arc<RaftGroupHandle>>>,
+    /// Streams with a group-creation task in flight (dedupe guard).
+    creating: Mutex<HashSet<String>>,
+    /// Peer JS node ids learned via `node.hello` CTL ops (sent on every
+    /// route registration, both directions). Used to pick raft group
+    /// membership deterministically.
+    cluster_nodes: RwLock<std::collections::BTreeSet<u64>>,
+    /// Set once by Server::new (the engine is built before the Arc exists).
+    server_w: RwLock<Option<Weak<Server>>>,
+    self_w: RwLock<Option<Weak<JetStream>>>,
 }
 
 /// Internal cluster-control subject for JetStream metadata sync. Every
@@ -77,6 +93,11 @@ impl JetStream {
             streams: RwLock::new(HashMap::new()),
             capture_index: RwLock::new(Sublist::new()),
             eph_counter: AtomicU64::new(0),
+            groups: RwLock::new(HashMap::new()),
+            creating: Mutex::new(HashSet::new()),
+            cluster_nodes: RwLock::new(std::collections::BTreeSet::new()),
+            server_w: RwLock::new(None),
+            self_w: RwLock::new(None),
         });
 
         let root = js.store_dir.join("streams");
@@ -184,6 +205,11 @@ impl JetStream {
             return;
         };
         match op.get("op").and_then(|v| v.as_str()) {
+            Some("node.hello") => {
+                if let Some(id) = op.get("node_id").and_then(|v| v.as_u64()) {
+                    self.cluster_nodes.write().unwrap().insert(id);
+                }
+            }
             Some("stream.create") => {
                 let Some(cfg) = op.get("config") else {
                     return;
@@ -195,10 +221,20 @@ impl JetStream {
                     return; // idempotent: already have it
                 }
                 let created_ns = op.get("created_ns").and_then(|v| v.as_u64()).unwrap_or(0);
+                let raft_members: Vec<u64> = op
+                    .get("raft_members")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|v| v.as_u64()).collect())
+                    .unwrap_or_default();
                 match Stream::create_synced(name, cfg.clone(), created_ns, &self.store_dir) {
                     Ok(s) => {
                         tracing::info!(stream = name, "stream synced from cluster peer");
+                        let replicated = s.num_replicas > 1 && !raft_members.is_empty();
                         self.register_stream(s, Some(server));
+                        // Join the stream's raft group if this node is a member.
+                        if replicated {
+                            self.ensure_raft_group(name, raft_members);
+                        }
                     }
                     Err(e) => tracing::warn!(
                         stream = name,
@@ -213,6 +249,7 @@ impl JetStream {
                 };
                 let removed = self.streams.read().unwrap().get(name).cloned();
                 if let Some(s) = removed {
+                    self.shutdown_group(server, name);
                     self.unregister_stream(name, &s.subjects, Some(server));
                     s.destroy_files();
                     tracing::info!(stream = name, "stream deleted by cluster peer");
@@ -249,14 +286,34 @@ impl JetStream {
     /// (both ends do this on registration, so the exchange converges).
     /// Foreign implementations (e.g. a real Go peer) silently drop the
     /// unknown internal subject.
-    pub fn cluster_sync_frames(&self) -> Vec<bytes::Bytes> {
+    pub fn cluster_sync_frames(&self, server: &Server) -> Vec<bytes::Bytes> {
         let streams = self.streams.read().unwrap();
-        let mut frames = Vec::with_capacity(streams.len());
+        let mut frames = Vec::with_capacity(streams.len() + 1);
+        // Node identity hello: lets the peer enumerate JS-capable nodes
+        // for raft group membership (interest-sublist scans can't do this:
+        // wildcards don't enumerate stored concrete subjects).
+        let hello = serde_json::json!({ "op": "node.hello", "node_id": server.raft_node_id });
+        if let Ok(bytes) = serde_json::to_vec(&hello) {
+            frames.push(crate::route::rmsg_frame(
+                crate::opts::GLOBAL_ACCOUNT,
+                CTL_SUBJECT,
+                None,
+                &bytes,
+                &[],
+            ));
+        }
         for s in streams.values() {
             let op = serde_json::json!({
                 "op": "stream.create",
                 "config": s.config,
                 "created_ns": s.created_ns,
+                // Groups of synced replicated streams keep their original
+                // member list (stored with the config when created).
+                "raft_members": s
+                    .config
+                    .get("raft_members")
+                    .cloned()
+                    .unwrap_or(serde_json::json!([])),
             });
             if let Ok(bytes) = serde_json::to_vec(&op) {
                 frames.push(crate::route::rmsg_frame(
@@ -269,6 +326,275 @@ impl JetStream {
             }
         }
         frames
+    }
+
+    /// JS-capable cluster nodes: self + peers learned via node.hello.
+    /// Sorted, so every node derives the same raft membership for a given
+    /// num_replicas (first N ids).
+    pub fn known_raft_nodes(&self, server: &Server) -> Vec<u64> {
+        let mut ids = self.cluster_nodes.read().unwrap().clone();
+        ids.insert(server.raft_node_id);
+        ids.into_iter().collect()
+    }
+
+    // ------------------------------------------------------------------
+    // Replicated streams (num_replicas > 1): raft groups over the NATS
+    // fabric. The leader validates + proposes; every member's state
+    // machine appends to its local FileStore in commit order, so stores
+    // converge with identical sequences. Followers (and non-members that
+    // receive the publish via cluster interest) forward to the leader.
+    // ------------------------------------------------------------------
+
+    /// Wire the engine to its server (called from Server::new once the
+    /// Arc exists).
+    pub fn attach(&self, server: Weak<Server>, this: Weak<JetStream>) {
+        *self.server_w.write().unwrap() = Some(server);
+        *self.self_w.write().unwrap() = Some(this);
+    }
+
+    fn server_arc(&self) -> Option<Arc<Server>> {
+        self.server_w.read().unwrap().as_ref()?.upgrade()
+    }
+
+    /// Production raft timing (faster than openraft defaults so small
+    /// clusters converge quickly, far slower than the test config).
+    fn group_config() -> openraft::Config {
+        openraft::Config {
+            heartbeat_interval: 250,
+            election_timeout_min: 800,
+            election_timeout_max: 1500,
+            enable_pre_vote: Some(true),
+            ..Default::default()
+        }
+    }
+
+    /// Ensure this node participates in the stream's raft group (spawns
+    /// the raft node, installs the store-apply hook, registers transport
+    /// endpoints; the lowest-id member initializes the membership).
+    /// Idempotent; no-op when this node is not a member.
+    pub fn ensure_raft_group(&self, stream_name: &str, members: Vec<u64>) {
+        if members.is_empty() || self.groups.read().unwrap().contains_key(stream_name) {
+            return;
+        }
+        let Some(server) = self.server_arc() else {
+            return;
+        };
+        let my_id = server.raft_node_id;
+        if !members.contains(&my_id) {
+            return;
+        }
+        if !self
+            .creating
+            .lock()
+            .unwrap()
+            .insert(stream_name.to_string())
+        {
+            return; // creation already in flight
+        }
+        let stream = self.streams.read().unwrap().get(stream_name).cloned();
+        let js_w = self.self_w.read().unwrap().clone();
+        let group = stream_name.to_string();
+        tokio::spawn(async move {
+            let node = spawn_raft_node(
+                Arc::clone(&server),
+                group.clone(),
+                my_id,
+                Self::group_config(),
+            )
+            .await;
+            // Apply hook: append committed messages to this replica's store
+            // and wake local consumers (each member serves its own).
+            if let Some(stream) = stream {
+                let sv = Arc::downgrade(&server);
+                node.sm
+                    .set_apply_hook(ApplyHook::new(move |req: &JsRequest| -> JsResponse {
+                        let JsRequest::AppendMsg {
+                            subject,
+                            hdrs,
+                            body,
+                            ts_ns,
+                            ..
+                        } = req;
+                        let seq = stream.append_committed(subject, hdrs, body, *ts_ns);
+                        if let Some(srv) = sv.upgrade() {
+                            let consumers: Vec<Arc<Consumer>> =
+                                stream.consumers.read().unwrap().values().cloned().collect();
+                            for c in consumers {
+                                if c.is_push() {
+                                    c.push_pump(&srv, &stream);
+                                } else {
+                                    c.fulfill_waiting(&srv, &stream);
+                                }
+                            }
+                        }
+                        JsResponse { seq }
+                    }))
+                    .await;
+            }
+            register_raft_node(&server, &group, my_id, node.raft.clone());
+            let handle = Arc::new(RaftGroupHandle {
+                group: group.clone(),
+                node_id: my_id,
+                members: members.clone(),
+                raft: node.raft.clone(),
+                sm: node.sm.clone(),
+                leader: std::sync::atomic::AtomicU64::new(0),
+            });
+            spawn_leader_watcher(&handle);
+            if let Some(js) = js_w.and_then(|w| w.upgrade()) {
+                js.groups
+                    .write()
+                    .unwrap()
+                    .insert(group.clone(), Arc::clone(&handle));
+                js.creating.lock().unwrap().remove(&group);
+            }
+            // Deterministic bootstrap: the lowest-id member initializes.
+            if members.iter().min().copied() == Some(my_id) {
+                let set: std::collections::BTreeSet<u64> = members.into_iter().collect();
+                if let Err(e) = init_membership(&node.raft, set).await {
+                    tracing::debug!(group = %group, error = %e, "group initialize skipped");
+                }
+            }
+            tracing::info!(group = %group, node = my_id, "raft group member started");
+        });
+    }
+
+    /// Shut a stream's raft group down (stream deleted here or on a peer).
+    pub fn shutdown_group(&self, server: &Server, stream_name: &str) {
+        if let Some(g) = self.groups.write().unwrap().remove(stream_name) {
+            server.unregister_raft_endpoint(stream_name, g.node_id);
+            let raft = g.raft.clone();
+            tokio::spawn(async move {
+                raft.shutdown().await.ok();
+            });
+        }
+        self.creating.lock().unwrap().remove(stream_name);
+    }
+
+    /// Capture path for replicated streams: propose on the leader,
+    /// forward to it otherwise. `reply` is only passed by the PubAck
+    /// owner (the first matching stream), which then gets the
+    /// commit-confirmed ack.
+    #[allow(clippy::too_many_arguments)]
+    fn capture_raft(
+        &self,
+        server: &Server,
+        stream: &Arc<Stream>,
+        subject: &str,
+        headers: &[u8],
+        payload: &[u8],
+        reply: Option<&str>,
+        ts_ns: u64,
+    ) {
+        let Some(group) = self.groups.read().unwrap().get(&stream.name).cloned() else {
+            // Group not (yet) hosted here: non-member nodes always skip
+            // silently; members during formation drop (election window).
+            // The PubAck is owned by whichever member leads the group.
+            return;
+        };
+        let my_id = server.raft_node_id;
+        if !group.members.contains(&my_id) {
+            return;
+        }
+        // Exactly-once proposal: EVERY member sees each publish exactly
+        // once (originator via local capture, the others via the routed
+        // copy — full-mesh interest guarantees the leader is among them),
+        // and only the leader proposes. The commit-confirmed PubAck then
+        // routes back to the publisher's reply inbox from the leader.
+        if group.is_leader() {
+            self.propose_on_leader(
+                server, stream, &group, subject, headers, payload, reply, ts_ns,
+            );
+        }
+    }
+
+    /// Leader path: validate against the local store (dedup/conditional
+    /// gates run once, pre-propose), then replicate; the PubAck goes out
+    /// only after the entry COMMITS (majority-acked).
+    #[allow(clippy::too_many_arguments)]
+    fn propose_on_leader(
+        &self,
+        server: &Server,
+        stream: &Arc<Stream>,
+        group: &Arc<RaftGroupHandle>,
+        subject: &str,
+        headers: &[u8],
+        payload: &[u8],
+        reply: Option<&str>,
+        ts_ns: u64,
+    ) {
+        match stream.validate_capture(subject, headers, payload, ts_ns) {
+            Err(e) => {
+                if let Some(r) = reply {
+                    let ack = serde_json::json!({
+                        "stream": stream.name,
+                        "error": {
+                            "code": e.code,
+                            "err_code": e.err_code,
+                            "description": e.description,
+                        }
+                    });
+                    if let Ok(b) = serde_json::to_vec(&ack) {
+                        server.deliver_internal(crate::opts::GLOBAL_ACCOUNT, r, None, None, &b);
+                    }
+                }
+                return;
+            }
+            Ok(Some((seq, dup))) => {
+                if let Some(r) = reply {
+                    let mut ack = serde_json::json!({ "stream": stream.name, "seq": seq });
+                    if dup {
+                        ack["duplicate"] = serde_json::json!(true);
+                    }
+                    if let Ok(b) = serde_json::to_vec(&ack) {
+                        server.deliver_internal(crate::opts::GLOBAL_ACCOUNT, r, None, None, &b);
+                    }
+                }
+                return;
+            }
+            Ok(None) => {}
+        }
+        let Some(srv) = self.server_arc() else {
+            return;
+        };
+        let req = JsRequest::AppendMsg {
+            stream: stream.name.clone(),
+            subject: subject.to_string(),
+            hdrs: headers.to_vec(),
+            body: payload.to_vec(),
+            ts_ns,
+        };
+        let raft = group.raft.clone();
+        let sname = stream.name.clone();
+        let reply = reply.map(|r| r.to_string());
+        tokio::spawn(async move {
+            match raft.client_write(req).await {
+                Ok(resp) => {
+                    if let Some(r) = reply {
+                        let ack = serde_json::json!({ "stream": sname, "seq": resp.data.seq });
+                        if let Ok(b) = serde_json::to_vec(&ack) {
+                            srv.deliver_internal(crate::opts::GLOBAL_ACCOUNT, &r, None, None, &b);
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(stream = %sname, error = %e, "raft propose failed");
+                    if let Some(r) = reply {
+                        let ack = serde_json::json!({
+                            "stream": sname,
+                            "error": {
+                                "code": 503,
+                                "err_code": 10061,
+                                "description": "replication failed: leader or quorum lost",
+                            }
+                        });
+                        if let Ok(b) = serde_json::to_vec(&ack) {
+                            srv.deliver_internal(crate::opts::GLOBAL_ACCOUNT, &r, None, None, &b);
+                        }
+                    }
+                }
+            }
+        });
     }
 
     // ------------------------------------------------------------------
@@ -465,8 +791,36 @@ impl JetStream {
                         }
                     }
                 }
+                // Replicated streams: raft group members are the first N
+                // known JS nodes sorted by id — computed ONCE here and
+                // embedded in the config, so persistence, CTL sync and
+                // route-registration full syncs all carry the same list.
+                let raft_members: Vec<u64> = {
+                    let want = cfg
+                        .get("num_replicas")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(1);
+                    if want > 1 {
+                        self.known_raft_nodes(server)
+                            .into_iter()
+                            .take(want as usize)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                };
+                let mut cfg = cfg;
+                if !raft_members.is_empty() {
+                    cfg["raft_members"] = serde_json::json!(raft_members);
+                }
                 match Stream::create(name, cfg, &self.store_dir) {
                     Ok(s) => {
+                        // Register FIRST: ensure_raft_group looks the stream
+                        // up to install its store-apply hook.
+                        self.register_stream(Arc::clone(&s), Some(server));
+                        if s.num_replicas > 1 {
+                            self.ensure_raft_group(&s.name, raft_members.clone());
+                        }
                         // Cluster metadata sync: peers apply idempotently.
                         self.broadcast_ctl(
                             server,
@@ -474,9 +828,9 @@ impl JetStream {
                                 "op": "stream.create",
                                 "config": s.config,
                                 "created_ns": s.created_ns,
+                                "raft_members": raft_members,
                             }),
                         );
-                        self.register_stream(Arc::clone(&s), Some(server));
                         s.info_json(
                             "io.nats.jetstream.api.v1.stream_create_response",
                             Some(true),
@@ -496,7 +850,23 @@ impl JetStream {
                     return JsError::bad_request(10027, "stream name required").json();
                 };
                 match self.streams.read().unwrap().get(name) {
-                    Some(s) => s.info_json("io.nats.jetstream.api.v1.stream_info_response", None),
+                    Some(s) => {
+                        let mut v =
+                            s.info_json("io.nats.jetstream.api.v1.stream_info_response", None);
+                        // Replicated streams report their raft group state
+                        // (Go exposes a "cluster" section on R>1 streams).
+                        if s.num_replicas > 1 {
+                            if let Some(g) = self.groups.read().unwrap().get(name) {
+                                v["cluster"] = serde_json::json!({
+                                    "name": server.opts.cluster_name,
+                                    "raft_group": name,
+                                    "leader": g.leader_id(),
+                                    "replicas": g.members,
+                                });
+                            }
+                        }
+                        v
+                    }
                     None => JsError::not_found(10059, "stream not found").json(),
                 }
             }
@@ -507,6 +877,7 @@ impl JetStream {
                 let removed = self.streams.read().unwrap().get(name).cloned();
                 match removed {
                     Some(s) => {
+                        self.shutdown_group(server, name);
                         self.unregister_stream(name, &s.subjects, Some(server));
                         s.destroy_files();
                         self.broadcast_ctl(
@@ -897,15 +1268,34 @@ impl JetStream {
         }
         let ts = now_ns();
         let mut first_ack: Option<CaptureAck> = None;
+        // A replicated stream acks asynchronously (after commit) — once
+        // the raft path owns the reply, the synchronous ack below is off.
+        let mut ack_taken_by_raft = false;
         for name in &names {
             let stream = {
                 let streams = self.streams.read().unwrap();
                 streams.get(name).cloned()
             };
             let Some(stream) = stream else { continue };
+            if stream.num_replicas > 1 {
+                let owns_ack = !ack_taken_by_raft && first_ack.is_none();
+                if owns_ack {
+                    ack_taken_by_raft = true;
+                }
+                self.capture_raft(
+                    server,
+                    &stream,
+                    subject,
+                    headers.unwrap_or(&[]),
+                    payload,
+                    if owns_ack { reply } else { None },
+                    ts,
+                );
+                continue;
+            }
             match stream.capture(subject, headers.unwrap_or(&[]), payload, ts) {
                 Ok((seq, duplicate)) => {
-                    if first_ack.is_none() {
+                    if first_ack.is_none() && !ack_taken_by_raft {
                         first_ack = Some((name.clone(), Ok((seq, duplicate))));
                     }
                     // Duplicates are not re-stored, so consumers see nothing.
@@ -923,7 +1313,7 @@ impl JetStream {
                 }
                 Err(e) => {
                     tracing::debug!(stream = %name, error = %e.description, "capture rejected");
-                    if first_ack.is_none() {
+                    if first_ack.is_none() && !ack_taken_by_raft {
                         first_ack = Some((name.clone(), Err(e)));
                     }
                 }

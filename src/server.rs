@@ -114,6 +114,11 @@ pub struct Server {
     pub gw_cluster_hash: String,
     /// sha256-derived 6-char hash of our server id.
     pub gw_server_hash: String,
+    /// Stable u64 identity of this server in raft groups (FNV-1a of the
+    /// server id). Advertised as `$RNS.RAFT.NODE.<id>` cluster interest
+    /// when JetStream is enabled so peers can enumerate JS-capable nodes
+    /// for raft group membership.
+    pub raft_node_id: u64,
     /// Global round-robin counter used to pick queue-group members.
     rr: AtomicU64,
     pub total_connections: AtomicU64,
@@ -168,6 +173,9 @@ impl Server {
             format!("_GR_.{}.{}.", gw_cluster_hash, gw_server_hash)
         };
         let (gw_tls_acceptor, gw_tls_connector) = build_gw_tls(&opts);
+        // Stable raft identity for this server (never 0 — openraft treats
+        // ids as opaque, but 0 reads like "unset" in subjects).
+        let raft_node_id = fnv1a64(&server_id);
         let server = Arc::new(Self {
             opts,
             server_id,
@@ -200,6 +208,7 @@ impl Server {
             gw_reply_prefix,
             gw_cluster_hash,
             gw_server_hash,
+            raft_node_id,
             rr: AtomicU64::new(0),
             total_connections: AtomicU64::new(0),
             in_msgs: AtomicU64::new(0),
@@ -212,6 +221,8 @@ impl Server {
         // route matching publishes to this node for capture (JS is $G-only;
         // the interest table is snapshotted to every route on connect).
         if let Some(js) = &server.js {
+            // Wire the engine to this server (needed for raft group tasks).
+            js.attach(Arc::downgrade(&server), Arc::downgrade(js));
             // Internal cluster-control subject for JS metadata sync: every
             // JS node advertises it so peers' broadcasts reach us.
             server.add_stream_interest(crate::jetstream::CTL_SUBJECT);
@@ -1653,6 +1664,21 @@ fn deliver(
 /// Key for the local subscription registry: account-scoped `cid:sid`.
 fn local_sub_key(account: &str, cid: u64, sid: &str) -> String {
     format!("{}\u{0}{}:{}", account, cid, sid)
+}
+
+/// FNV-1a 64-bit hash — stable raft node identity from the server id
+/// (every node computes the same id for the same server, no coordination).
+fn fnv1a64(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    if h == 0 {
+        1
+    } else {
+        h
+    }
 }
 
 fn push_u64(out: &mut Vec<u8>, mut v: u64) {
