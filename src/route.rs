@@ -504,31 +504,28 @@ pub fn rs_minus_frame(subject: &str, queue: Option<&str>) -> String {
 }
 
 pub fn rmsg_frame(subject: &str, reply: Option<&str>, payload: &[u8], queues: &[String]) -> Bytes {
-    let mut head = format!("RMSG {} {}", GLOBAL_ACCOUNT, subject);
+    // Build directly into the final buffer — no intermediate header String.
+    use std::io::Write;
+    let mut frame = Vec::with_capacity(subject.len() + payload.len() + 32);
+    let _ = write!(frame, "RMSG {} {}", GLOBAL_ACCOUNT, subject);
     if queues.is_empty() {
         if let Some(r) = reply {
-            head.push(' ');
-            head.push_str(r);
+            let _ = write!(frame, " {}", r);
         }
     } else if let Some(r) = reply {
         // '+' indicator: reply followed by the queue-group guidance list.
-        head.push_str(" + ");
-        head.push_str(r);
+        let _ = write!(frame, " + {}", r);
         for q in queues {
-            head.push(' ');
-            head.push_str(q);
+            let _ = write!(frame, " {}", q);
         }
     } else {
         // '|' indicator: no reply, queue-group guidance list only.
-        head.push_str(" |");
+        frame.extend_from_slice(b" |");
         for q in queues {
-            head.push(' ');
-            head.push_str(q);
+            let _ = write!(frame, " {}", q);
         }
     }
-    head.push_str(&format!(" {}\r\n", payload.len()));
-    let mut frame = Vec::with_capacity(head.len() + payload.len() + 2);
-    frame.extend_from_slice(head.as_bytes());
+    let _ = writeln!(frame, " {}\r", payload.len());
     frame.extend_from_slice(payload);
     frame.extend_from_slice(b"\r\n");
     Bytes::from(frame)

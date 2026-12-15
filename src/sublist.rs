@@ -67,10 +67,13 @@ pub fn subject_is_valid(subject: &str) -> bool {
 }
 
 /// Result of matching a concrete subject against the tree.
+/// Result of matching a concrete subject against the tree.
+/// Subscriptions are shared via `Arc` so matching costs an atomic
+/// refcount bump instead of cloning strings (hot path: every publish).
 #[derive(Debug, Default)]
 pub struct Match {
-    pub plain: Vec<Subscription>,
-    pub queues: HashMap<String, Vec<Subscription>>,
+    pub plain: Vec<Arc<Subscription>>,
+    pub queues: HashMap<String, Vec<Arc<Subscription>>>,
 }
 
 impl Match {
@@ -88,7 +91,7 @@ struct Level {
     nodes: HashMap<String, Level>,
     pwc: Option<Box<Level>>,
     fwc: Option<Box<Level>>,
-    subs: Vec<Subscription>,
+    subs: Vec<Arc<Subscription>>,
 }
 
 /// The subscription tree.
@@ -113,7 +116,7 @@ impl Sublist {
                 t => level.nodes.entry(t.to_string()).or_default(),
             };
         }
-        level.subs.push(sub);
+        level.subs.push(Arc::new(sub));
         self.count += 1;
         Ok(())
     }
@@ -193,8 +196,8 @@ fn match_level(level: &Level, tokens: &[&str], m: &mut Match) {
 fn add_subs(level: &Level, m: &mut Match) {
     for s in &level.subs {
         match &s.queue {
-            Some(q) => m.queues.entry(q.clone()).or_default().push(s.clone()),
-            None => m.plain.push(s.clone()),
+            Some(q) => m.queues.entry(q.clone()).or_default().push(Arc::clone(s)),
+            None => m.plain.push(Arc::clone(s)),
         }
     }
 }

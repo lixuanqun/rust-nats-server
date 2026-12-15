@@ -316,7 +316,7 @@ impl Server {
             // Weighted pick per queue group: local members weigh 1 each,
             // routes weigh their advertised member counts.
             for qname in &qnames {
-                let locals: &[Subscription] =
+                let locals: &[Arc<Subscription>] =
                     m.queues.get(qname).map(|v| v.as_slice()).unwrap_or(&[]);
                 let remotes = remote_q.get(qname).map(|v| v.as_slice()).unwrap_or(&[]);
                 let total: u64 = locals.len() as u64 + remotes.iter().map(|(_, w)| *w).sum::<u64>();
@@ -502,15 +502,15 @@ fn deliver(
             return 0;
         }
     }
-    let mut head = format!("MSG {} {}", subject, sub.sid);
+    // Build the frame directly into its final buffer — one allocation per
+    // delivery, no intermediate header String (hot path).
+    use std::io::Write;
+    let mut frame = Vec::with_capacity(subject.len() + sub.sid.len() + payload.len() + 24);
+    let _ = write!(frame, "MSG {} {}", subject, sub.sid);
     if let Some(r) = reply {
-        head.push(' ');
-        head.push_str(r);
+        let _ = write!(frame, " {}", r);
     }
-    head.push_str(&format!(" {}\r\n", payload.len()));
-
-    let mut frame = Vec::with_capacity(head.len() + payload.len() + 2);
-    frame.extend_from_slice(head.as_bytes());
+    let _ = writeln!(frame, " {}\r", payload.len());
     frame.extend_from_slice(payload);
     frame.extend_from_slice(b"\r\n");
     let n = frame.len() as u64;
