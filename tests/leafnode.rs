@@ -1257,3 +1257,102 @@ async fn leaf_auth_creds_file_spoke() {
     wait_leaves(&hub.server, 1).await;
     assert_eq!(spoke.server.num_leaves(), 1);
 }
+
+// ---------------------------------------------------------------------------
+// JetStream across the leaf link
+// ---------------------------------------------------------------------------
+
+/// Request helper over the raw client: subscribe an inbox, publish with
+/// reply, return the first MSG (the response).
+async fn raw_request(c: &mut Raw, inbox: &str, sid: &str, subject: &str, body: &[u8]) -> Msg {
+    c.send(&format!("SUB {} {}\r\n", inbox, sid)).await;
+    c.flush().await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    c.send_pub_reply(subject, inbox, body).await;
+    let m = c.next_msg().await;
+    c.send(&format!("UNSUB {}\r\n", sid)).await;
+    c.flush().await;
+    m
+}
+
+#[tokio::test]
+async fn jetstream_captures_leaf_origin_publishes() {
+    // Hub runs JetStream; a stream on the hub must capture publishes that
+    // arrive over the leaf link, and the PubAck must travel back across
+    // the link to the spoke client's reply inbox.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let store = std::env::temp_dir().join(format!(
+        "rns-leafjs-{}-{}-{}",
+        std::process::id(),
+        nanos,
+        CERT_DIR_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let hub = spawn_leaf_node_full(CLUSTER, true, vec![], None, |o| {
+        o.jetstream = true;
+        o.store_dir = store.to_string_lossy().to_string();
+    })
+    .await;
+    let spoke = spawn_leaf_node(
+        "leaf-test-spoke",
+        false,
+        vec![format!("nats-leaf://127.0.0.1:{}", hub.leaf_port.unwrap())],
+    )
+    .await;
+    wait_leaves(&hub.server, 1).await;
+
+    // Create the stream on the hub (stream interest propagates to the
+    // spoke as LS+, so leaf-origin publishes get forwarded up).
+    let mut hub_c = Raw::connect(hub.client_port).await;
+    let resp = raw_request(
+        &mut hub_c,
+        "_INBOX.h.create",
+        "h1",
+        "$JS.API.STREAM.CREATE.leafjs",
+        br#"{"name":"leafjs","subjects":["leafjs.>"]}"#,
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_slice(&resp.payload).unwrap();
+    assert_eq!(v["config"]["name"].as_str(), Some("leafjs"));
+
+    // Spoke client publishes; the PubAck must come back across the link.
+    let mut spoke_c = Raw::connect(spoke.client_port).await;
+    spoke_c.send("SUB _INBOX.s.ack s1\r\n").await;
+    spoke_c.flush().await;
+    let mut ack: Option<serde_json::Value> = None;
+    for attempt in 0..20 {
+        spoke_c
+            .send_pub_reply(
+                "leafjs.a",
+                "_INBOX.s.ack",
+                format!("m{}", attempt).as_bytes(),
+            )
+            .await;
+        match tokio::time::timeout(Duration::from_millis(300), spoke_c.next_msg()).await {
+            Ok(m) => {
+                ack = Some(serde_json::from_slice(&m.payload).unwrap());
+                break;
+            }
+            Err(_) => continue, // LS+ for leafjs.> may still be in flight
+        }
+    }
+    let ack = ack.expect("PubAck never crossed the leaf link");
+    assert_eq!(ack["stream"].as_str(), Some("leafjs"));
+    assert_eq!(ack["seq"].as_u64(), Some(1));
+
+    // The hub's stream state confirms the leaf-origin capture.
+    let resp = raw_request(
+        &mut hub_c,
+        "_INBOX.h.info",
+        "h2",
+        "$JS.API.STREAM.INFO.leafjs",
+        b"",
+    )
+    .await;
+    let v: serde_json::Value = serde_json::from_slice(&resp.payload).unwrap();
+    assert_eq!(v["state"]["messages"].as_u64(), Some(1));
+
+    std::fs::remove_dir_all(&store).ok();
+}
