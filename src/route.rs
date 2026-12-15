@@ -452,7 +452,8 @@ fn register_route(
 }
 
 async fn route_writer(mut wr: tokio::net::tcp::OwnedWriteHalf, mut rx: mpsc::Receiver<Bytes>) {
-    // Burst coalescing, same as the client writer: one syscall per batch.
+    // Burst coalescing, same as the client writer: drain the queued burst
+    // into one contiguous buffer, single write syscall per batch.
     let mut buf = BytesMut::with_capacity(64 * 1024);
     loop {
         match rx.recv().await {

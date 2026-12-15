@@ -299,10 +299,10 @@ async fn writer_task<W>(mut wr: W, mut rx: mpsc::Receiver<Bytes>)
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    // Burst coalescing: block for the first frame, then drain everything
-    // already queued and write it in a single syscall. One write per
-    // message caps throughput at syscall speed under load; the Go server
-    // batches the same way.
+    // Burst coalescing: block for the first frame, drain everything already
+    // queued into one contiguous buffer and write it in a single syscall.
+    // (Vectored writev was tried and measured SLOWER on Windows: WSASend
+    // per-buffer overhead beats the saved memcpy.)
     let mut buf = BytesMut::with_capacity(64 * 1024);
     loop {
         match rx.recv().await {

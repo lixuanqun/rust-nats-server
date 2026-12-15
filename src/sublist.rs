@@ -176,13 +176,18 @@ impl Sublist {
     }
 
     /// Match a concrete (wildcard-free) publish subject against the tree.
+    /// Zero-allocation on the subject side: validation is a character scan
+    /// and the tree walk splits tokens in place (hot path: every publish).
     pub fn match_subject(&self, subject: &str) -> Match {
         let mut m = Match::default();
-        let tokens: Vec<&str> = subject.split('.').collect();
-        if tokens.iter().any(|t| t.is_empty()) {
+        if subject.is_empty()
+            || subject.starts_with('.')
+            || subject.ends_with('.')
+            || subject.contains("..")
+        {
             return m;
         }
-        match_level(&self.root, &tokens, &mut m);
+        match_str(&self.root, subject, &mut m);
         m
     }
 
@@ -191,21 +196,35 @@ impl Sublist {
     }
 }
 
-fn match_level(level: &Level, tokens: &[&str], m: &mut Match) {
-    if tokens.is_empty() {
-        add_subs(level, m);
-        // `foo.>` also matches `foo` alone in NATS.
-        if let Some(fwc) = &level.fwc {
-            collect_all(fwc, m);
+/// Recursive token walk over `subject` without allocating a token vector.
+/// Invariant: `subject` is non-empty and contains no empty tokens.
+fn match_str(level: &Level, subject: &str, m: &mut Match) {
+    let (tok, rest) = match subject.find('.') {
+        Some(i) => (&subject[..i], Some(&subject[i + 1..])),
+        None => (subject, None),
+    };
+    if let Some(n) = level.nodes.get(tok) {
+        match rest {
+            Some(r) => match_str(n, r, m),
+            None => {
+                add_subs(n, m);
+                // `foo.>` also matches `foo` alone in NATS.
+                if let Some(fwc) = &n.fwc {
+                    collect_all(fwc, m);
+                }
+            }
         }
-        return;
-    }
-    let (tok, rest) = tokens.split_first().unwrap();
-    if let Some(n) = level.nodes.get(*tok) {
-        match_level(n, rest, m);
     }
     if let Some(p) = &level.pwc {
-        match_level(p, rest, m);
+        match rest {
+            Some(r) => match_str(p, r, m),
+            None => {
+                add_subs(p, m);
+                if let Some(fwc) = &p.fwc {
+                    collect_all(fwc, m);
+                }
+            }
+        }
     }
     if let Some(f) = &level.fwc {
         collect_all(f, m);

@@ -580,27 +580,40 @@ fn deliver(
             return 0;
         }
     }
-    // Build the frame directly into its final buffer — one allocation per
-    // delivery, no intermediate header String (hot path).
-    use std::io::Write;
+    // Build the frame directly into its final buffer with manual byte
+    // pushes — one allocation, no formatting machinery (hot path).
     let hlen = headers.map(|h| h.len()).unwrap_or(0);
     let mut frame = Vec::with_capacity(subject.len() + sub.sid.len() + hlen + payload.len() + 32);
     match headers {
         Some(h) => {
-            let _ = write!(frame, "HMSG {} {}", subject, sub.sid);
+            frame.extend_from_slice(b"HMSG ");
+            frame.extend_from_slice(subject.as_bytes());
+            frame.push(b' ');
+            frame.extend_from_slice(sub.sid.as_bytes());
             if let Some(r) = reply {
-                let _ = write!(frame, " {}", r);
+                frame.push(b' ');
+                frame.extend_from_slice(r.as_bytes());
             }
-            let _ = writeln!(frame, " {} {}\r", h.len(), h.len() + payload.len());
+            frame.push(b' ');
+            push_u64(&mut frame, hlen as u64);
+            frame.push(b' ');
+            push_u64(&mut frame, (hlen + payload.len()) as u64);
+            frame.extend_from_slice(b"\r\n");
             frame.extend_from_slice(h);
             frame.extend_from_slice(payload);
         }
         None => {
-            let _ = write!(frame, "MSG {} {}", subject, sub.sid);
+            frame.extend_from_slice(b"MSG ");
+            frame.extend_from_slice(subject.as_bytes());
+            frame.push(b' ');
+            frame.extend_from_slice(sub.sid.as_bytes());
             if let Some(r) = reply {
-                let _ = write!(frame, " {}", r);
+                frame.push(b' ');
+                frame.extend_from_slice(r.as_bytes());
             }
-            let _ = writeln!(frame, " {}\r", payload.len());
+            frame.push(b' ');
+            push_u64(&mut frame, payload.len() as u64);
+            frame.extend_from_slice(b"\r\n");
             frame.extend_from_slice(payload);
         }
     }
@@ -626,6 +639,23 @@ fn deliver(
         },
         None => 0,
     }
+}
+
+/// Fast u64 -> decimal ASCII, avoiding the formatting machinery on the
+/// per-delivery hot path.
+fn push_u64(out: &mut Vec<u8>, mut v: u64) {
+    if v == 0 {
+        out.push(b'0');
+        return;
+    }
+    let mut tmp = [0u8; 20];
+    let mut i = tmp.len();
+    while v > 0 {
+        i -= 1;
+        tmp[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    out.extend_from_slice(&tmp[i..]);
 }
 
 /// NATS-style human uptime, e.g. "1h2m3s".
