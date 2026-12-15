@@ -252,7 +252,26 @@ async fn run_session<S>(
                             continue;
                         }
                     }
-                    server.publish(cid, &subject, reply.as_deref(), &payload);
+                    server.publish(cid, &subject, reply.as_deref(), None, &payload);
+                    send_ok(&tx, verbose);
+                }
+                Command::Hpub {
+                    subject,
+                    reply,
+                    headers,
+                    payload,
+                } => {
+                    if !subject_is_valid(&subject) {
+                        send_err(&tx, "Invalid Subject");
+                        continue;
+                    }
+                    if let Some(r) = &reply {
+                        if !subject_is_valid(r) {
+                            send_err(&tx, "Invalid Subject");
+                            continue;
+                        }
+                    }
+                    server.publish(cid, &subject, reply.as_deref(), Some(&headers), &payload);
                     send_ok(&tx, verbose);
                 }
                 Command::Ping => {

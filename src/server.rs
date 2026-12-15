@@ -116,7 +116,7 @@ impl Server {
                 || !self.opts.users.is_empty()
                 || !self.opts.nkeys.is_empty(),
             "tls_required": self.tls_acceptor.is_some(),
-            "headers": false,
+            "headers": true,
         });
         // Fresh per-connection challenge for NKey auth (like the Go server).
         if let Some(n) = nonce {
@@ -264,7 +264,16 @@ impl Server {
     /// a copy; each queue group (local members + remote route weights) gets
     /// exactly ONE cluster-wide delivery via weighted selection, matching
     /// the Go server's semantics. Returns local deliveries.
-    pub fn publish(&self, from: u64, subject: &str, reply: Option<&str>, payload: &[u8]) -> u64 {
+    /// Note: route forwarding strips headers (route INFO advertises
+    /// headers:false, so peers never expect LMSG) — documented v0.1 limit.
+    pub fn publish(
+        &self,
+        from: u64,
+        subject: &str,
+        reply: Option<&str>,
+        headers: Option<&[u8]>,
+        payload: &[u8],
+    ) -> u64 {
         self.in_msgs.fetch_add(1, Ordering::Relaxed);
         self.in_bytes
             .fetch_add(payload.len() as u64, Ordering::Relaxed);
@@ -284,7 +293,7 @@ impl Server {
 
         // Local plain subscribers always get a copy.
         for s in &m.plain {
-            let n = deliver(&clients, s, subject, reply, payload);
+            let n = deliver(&clients, s, subject, reply, headers, payload);
             delivered += (n > 0) as u64;
             out_bytes += n;
         }
@@ -325,7 +334,14 @@ impl Server {
                 }
                 let pick = self.rr.fetch_add(1, Ordering::Relaxed) % total;
                 if (pick as usize) < locals.len() {
-                    let n = deliver(&clients, &locals[pick as usize], subject, reply, payload);
+                    let n = deliver(
+                        &clients,
+                        &locals[pick as usize],
+                        subject,
+                        reply,
+                        headers,
+                        payload,
+                    );
                     delivered += (n > 0) as u64;
                     out_bytes += n;
                 } else {
@@ -380,7 +396,7 @@ impl Server {
         let mut delivered = 0u64;
         let mut out_bytes = 0u64;
         for s in &m.plain {
-            let n = deliver(&clients, s, subject, reply, payload);
+            let n = deliver(&clients, s, subject, reply, None, payload);
             delivered += (n > 0) as u64;
             out_bytes += n;
         }
@@ -390,7 +406,7 @@ impl Server {
                     continue;
                 }
                 let idx = (self.rr.fetch_add(1, Ordering::Relaxed) as usize) % members.len();
-                let n = deliver(&clients, &members[idx], subject, reply, payload);
+                let n = deliver(&clients, &members[idx], subject, reply, None, payload);
                 delivered += (n > 0) as u64;
                 out_bytes += n;
             }
@@ -489,12 +505,14 @@ impl Server {
 }
 
 /// Deliver one message frame. Returns the number of bytes written to the
-/// outbound queue (0 if not delivered).
+/// outbound queue (0 if not delivered). With headers, an HMSG frame is
+/// built (`HMSG subject sid [reply] hdrLen totalLen`), otherwise MSG.
 fn deliver(
     clients: &HashMap<u64, Arc<ClientState>>,
     sub: &Subscription,
     subject: &str,
     reply: Option<&str>,
+    headers: Option<&[u8]>,
     payload: &[u8],
 ) -> u64 {
     if let Some(max) = sub.max_msgs {
@@ -505,13 +523,27 @@ fn deliver(
     // Build the frame directly into its final buffer — one allocation per
     // delivery, no intermediate header String (hot path).
     use std::io::Write;
-    let mut frame = Vec::with_capacity(subject.len() + sub.sid.len() + payload.len() + 24);
-    let _ = write!(frame, "MSG {} {}", subject, sub.sid);
-    if let Some(r) = reply {
-        let _ = write!(frame, " {}", r);
+    let hlen = headers.map(|h| h.len()).unwrap_or(0);
+    let mut frame = Vec::with_capacity(subject.len() + sub.sid.len() + hlen + payload.len() + 32);
+    match headers {
+        Some(h) => {
+            let _ = write!(frame, "HMSG {} {}", subject, sub.sid);
+            if let Some(r) = reply {
+                let _ = write!(frame, " {}", r);
+            }
+            let _ = writeln!(frame, " {} {}\r", h.len(), h.len() + payload.len());
+            frame.extend_from_slice(h);
+            frame.extend_from_slice(payload);
+        }
+        None => {
+            let _ = write!(frame, "MSG {} {}", subject, sub.sid);
+            if let Some(r) = reply {
+                let _ = write!(frame, " {}", r);
+            }
+            let _ = writeln!(frame, " {}\r", payload.len());
+            frame.extend_from_slice(payload);
+        }
     }
-    let _ = writeln!(frame, " {}\r", payload.len());
-    frame.extend_from_slice(payload);
     frame.extend_from_slice(b"\r\n");
     let n = frame.len() as u64;
 

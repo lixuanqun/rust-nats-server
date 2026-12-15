@@ -59,6 +59,7 @@ with environment — treat these as a baseline, not a verdict.
 | Feature | Status |
 |---|---|
 | Client protocol (`CONNECT` / `SUB` / `UNSUB` / `PUB` / `MSG` / `PING` / `PONG`) | ✅ |
+| Headers (`HPUB` / `HMSG`, MIME-style, verified with nats-py) | ✅ |
 | Incremental stream parser (fragmentation-safe, binary payloads) | ✅ |
 | Subject tree with `*` / `>` wildcards | ✅ |
 | Queue groups (round-robin load balancing) | ✅ |

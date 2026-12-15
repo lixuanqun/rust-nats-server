@@ -384,3 +384,69 @@ async fn disconnect_removes_subscriptions() {
     pubr.send("PING\r\n").await;
     assert_eq!(pubr.read_line().await, "PONG");
 }
+
+#[tokio::test]
+async fn hpub_delivered_as_hmsg() {
+    let port = spawn_server().await;
+    let mut sub = TestClient::connect(port).await;
+    let mut pubr = TestClient::connect(port).await;
+    sub.send("SUB hdr.test 1\r\n").await;
+    sub.flush().await;
+
+    let hdr = b"NATS/1.0\r\nX-Test: yes\r\nAnother: v2\r\n\r\n";
+    let body = b"payload-body";
+    let head = format!("HPUB hdr.test {} {}\r\n", hdr.len(), hdr.len() + body.len());
+    pubr.w.write_all(head.as_bytes()).await.unwrap();
+    pubr.w.write_all(hdr).await.unwrap();
+    pubr.w.write_all(body).await.unwrap();
+    pubr.w.write_all(b"\r\n").await.unwrap();
+    pubr.w.flush().await.unwrap();
+
+    // Expect an HMSG frame: HMSG <subject> <sid> <hdrLen> <totalLen>
+    let line = sub.read_line().await;
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(parts[0], "HMSG", "expected HMSG, got: {}", line);
+    assert_eq!(parts[1], "hdr.test");
+    assert_eq!(parts[2], "1");
+    let hlen: usize = parts[3].parse().unwrap();
+    let total: usize = parts[4].parse().unwrap();
+    assert_eq!(hlen, hdr.len());
+    assert_eq!(total, hdr.len() + body.len());
+
+    let mut buf = vec![0u8; total + 2];
+    tokio::io::AsyncReadExt::read_exact(&mut sub.r, &mut buf)
+        .await
+        .unwrap();
+    assert_eq!(&buf[..hlen], hdr);
+    assert_eq!(&buf[hlen..total], body);
+    assert_eq!(&buf[total..], b"\r\n");
+}
+
+#[tokio::test]
+async fn hpub_with_reply_and_empty_body() {
+    let port = spawn_server().await;
+    let mut sub = TestClient::connect(port).await;
+    let mut pubr = TestClient::connect(port).await;
+    sub.send("SUB svc.h 1\r\n").await;
+    sub.flush().await;
+
+    let hdr = b"NATS/1.0\r\nK: v\r\n\r\n";
+    let head = format!("HPUB svc.h _INBOX.9 {} {}\r\n", hdr.len(), hdr.len());
+    pubr.w.write_all(head.as_bytes()).await.unwrap();
+    pubr.w.write_all(hdr).await.unwrap();
+    pubr.w.write_all(b"\r\n").await.unwrap();
+    pubr.w.flush().await.unwrap();
+
+    let line = sub.read_line().await;
+    let parts: Vec<&str> = line.split_whitespace().collect();
+    assert_eq!(parts[0], "HMSG");
+    assert_eq!(parts[3], "_INBOX.9");
+    let hlen: usize = parts[4].parse().unwrap();
+    let total: usize = parts[5].parse().unwrap();
+    assert_eq!(total, hlen);
+    let mut buf = vec![0u8; total + 2];
+    tokio::io::AsyncReadExt::read_exact(&mut sub.r, &mut buf)
+        .await
+        .unwrap();
+    assert_eq!(&buf[..hlen], hdr);
+}

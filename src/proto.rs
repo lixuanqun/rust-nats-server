@@ -25,6 +25,14 @@ pub enum Command {
         reply: Option<String>,
         payload: Vec<u8>,
     },
+    /// HPUB: headers + body. `headers` is the raw MIME-style block
+    /// (starts with "NATS/1.0\r\n"); `payload` is the body.
+    Hpub {
+        subject: String,
+        reply: Option<String>,
+        headers: Vec<u8>,
+        payload: Vec<u8>,
+    },
     Ping,
     Pong,
 }
@@ -54,6 +62,8 @@ enum State {
         subject: String,
         reply: Option<String>,
         total: usize,
+        /// Header block length; 0 for plain PUB, >0 for HPUB.
+        hdr_len: usize,
     },
     /// Consuming the trailing CRLF after a complete payload.
     Trailer { consumed: u8 },
@@ -66,6 +76,7 @@ enum LineAction {
         subject: String,
         reply: Option<String>,
         total: usize,
+        hdr_len: usize,
     },
 }
 
@@ -98,13 +109,28 @@ impl Inner {
             if let State::Payload { total, .. } = &self.state {
                 if self.payload.len() >= *total {
                     let st = std::mem::take(&mut self.state);
-                    if let State::Payload { subject, reply, .. } = st {
-                        let payload = std::mem::take(&mut self.payload);
-                        out.push(Command::Pub {
-                            subject,
-                            reply,
-                            payload,
-                        });
+                    if let State::Payload {
+                        subject,
+                        reply,
+                        hdr_len,
+                        ..
+                    } = st
+                    {
+                        let buf = std::mem::take(&mut self.payload);
+                        if hdr_len > 0 {
+                            out.push(Command::Hpub {
+                                subject,
+                                reply,
+                                headers: buf[..hdr_len].to_vec(),
+                                payload: buf[hdr_len..].to_vec(),
+                            });
+                        } else {
+                            out.push(Command::Pub {
+                                subject,
+                                reply,
+                                payload: buf,
+                            });
+                        }
                         self.state = State::Trailer { consumed: 0 };
                         continue;
                     }
@@ -130,12 +156,14 @@ impl Inner {
                                 subject,
                                 reply,
                                 total,
+                                hdr_len,
                             } => {
                                 self.payload.reserve(total);
                                 State::Payload {
                                     subject,
                                     reply,
                                     total,
+                                    hdr_len,
                                 }
                             }
                         }
@@ -153,6 +181,7 @@ impl Inner {
                     subject,
                     reply,
                     total,
+                    hdr_len,
                 } => {
                     let need = total - self.payload.len();
                     let avail = data.len() - i;
@@ -163,6 +192,7 @@ impl Inner {
                         subject,
                         reply,
                         total,
+                        hdr_len,
                     }
                 }
                 State::Trailer { consumed } => {
@@ -247,6 +277,39 @@ fn process_line(raw: &[u8], max_payload: usize) -> Result<LineAction, ProtoError
                 subject: subject.to_string(),
                 reply: reply.map(|s| s.to_string()),
                 total,
+                hdr_len: 0,
+            }
+        }
+        "HPUB" => {
+            // HPUB <subject> [reply] <hdrLen> <totalLen>; totalLen includes
+            // the header block, payload = totalLen - hdrLen bytes after it.
+            let args: Vec<&str> = it.collect();
+            let (subject, reply, hdrs, nbytes) = match args.len() {
+                3 => (args[0], None, args[1], args[2]),
+                4 => (args[0], Some(args[1]), args[2], args[3]),
+                _ => {
+                    return Err(ProtoError::BadArgs(
+                        "HPUB takes subject [reply] hdrLen totalLen",
+                    ))
+                }
+            };
+            let hdr_len: usize = hdrs
+                .parse()
+                .map_err(|_| ProtoError::BadArgs("HPUB header length must be a number"))?;
+            let total: usize = nbytes
+                .parse()
+                .map_err(|_| ProtoError::BadArgs("HPUB byte count must be a number"))?;
+            if total > max_payload {
+                return Err(ProtoError::MaxPayload);
+            }
+            if hdr_len > total {
+                return Err(ProtoError::BadArgs("HPUB header length exceeds total"));
+            }
+            LineAction::Payload {
+                subject: subject.to_string(),
+                reply: reply.map(|s| s.to_string()),
+                total,
+                hdr_len,
             }
         }
         other => return Err(ProtoError::InvalidOp(other.to_string())),
@@ -412,5 +475,77 @@ mod tests {
         let mut p = Parser::default();
         let err = p.parse(b"PUB foo 2\r\nhiXY", MAX).unwrap_err();
         assert!(matches!(err, ProtoError::BadArgs(_)));
+    }
+
+    #[test]
+    fn hpub_basic_and_reply() {
+        let mut p = Parser::default();
+        let hdr = b"NATS/1.0\r\nKey: val\r\n\r\n";
+        let body = b"hello";
+        let mut data =
+            format!("HPUB foo {} {}\r\n", hdr.len(), hdr.len() + body.len()).into_bytes();
+        data.extend_from_slice(hdr);
+        data.extend_from_slice(body);
+        data.extend_from_slice(b"\r\n");
+        // second: with reply, empty body
+        let hdr2 = b"NATS/1.0\r\nA: b\r\n\r\n";
+        data.extend(format!("HPUB bar _INBOX.1 {} {}\r\n", hdr2.len(), hdr2.len()).into_bytes());
+        data.extend_from_slice(hdr2);
+        data.extend_from_slice(b"\r\n");
+
+        let cmds = parse_all(&mut p, &data);
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(
+            cmds[0],
+            Command::Hpub {
+                subject: "foo".into(),
+                reply: None,
+                headers: hdr.to_vec(),
+                payload: b"hello".to_vec(),
+            }
+        );
+        assert_eq!(
+            cmds[1],
+            Command::Hpub {
+                subject: "bar".into(),
+                reply: Some("_INBOX.1".into()),
+                headers: hdr2.to_vec(),
+                payload: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn hpub_fragmented() {
+        let mut p = Parser::default();
+        let frame = b"HPUB foo 18 23\r\nNATS/1.0\r\nK: v\r\n\r\nhello\r\n";
+        let mut all = Vec::new();
+        for b in frame {
+            all.extend(parse_all(&mut p, std::slice::from_ref(b)));
+        }
+        assert_eq!(all.len(), 1);
+        match &all[0] {
+            Command::Hpub {
+                headers, payload, ..
+            } => {
+                assert_eq!(headers, b"NATS/1.0\r\nK: v\r\n\r\n");
+                assert_eq!(payload, b"hello");
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+    }
+
+    #[test]
+    fn hpub_header_len_exceeds_total_rejected() {
+        let mut p = Parser::default();
+        let err = p.parse(b"HPUB foo 100 10\r\n", MAX).unwrap_err();
+        assert!(matches!(err, ProtoError::BadArgs(_)));
+    }
+
+    #[test]
+    fn hpub_max_payload_violation() {
+        let mut p = Parser::default();
+        let err = p.parse(b"HPUB foo 5 100\r\n", 10).unwrap_err();
+        assert!(matches!(err, ProtoError::MaxPayload));
     }
 }
