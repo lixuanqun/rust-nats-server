@@ -87,6 +87,7 @@ struct Raw {
 #[derive(Debug)]
 struct Msg {
     subject: String,
+    headers: Option<Vec<u8>>,
     payload: Vec<u8>,
 }
 
@@ -127,6 +128,16 @@ impl Raw {
         self.w.flush().await.unwrap();
     }
 
+    async fn send_hpub(&mut self, subject: &str, headers: &[u8], payload: &[u8]) {
+        let total = headers.len() + payload.len();
+        let head = format!("HPUB {} {} {}\r\n", subject, headers.len(), total);
+        self.w.write_all(head.as_bytes()).await.unwrap();
+        self.w.write_all(headers).await.unwrap();
+        self.w.write_all(payload).await.unwrap();
+        self.w.write_all(b"\r\n").await.unwrap();
+        self.w.flush().await.unwrap();
+    }
+
     /// PING/PONG barrier: proves all previously sent commands were applied.
     async fn flush(&mut self) {
         self.send("PING\r\n").await;
@@ -151,19 +162,49 @@ impl Raw {
                 .expect("next_msg timed out")
                 .unwrap();
             let line = line.trim_end().to_string();
-            if !line.starts_with("MSG ") {
-                continue;
-            }
             let parts: Vec<&str> = line.split_whitespace().collect();
-            let (subject, nbytes) = match parts.len() {
-                4 => (parts[1].to_string(), parts[3].parse::<usize>().unwrap()),
-                5 => (parts[1].to_string(), parts[4].parse::<usize>().unwrap()),
-                _ => panic!("malformed MSG: {}", line),
-            };
-            let mut payload = vec![0u8; nbytes + 2];
-            self.r.read_exact(&mut payload).await.unwrap();
-            payload.truncate(nbytes);
-            return Msg { subject, payload };
+            match parts.first().copied() {
+                Some("MSG") => {
+                    let (subject, nbytes) = match parts.len() {
+                        4 => (parts[1].to_string(), parts[3].parse::<usize>().unwrap()),
+                        5 => (parts[1].to_string(), parts[4].parse::<usize>().unwrap()),
+                        _ => panic!("malformed MSG: {}", line),
+                    };
+                    let mut payload = vec![0u8; nbytes + 2];
+                    self.r.read_exact(&mut payload).await.unwrap();
+                    payload.truncate(nbytes);
+                    return Msg {
+                        subject,
+                        headers: None,
+                        payload,
+                    };
+                }
+                Some("HMSG") => {
+                    // HMSG <subject> <sid> [reply] <hdr_len> <total_len>
+                    let (subject, hdrlen, totlen) = match parts.len() {
+                        5 => (
+                            parts[1].to_string(),
+                            parts[3].parse::<usize>().unwrap(),
+                            parts[4].parse::<usize>().unwrap(),
+                        ),
+                        6 => (
+                            parts[1].to_string(),
+                            parts[4].parse::<usize>().unwrap(),
+                            parts[5].parse::<usize>().unwrap(),
+                        ),
+                        _ => panic!("malformed HMSG: {}", line),
+                    };
+                    let mut buf = vec![0u8; totlen + 2];
+                    self.r.read_exact(&mut buf).await.unwrap();
+                    buf.truncate(totlen);
+                    return Msg {
+                        subject,
+                        headers: Some(buf[..hdrlen].to_vec()),
+                        payload: buf[hdrlen..].to_vec(),
+                    };
+                }
+                _ => continue,
+            }
         }
     }
 
@@ -435,4 +476,44 @@ async fn queue_group_spanning_servers_single_delivery() {
         cb
     );
     assert!(ca > 0 && cb > 0, "split across servers: a={} b={}", ca, cb);
+}
+
+#[tokio::test]
+async fn headers_survive_route_forwarding() {
+    // Both peers advertise headers:true, so header-bearing publishes cross
+    // the route as HMSG and reach subscribers with headers intact.
+    let a = spawn_node(CLUSTER, true, vec![]).await;
+    let b = spawn_node(
+        CLUSTER,
+        false,
+        vec![format!("127.0.0.1:{}", a.cluster_port.unwrap())],
+    )
+    .await;
+    wait_routes(&a.server, &b.server).await;
+
+    let hdrs = b"NATS/1.0\r\nX-Trace: abc\r\n\r\n";
+
+    // A subscribes, B publishes with headers.
+    let mut sub_a = Raw::connect(a.client_port).await;
+    sub_a.send("SUB hdr.a 1\r\n").await;
+    sub_a.flush().await;
+    let mut pub_b = Raw::connect(b.client_port).await;
+    tokio::time::sleep(Duration::from_millis(150)).await; // let RS+ propagate
+    pub_b.send_hpub("hdr.a", hdrs, b"payload-a").await;
+    let m = sub_a.next_msg().await;
+    assert_eq!(m.subject, "hdr.a");
+    assert_eq!(m.payload, b"payload-a");
+    let h = m.headers.expect("headers must survive the route");
+    assert_eq!(h, hdrs.to_vec());
+
+    // B subscribes, A publishes with headers (other direction).
+    let mut sub_b = Raw::connect(b.client_port).await;
+    sub_b.send("SUB hdr.b 1\r\n").await;
+    sub_b.flush().await;
+    let mut pub_a = Raw::connect(a.client_port).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    pub_a.send_hpub("hdr.b", hdrs, b"payload-b").await;
+    let m = sub_b.next_msg().await;
+    assert_eq!(m.payload, b"payload-b");
+    assert_eq!(m.headers.expect("headers back"), hdrs.to_vec());
 }

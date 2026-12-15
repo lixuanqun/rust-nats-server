@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 
 use crate::client;
 use crate::opts::{Options, GLOBAL_ACCOUNT};
-use crate::route::{rmsg_frame, rs_minus_frame, rs_plus_frame, Route};
+use crate::route::{hmsg_frame, rmsg_frame, rs_minus_frame, rs_plus_frame, Route};
 use crate::sublist::{Match, Sublist, Subscription};
 
 /// Size of the per-connection outbound queue. Clients that cannot keep up
@@ -380,9 +380,9 @@ impl Server {
     /// Local plain subscribers always get a copy; each queue group (local
     /// members + remote route weights) gets exactly ONE cluster-wide
     /// delivery via weighted selection, matching the Go server's semantics.
-    /// Everything is scoped to one account.
-    /// Note: route forwarding strips headers (route INFO advertises
-    /// headers:false, so peers never expect LMSG) — documented v0.1 limit.
+    /// Everything is scoped to one account. Route forwarding carries headers
+    /// to peers that advertised `headers: true` (HMSG); others get RMSG with
+    /// headers stripped, like the Go server.
     fn route_message(
         &self,
         account: &str,
@@ -469,11 +469,20 @@ impl Server {
                 }
             }
 
-            // One RMSG per route with plain interest or a won queue pick;
-            // picked queue names travel as directed delivery guidance.
+            // One RMSG/HMSG per route with plain interest or a won queue
+            // pick; picked queue names travel as directed delivery guidance.
+            // Headers only travel to peers that advertised headers:true —
+            // for others they are stripped, matching Go's fallback.
+            let hdrs = headers.filter(|h| !h.is_empty());
             for (rid, (_, queues)) in plan.iter() {
                 if let Some(r) = routes.get(rid) {
-                    r.send(rmsg_frame(account, subject, reply, payload, queues));
+                    let frame = match hdrs {
+                        Some(h) if r.peer_headers => {
+                            hmsg_frame(account, subject, reply, h, payload, queues)
+                        }
+                        _ => rmsg_frame(account, subject, reply, payload, queues),
+                    };
+                    r.send(frame);
                 }
             }
         }
@@ -501,12 +510,14 @@ impl Server {
     /// re-forwarded (full-mesh v0.1). `queue_filter` is the sender's directed
     /// guidance — queue groups receive the message only if named in it,
     /// exactly like the Go server's `pa.queues` filter.
+    #[allow(clippy::too_many_arguments)]
     pub fn route_publish(
         &self,
         _route_id: u64,
         account: &str,
         subject: &str,
         reply: Option<&str>,
+        headers: Option<&[u8]>,
         payload: &[u8],
         queue_filter: &[String],
     ) {
@@ -517,9 +528,8 @@ impl Server {
         // JetStream capture runs regardless of local interest: this node's
         // streams store routed publishes (Go parity for R1 streams). The
         // PubAck travels back through the reply subject's route interest.
-        // v0: headers are stripped by route forwarding, so none here.
         if let Some(js) = &self.js {
-            js.capture(self, account, subject, None, payload, reply);
+            js.capture(self, account, subject, headers, payload, reply);
         }
 
         let m: Match = match self.subs.read().unwrap().get(account) {
@@ -533,7 +543,7 @@ impl Server {
         let mut delivered = 0u64;
         let mut out_bytes = 0u64;
         for s in &m.plain {
-            let n = deliver(&clients, s, subject, reply, None, payload);
+            let n = deliver(&clients, s, subject, reply, headers, payload);
             delivered += (n > 0) as u64;
             out_bytes += n;
         }
@@ -543,7 +553,7 @@ impl Server {
                     continue;
                 }
                 let idx = (self.rr.fetch_add(1, Ordering::Relaxed) as usize) % members.len();
-                let n = deliver(&clients, &members[idx], subject, reply, None, payload);
+                let n = deliver(&clients, &members[idx], subject, reply, headers, payload);
                 delivered += (n > 0) as u64;
                 out_bytes += n;
             }

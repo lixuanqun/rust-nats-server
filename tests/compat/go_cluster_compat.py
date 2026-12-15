@@ -137,6 +137,28 @@ async def scenario_tests(go_port: int, rust_port: int, label: str):
     assert resp.data == b"pong:hi", resp.data
     ok.append(f"{label}: request/reply across route (responder on go)")
 
+    # 7. headers across the route: pub on Rust, sub on Go (HMSG rust -> go)
+    subh = await go_nc.subscribe("hdr.r2g")
+    await go_nc.flush()
+    time.sleep(SETTLE)
+    await rust_nc.publish("hdr.r2g", b"with-headers", headers={"X-Trace": "r2g"})
+    await rust_nc.flush()
+    m = await asyncio.wait_for(subh.next_msg(), timeout=3)
+    assert m.data == b"with-headers", m.data
+    assert m.headers is not None and m.headers.get("X-Trace") == "r2g", m.headers
+    ok.append(f"{label}: headers rust -> go  (HMSG across route)")
+
+    # 8. headers the other way: pub on Go, sub on Rust (HMSG go -> rust)
+    subh2 = await rust_nc.subscribe("hdr.g2r")
+    await rust_nc.flush()
+    time.sleep(SETTLE)
+    await go_nc.publish("hdr.g2r", b"back", headers={"X-Trace": "g2r"})
+    await go_nc.flush()
+    m = await asyncio.wait_for(subh2.next_msg(), timeout=3)
+    assert m.data == b"back", m.data
+    assert m.headers is not None and m.headers.get("X-Trace") == "g2r", m.headers
+    ok.append(f"{label}: headers go   -> rust (HMSG across route)")
+
     await go_nc.close()
     await rust_nc.close()
     return ok

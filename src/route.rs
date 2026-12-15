@@ -15,12 +15,17 @@
 //!   `RMSG $G <subject> + <reply> <q1> <q2> <#bytes>` or
 //!   `RMSG $G <subject> | <q1> <#bytes>`. A receiver delivers to plain
 //!   subscribers always, but to queue groups ONLY if named in the header.
+//! - `HMSG $G <subject> [reply|+reply q...| q...] <hdr_len> <total_len>` —
+//!   header-bearing forward (Go's `processRoutedHeaderMsgArgs`); the body is
+//!   headers immediately followed by payload. Sent only to peers whose INFO
+//!   advertised `headers: true`; others get RMSG with headers stripped.
 //! - `PING` / `PONG` — heartbeat.
 //!
 //! Our INFO omits `route_pool_size`, so a modern Go server treats us as a
 //! pre-pooling ("old") server and accepts a single unrouted connection —
-//! the official compatibility path. We advertise `headers: false` and no
-//! `lnoc`/`ln` capabilities, so peers never send us `LMSG`/`LS+`/`LS-`.
+//! the official compatibility path. We advertise `headers: true` and no
+//! `lnoc`/`ln` capabilities, so peers send us `HMSG` for header messages
+//! but never leafnode-origin `LMSG`/`LS+`/`LS-`.
 //!
 //! Forwarding rules (v0.1, full mesh only):
 //! - A client `PUB` is delivered to local plain subscribers, then each
@@ -56,6 +61,9 @@ const MAX_ROUTE_WRITE_BATCH: usize = 4 * 1024 * 1024;
 pub struct Route {
     pub id: u64,
     pub remote_server_id: String,
+    /// Peer advertised `headers: true` in its route INFO — it accepts HMSG
+    /// frames, so we forward header-bearing messages with headers intact.
+    pub peer_headers: bool,
     tx: mpsc::Sender<Bytes>,
     /// Interest advertised by the peer, per account.
     interest: RwLock<HashMap<String, Sublist>>,
@@ -65,10 +73,11 @@ pub struct Route {
 }
 
 impl Route {
-    fn new(id: u64, remote_server_id: String, tx: mpsc::Sender<Bytes>) -> Self {
+    fn new(id: u64, remote_server_id: String, peer_headers: bool, tx: mpsc::Sender<Bytes>) -> Self {
         Self {
             id,
             remote_server_id,
+            peer_headers,
             tx,
             interest: RwLock::new(HashMap::new()),
             remote_subs: RwLock::new(HashMap::new()),
@@ -383,6 +392,28 @@ async fn handle_route(
                             &account,
                             &subject,
                             reply.as_deref(),
+                            None,
+                            &payload,
+                            &queues,
+                        );
+                    }
+                    RouteCommand::Hmsg {
+                        account,
+                        subject,
+                        reply,
+                        queues,
+                        headers,
+                        payload,
+                    } => {
+                        if route.is_none() {
+                            return Err("HMSG before route handshake".into());
+                        }
+                        server.route_publish(
+                            route_id,
+                            &account,
+                            &subject,
+                            reply.as_deref(),
+                            Some(&headers),
                             &payload,
                             &queues,
                         );
@@ -443,7 +474,12 @@ fn register_route(
             return Err(format!("route compression '{}' not supported", c));
         }
     }
-    let r = Arc::new(Route::new(route_id, remote_id, tx.clone()));
+    let r = Arc::new(Route::new(
+        route_id,
+        remote_id,
+        v["headers"].as_bool().unwrap_or(false),
+        tx.clone(),
+    ));
     server
         .register_route(Arc::clone(&r))
         .map_err(|e| format!("duplicate route: {}", e))?;
@@ -556,6 +592,44 @@ pub fn rmsg_frame(
     Bytes::from(frame)
 }
 
+/// Routed message with headers (HMSG). Same argument layout as RMSG but with
+/// two trailing sizes `<hdr_len> <total_len>`; the body is `headers` (hdr_len
+/// bytes) immediately followed by `payload`, and total_len = hdr_len + payload.
+pub fn hmsg_frame(
+    account: &str,
+    subject: &str,
+    reply: Option<&str>,
+    headers: &[u8],
+    payload: &[u8],
+    queues: &[String],
+) -> Bytes {
+    use std::io::Write;
+    let hdr_len = headers.len();
+    let total_len = hdr_len + payload.len();
+    let mut frame = Vec::with_capacity(account.len() + subject.len() + total_len + 48);
+    let _ = write!(frame, "HMSG {} {}", account, subject);
+    if queues.is_empty() {
+        if let Some(r) = reply {
+            let _ = write!(frame, " {}", r);
+        }
+    } else if let Some(r) = reply {
+        let _ = write!(frame, " + {}", r);
+        for q in queues {
+            let _ = write!(frame, " {}", q);
+        }
+    } else {
+        frame.extend_from_slice(b" |");
+        for q in queues {
+            let _ = write!(frame, " {}", q);
+        }
+    }
+    let _ = writeln!(frame, " {} {}\r", hdr_len, total_len);
+    frame.extend_from_slice(headers);
+    frame.extend_from_slice(payload);
+    frame.extend_from_slice(b"\r\n");
+    Bytes::from(frame)
+}
+
 fn route_info_json(server: &Server) -> String {
     serde_json::json!({
         "server_id": server.server_id,
@@ -564,7 +638,7 @@ fn route_info_json(server: &Server) -> String {
         "proto": 1,
         "host": server.opts.host,
         "port": server.opts.cluster_port.unwrap_or(0),
-        "headers": false,
+        "headers": true,
         "auth_required": false,
         "tls_required": false,
         "max_payload": server.opts.max_payload,
@@ -581,7 +655,7 @@ fn route_connect_json(server: &Server) -> String {
         "verbose": false,
         "pedantic": false,
         "tls_required": false,
-        "headers": false,
+        "headers": true,
         "name": server.server_id,
         "cluster": server.opts.cluster_name,
     })
@@ -616,6 +690,14 @@ pub enum RouteCommand {
         queues: Vec<String>,
         payload: Vec<u8>,
     },
+    Hmsg {
+        account: String,
+        subject: String,
+        reply: Option<String>,
+        queues: Vec<String>,
+        headers: Vec<u8>,
+        payload: Vec<u8>,
+    },
     Ping,
     Pong,
     Ok,
@@ -632,6 +714,8 @@ enum RState {
         subject: String,
         reply: Option<String>,
         queues: Vec<String>,
+        /// Some(hdr_len) for HMSG; None for RMSG.
+        hdr: Option<usize>,
         total: usize,
     },
     Trailer {
@@ -647,6 +731,7 @@ enum RLineAction {
         subject: String,
         reply: Option<String>,
         queues: Vec<String>,
+        hdr: Option<usize>,
         total: usize,
     },
 }
@@ -675,16 +760,27 @@ impl RouteParser {
                         subject,
                         reply,
                         queues,
+                        hdr,
                         ..
                     } = st
                     {
-                        let payload = std::mem::take(&mut self.payload);
-                        out.push(RouteCommand::Rmsg {
-                            account,
-                            subject,
-                            reply,
-                            queues,
-                            payload,
+                        let buf = std::mem::take(&mut self.payload);
+                        out.push(match hdr {
+                            Some(h) => RouteCommand::Hmsg {
+                                account,
+                                subject,
+                                reply,
+                                queues,
+                                headers: buf[..h].to_vec(),
+                                payload: buf[h..].to_vec(),
+                            },
+                            None => RouteCommand::Rmsg {
+                                account,
+                                subject,
+                                reply,
+                                queues,
+                                payload: buf,
+                            },
                         });
                         self.state = RState::Trailer { consumed: 0 };
                         continue;
@@ -712,6 +808,7 @@ impl RouteParser {
                                 subject,
                                 reply,
                                 queues,
+                                hdr,
                                 total,
                             } => {
                                 self.payload.reserve(total);
@@ -720,6 +817,7 @@ impl RouteParser {
                                     subject,
                                     reply,
                                     queues,
+                                    hdr,
                                     total,
                                 }
                             }
@@ -739,6 +837,7 @@ impl RouteParser {
                     subject,
                     reply,
                     queues,
+                    hdr,
                     total,
                 } => {
                     let need = total - self.payload.len();
@@ -751,6 +850,7 @@ impl RouteParser {
                         subject,
                         reply,
                         queues,
+                        hdr,
                         total,
                     }
                 }
@@ -870,12 +970,67 @@ fn process_line(raw: &[u8]) -> Result<RLineAction, String> {
                 subject,
                 reply,
                 queues,
+                hdr: None,
                 total,
             }
         }
-        "LMSG" | "HMSG" => {
-            return Err("headers are not supported (peer ignored our headers:false)".into())
+        // HMSG mirrors RMSG with two trailing sizes: <hdr_len> <total_len>.
+        // Go: processRoutedHeaderMsgArgs (server/route.go).
+        "HMSG" => {
+            let args: Vec<&str> = it.collect();
+            if args.len() < 4 {
+                return Err("HMSG takes account subject [reply] hdr total".into());
+            }
+            let (account, subject) = (args[0].to_string(), args[1].to_string());
+            let (reply, queues, hdr_s, total_s) = if args.len() == 4 {
+                (None, Vec::new(), args[2], args[3])
+            } else if args.len() == 5 {
+                (Some(args[2].to_string()), Vec::new(), args[3], args[4])
+            } else {
+                match args[2] {
+                    "+" => (
+                        Some(args[3].to_string()),
+                        args[4..args.len() - 2]
+                            .iter()
+                            .map(|s| s.to_string())
+                            .collect(),
+                        args[args.len() - 2],
+                        args[args.len() - 1],
+                    ),
+                    "|" => (
+                        None,
+                        args[3..args.len() - 2]
+                            .iter()
+                            .map(|s| s.to_string())
+                            .collect(),
+                        args[args.len() - 2],
+                        args[args.len() - 1],
+                    ),
+                    other => {
+                        return Err(format!("bad HMSG reply indicator: {}", other));
+                    }
+                }
+            };
+            let hdr: usize = hdr_s
+                .parse()
+                .map_err(|_| "HMSG header size must be a number".to_string())?;
+            let total: usize = total_s
+                .parse()
+                .map_err(|_| "HMSG total size must be a number".to_string())?;
+            if hdr > total {
+                return Err("HMSG header size larger than total size".into());
+            }
+            RLineAction::Payload {
+                account,
+                subject,
+                reply,
+                queues,
+                hdr: Some(hdr),
+                total,
+            }
         }
+        // Leafnode origin-cluster frames: we never advertise lnoc support.
+        "LMSG" => return Err("leafnode origin LMSG not supported".into()),
         other => return Err(format!("unknown route operation: {}", other)),
     };
     Ok(action)
@@ -1044,9 +1199,131 @@ mod tests {
     }
 
     #[test]
+    fn hmsg_frame_matches_go_format() {
+        // hdr "H\r\n" (3 bytes) + payload "hi" (2 bytes) -> total 5.
+        let h = b"H\r\n";
+        let f = hmsg_frame("$G", "foo", None, h, b"hi", &[]);
+        assert_eq!(&f[..], b"HMSG $G foo 3 5\r\nH\r\nhi\r\n");
+        let f = hmsg_frame("$G", "foo", Some("_I.1"), h, b"hi", &[]);
+        assert_eq!(&f[..], b"HMSG $G foo _I.1 3 5\r\nH\r\nhi\r\n");
+        let q = vec!["q1".to_string(), "q2".to_string()];
+        let f = hmsg_frame("$G", "foo", None, h, b"x", &q);
+        assert_eq!(&f[..], b"HMSG $G foo | q1 q2 3 4\r\nH\r\nx\r\n");
+        let f = hmsg_frame("$G", "foo", Some("_I.2"), h, b"x", &q);
+        assert_eq!(&f[..], b"HMSG $G foo + _I.2 q1 q2 3 4\r\nH\r\nx\r\n");
+    }
+
+    #[test]
+    fn parse_hmsg_forms() {
+        let mut p = RouteParser::default();
+        let mut all = Vec::new();
+        for chunk in [
+            // simple, with reply, extended '+' with queues, extended '|'
+            &b"HMSG $G foo 3 5\r\nH\r\nhi\r\n"[..],
+            &b"HMSG $G bar _INBOX.1 2 2\r\nHD\r\n"[..],
+            &b"HMSG $G baz + _INBOX.2 q1 q2 1 2\r\nHy\r\n"[..],
+            &b"HMSG $G qux | q1 1 2\r\nQz\r\n"[..],
+        ] {
+            all.extend(p.parse(chunk).unwrap());
+        }
+        assert_eq!(all.len(), 4);
+        assert_eq!(
+            all[0],
+            RouteCommand::Hmsg {
+                account: "$G".into(),
+                subject: "foo".into(),
+                reply: None,
+                queues: vec![],
+                headers: b"H\r\n".to_vec(),
+                payload: b"hi".to_vec(),
+            }
+        );
+        match &all[1] {
+            RouteCommand::Hmsg {
+                subject,
+                reply,
+                headers,
+                payload,
+                ..
+            } => {
+                assert_eq!(subject, "bar");
+                assert_eq!(reply.as_deref(), Some("_INBOX.1"));
+                assert_eq!(headers, b"HD");
+                assert!(payload.is_empty());
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+        match &all[2] {
+            RouteCommand::Hmsg {
+                subject,
+                reply,
+                queues,
+                headers,
+                payload,
+                ..
+            } => {
+                assert_eq!(subject, "baz");
+                assert_eq!(reply.as_deref(), Some("_INBOX.2"));
+                assert_eq!(queues, &["q1".to_string(), "q2".to_string()]);
+                assert_eq!(headers, b"H");
+                assert_eq!(payload, b"y");
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+        match &all[3] {
+            RouteCommand::Hmsg {
+                subject,
+                reply,
+                queues,
+                headers,
+                payload,
+                ..
+            } => {
+                assert_eq!(subject, "qux");
+                assert_eq!(*reply, None);
+                assert_eq!(queues, &["q1".to_string()]);
+                assert_eq!(headers, b"Q");
+                assert_eq!(payload, b"z");
+            }
+            other => panic!("unexpected: {:?}", other),
+        }
+        // Malformed: hdr > total must be rejected.
+        let mut p2 = RouteParser::default();
+        assert!(p2
+            .parse(b"HMSG $G foo 9 5\r\nxxxxx\r\n".as_slice())
+            .is_err());
+    }
+
+    #[test]
+    fn parse_hmsg_fragmented_with_crlf_payload() {
+        // Header "NATS/1.0\r\nK: V\r\n\r\n" (18 bytes) + body "a\r\nb" (4).
+        let hdrs = b"NATS/1.0\r\nK: V\r\n\r\n";
+        let frame = format!("HMSG $G foo {} {}\r\n", hdrs.len(), hdrs.len() + 4);
+        let mut p = RouteParser::default();
+        let mut all = Vec::new();
+        all.extend(p.parse(frame.as_bytes()).unwrap());
+        all.extend(p.parse(&hdrs[..7]).unwrap());
+        all.extend(p.parse(&hdrs[7..]).unwrap());
+        all.extend(p.parse(b"a\r").unwrap());
+        all.extend(p.parse(b"\nb\r\n").unwrap());
+        assert_eq!(all.len(), 1);
+        assert_eq!(
+            all[0],
+            RouteCommand::Hmsg {
+                account: "$G".into(),
+                subject: "foo".into(),
+                reply: None,
+                queues: vec![],
+                headers: hdrs.to_vec(),
+                payload: b"a\r\nb".to_vec(),
+            }
+        );
+    }
+
+    #[test]
     fn route_interest_roundtrip() {
         let (tx, _rx) = mpsc::channel(16);
-        let r = Route::new(1, "peer".into(), tx);
+        let r = Route::new(1, "peer".into(), true, tx);
         assert!(!r.has_interest("$G", "foo.bar"));
         r.apply_rs_plus("$G".into(), "foo.*".to_string(), None, 1);
         assert!(r.has_interest("$G", "foo.bar"));
