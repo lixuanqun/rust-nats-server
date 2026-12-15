@@ -88,7 +88,7 @@ fn write_certs(tag: &str) -> (PathBuf, PathBuf) {
     (cert, key)
 }
 
-async fn spawn_tls_server(users: Vec<(String, String)>) -> u16 {
+async fn spawn_tls_server(users: Vec<rust_nats_server::opts::UserCred>) -> u16 {
     let (cert, key) = write_certs("srv");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -198,7 +198,10 @@ async fn tls_pubsub_roundtrip() {
 
 #[tokio::test]
 async fn tls_with_users_auth() {
-    let port = spawn_tls_server(vec![("alice".to_string(), "secret1".to_string())]).await;
+    let port = spawn_tls_server(vec![rust_nats_server::opts::UserCred::global(
+        "alice", "secret1",
+    )])
+    .await;
 
     // Wrong password -> -ERR and the server closes.
     let (mut r, mut w) = tls_connect(port).await;

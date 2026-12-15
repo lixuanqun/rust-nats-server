@@ -16,8 +16,10 @@ OPTIONS:
     -m, --monitor <PORT>        Enable HTTP monitoring on PORT
                                 (/varz /connz /subsz /healthz)
         --auth <TOKEN>          Require TOKEN in the client's CONNECT
-        --user <NAME:PASS>      Add a user credential (repeatable); when
-                                set, CONNECT must carry user/pass
+        --user <CRED>           Add a user credential (repeatable):
+                            NAME:PASS (global account $G) or
+                            ACCOUNT:NAME:PASS (account-scoped, isolated
+                            subject namespace)
         --nkey <PUBKEY>         Allow a user NKey (U..., repeatable);
                                 clients sign the INFO nonce (Ed25519
                                 challenge-response)
@@ -118,13 +120,28 @@ fn parse_args() -> Result<Options> {
             }
             "--user" => {
                 let v = args.next().context("--user requires a value")?;
-                let (name, pass) = v
-                    .split_once(':')
-                    .context("--user must be in NAME:PASS form")?;
+                // NAME:PASS (global account) or ACCOUNT:NAME:PASS.
+                let parts: Vec<&str> = v.splitn(3, ':').collect();
+                let (account, name, pass) = match parts.len() {
+                    2 => (rust_nats_server::opts::GLOBAL_ACCOUNT, parts[0], parts[1]),
+                    3 => (parts[0], parts[1], parts[2]),
+                    _ => bail!("--user must be NAME:PASS or ACCOUNT:NAME:PASS"),
+                };
                 if name.is_empty() {
                     bail!("--user name must not be empty");
                 }
-                o.users.push((name.to_string(), pass.to_string()));
+                if account.is_empty()
+                    || !account
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '$')
+                {
+                    bail!("--user account must be alphanumeric/_/- (or $G)");
+                }
+                o.users.push(rust_nats_server::opts::UserCred {
+                    account: account.to_string(),
+                    user: name.to_string(),
+                    pass: pass.to_string(),
+                });
             }
             "--nkey" => {
                 let v = args.next().context("--nkey requires a value")?;

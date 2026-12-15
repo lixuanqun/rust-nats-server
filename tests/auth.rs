@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use rust_nats_server::opts::UserCred;
 use rust_nats_server::server::Server;
 use rust_nats_server::Options;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -188,8 +189,8 @@ async fn spawn_users_server() -> u16 {
     let port = listener.local_addr().unwrap().port();
     let opts = Options {
         users: vec![
-            ("alice".to_string(), "secret1".to_string()),
-            ("bob".to_string(), "secret2".to_string()),
+            UserCred::global("alice", "secret1"),
+            UserCred::global("bob", "secret2"),
         ],
         ..Default::default()
     };
@@ -268,7 +269,7 @@ async fn users_take_precedence_over_token() {
     let port = listener.local_addr().unwrap().port();
     let opts = Options {
         auth_token: Some("tok".to_string()),
-        users: vec![("alice".to_string(), "secret1".to_string())],
+        users: vec![UserCred::global("alice", "secret1")],
         ..Default::default()
     };
     let server = Server::new(opts);

@@ -9,8 +9,8 @@ use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
 use crate::client;
-use crate::opts::Options;
-use crate::route::{rmsg_frame, rs_minus_frame, rs_plus_frame, sub_key, Route};
+use crate::opts::{Options, GLOBAL_ACCOUNT};
+use crate::route::{rmsg_frame, rs_minus_frame, rs_plus_frame, Route};
 use crate::sublist::{Match, Sublist, Subscription};
 
 /// Size of the per-connection outbound queue. Clients that cannot keep up
@@ -18,12 +18,18 @@ use crate::sublist::{Match, Sublist, Subscription};
 /// at-most-once semantics).
 pub const OUT_QUEUE: usize = 64 * 1024;
 
+/// Aggregated route interest key: (account, subject, queue group).
+type InterestKey = (String, String, Option<String>);
+
 /// Per-connection state and counters, shared between the client task,
 /// the routing core and the HTTP monitor.
 pub struct ClientState {
     pub cid: u64,
     pub addr: SocketAddr,
     pub start: Instant,
+    /// Account this connection belongs to; set on successful CONNECT auth
+    /// (`$G` before/without accounts).
+    pub account: RwLock<String>,
     pub tx: mpsc::Sender<Bytes>,
     pub in_msgs: AtomicU64,
     pub out_msgs: AtomicU64,
@@ -43,15 +49,18 @@ pub struct Server {
     pub tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
     /// JetStream subsystem (None = disabled).
     pub js: Option<Arc<crate::jetstream::JetStream>>,
-    subs: RwLock<Sublist>,
+    /// Per-account subject trees: account name -> sublist. Accounts are
+    /// fully isolated subject namespaces (a publish in one account never
+    /// matches subscriptions in another).
+    subs: RwLock<HashMap<String, Sublist>>,
     clients: RwLock<HashMap<u64, Arc<ClientState>>>,
-    /// Every client subscription on this server, keyed by `cid:sid`.
+    /// Every client subscription on this server, keyed by `acct\x00cid:sid`.
     /// Used for cleanup and to recover subject/queue on unsubscribe.
     local_subs: RwLock<HashMap<String, Subscription>>,
-    /// Aggregated route interest: (subject, queue) -> local member count.
+    /// Aggregated route interest: (account, subject, queue) -> member count.
     /// Mirrors the Go server's interest aggregation; drives RS+/RS- with
-    /// queue weights toward routes.
-    route_interest: RwLock<HashMap<(String, Option<String>), u64>>,
+    /// account and queue weights toward routes.
+    route_interest: RwLock<HashMap<InterestKey, u64>>,
     /// Established routes by route id.
     routes: RwLock<HashMap<u64, Arc<Route>>>,
     next_client_id: AtomicU64,
@@ -93,7 +102,7 @@ impl Server {
             started_at: (nanos / 1_000_000_000) as i64,
             tls_acceptor,
             js,
-            subs: RwLock::new(Sublist::new()),
+            subs: RwLock::new(HashMap::new()),
             clients: RwLock::new(HashMap::new()),
             local_subs: RwLock::new(HashMap::new()),
             route_interest: RwLock::new(HashMap::new()),
@@ -142,7 +151,12 @@ impl Server {
     }
 
     pub fn num_subs(&self) -> u64 {
-        self.subs.read().unwrap().num_subs()
+        self.subs
+            .read()
+            .unwrap()
+            .values()
+            .map(|sl| sl.num_subs())
+            .sum()
     }
 
     pub fn num_clients(&self) -> usize {
@@ -164,6 +178,7 @@ impl Server {
             cid,
             addr,
             start: Instant::now(),
+            account: RwLock::new(GLOBAL_ACCOUNT.to_string()),
             tx,
             in_msgs: AtomicU64::new(0),
             out_msgs: AtomicU64::new(0),
@@ -200,13 +215,13 @@ impl Server {
         self.routes.write().unwrap().remove(&route_id);
     }
 
-    /// Snapshot of aggregated route interest: (subject, queue, weight).
-    pub fn route_interest_snapshot(&self) -> Vec<(String, Option<String>, u64)> {
+    /// Snapshot of aggregated route interest: (account, subject, queue, weight).
+    pub fn route_interest_snapshot(&self) -> Vec<(String, String, Option<String>, u64)> {
         self.route_interest
             .read()
             .unwrap()
             .iter()
-            .map(|((s, q), c)| (s.clone(), q.clone(), *c))
+            .map(|((a, s, q), c)| (a.clone(), s.clone(), q.clone(), *c))
             .collect()
     }
 
@@ -221,13 +236,17 @@ impl Server {
         }
     }
 
-    /// Update the aggregated (subject, queue) interest counter and
+    /// Update the aggregated (account, subject, queue) interest counter and
     /// broadcast the resulting RS+/RS- change to all routes.
     /// Queue interest re-advertises its weight on every change (Go
     /// replaces the previous entry); plain interest only toggles.
-    fn update_route_interest(&self, subject: &str, queue: Option<&str>, delta: i64) {
+    fn update_route_interest(&self, account: &str, subject: &str, queue: Option<&str>, delta: i64) {
         let frame = {
-            let key = (subject.to_string(), queue.map(|q| q.to_string()));
+            let key = (
+                account.to_string(),
+                subject.to_string(),
+                queue.map(|q| q.to_string()),
+            );
             let mut ri = self.route_interest.write().unwrap();
             let count = ri.entry(key.clone()).or_insert(0);
             let new = if delta >= 0 {
@@ -238,11 +257,11 @@ impl Server {
             *count = new;
             if new == 0 {
                 ri.remove(&key);
-                Some(rs_minus_frame(subject, queue))
+                Some(rs_minus_frame(account, subject, queue))
             } else if queue.is_some() {
-                Some(rs_plus_frame(subject, queue, new))
+                Some(rs_plus_frame(account, subject, queue, new))
             } else if new == 1 {
-                Some(rs_plus_frame(subject, None, 1))
+                Some(rs_plus_frame(account, subject, None, 1))
             } else {
                 None // plain interest count changed; wire state unchanged
             }
@@ -254,21 +273,32 @@ impl Server {
 
     // ---- subscriptions ----
 
-    pub fn subscribe(&self, sub: Subscription) -> Result<(), String> {
-        self.subs.write().unwrap().insert(sub.clone())?;
-        let key = sub_key(sub.client_id, &sub.sid);
+    pub fn subscribe(&self, account: &str, sub: Subscription) -> Result<(), String> {
+        self.subs
+            .write()
+            .unwrap()
+            .entry(account.to_string())
+            .or_default()
+            .insert(sub.clone())?;
+        let key = local_sub_key(account, sub.client_id, &sub.sid);
         self.local_subs.write().unwrap().insert(key, sub.clone());
-        self.update_route_interest(&sub.subject, sub.queue.as_deref(), 1);
+        self.update_route_interest(account, &sub.subject, sub.queue.as_deref(), 1);
         Ok(())
     }
 
-    pub fn unsubscribe(&self, subject: &str, cid: u64, sid: &str) -> bool {
-        let removed = self.subs.write().unwrap().remove(subject, cid, sid);
+    pub fn unsubscribe(&self, account: &str, subject: &str, cid: u64, sid: &str) -> bool {
+        let removed = {
+            let mut subs = self.subs.write().unwrap();
+            match subs.get_mut(account) {
+                Some(sl) => sl.remove(subject, cid, sid),
+                None => false,
+            }
+        };
         if removed {
-            let key = sub_key(cid, sid);
+            let key = local_sub_key(account, cid, sid);
             let old = self.local_subs.write().unwrap().remove(&key);
             if let Some(old) = old {
-                self.update_route_interest(&old.subject, old.queue.as_deref(), -1);
+                self.update_route_interest(account, &old.subject, old.queue.as_deref(), -1);
             }
         }
         removed
@@ -279,9 +309,14 @@ impl Server {
     /// Route a client-published message: JetStream API/ack subjects are
     /// intercepted first; otherwise deliver locally + to routes, then
     /// capture into matching streams. Returns local deliveries.
+    /// Route a client-published message within its account: JetStream
+    /// API/ack subjects are intercepted first; otherwise deliver locally +
+    /// to routes, then capture into matching streams. Returns local
+    /// deliveries.
     pub fn publish(
         &self,
         from: u64,
+        account: &str,
         subject: &str,
         reply: Option<&str>,
         headers: Option<&[u8]>,
@@ -298,22 +333,23 @@ impl Server {
         }
 
         // JetStream interception: API requests and acks are internal.
+        // v0: JetStream lives in the global account only.
         if let Some(js) = &self.js {
             if subject.starts_with("$JS.API.") {
-                js.handle_api(self, subject, reply, payload);
+                js.handle_api(self, account, subject, reply, payload);
                 return 0;
             }
             if subject.starts_with("$JS.ACK.") {
-                js.handle_ack(self, subject, payload);
+                js.handle_ack(self, account, subject, payload);
                 return 0;
             }
         }
 
-        let delivered = self.route_message(subject, reply, headers, payload);
+        let delivered = self.route_message(account, subject, reply, headers, payload);
 
         // Capture into JetStream streams (PubAcks the reply subject if set).
         if let Some(js) = &self.js {
-            js.capture(self, subject, headers, payload, reply);
+            js.capture(self, account, subject, headers, payload, reply);
         }
         delivered
     }
@@ -321,16 +357,21 @@ impl Server {
     /// Local plain subscribers always get a copy; each queue group (local
     /// members + remote route weights) gets exactly ONE cluster-wide
     /// delivery via weighted selection, matching the Go server's semantics.
+    /// Everything is scoped to one account.
     /// Note: route forwarding strips headers (route INFO advertises
     /// headers:false, so peers never expect LMSG) — documented v0.1 limit.
     fn route_message(
         &self,
+        account: &str,
         subject: &str,
         reply: Option<&str>,
         headers: Option<&[u8]>,
         payload: &[u8],
     ) -> u64 {
-        let m: Match = self.subs.read().unwrap().match_subject(subject);
+        let m: Match = match self.subs.read().unwrap().get(account) {
+            Some(sl) => sl.match_subject(subject),
+            None => Match::default(),
+        };
         let routes = self.routes.read().unwrap();
         let clients = self.clients.read().unwrap();
 
@@ -351,7 +392,7 @@ impl Server {
             let mut remote_q: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
             let mut qnames: Vec<String> = Vec::new();
             for r in routes.values() {
-                let ri = r.match_interest(subject);
+                let ri = r.match_interest(account, subject);
                 if ri.has_plain {
                     plan.entry(r.id).or_insert((false, Vec::new())).0 = true;
                 }
@@ -409,7 +450,7 @@ impl Server {
             // picked queue names travel as directed delivery guidance.
             for (rid, (_, queues)) in plan.iter() {
                 if let Some(r) = routes.get(rid) {
-                    r.send(rmsg_frame(subject, reply, payload, queues));
+                    r.send(rmsg_frame(account, subject, reply, payload, queues));
                 }
             }
         }
@@ -420,16 +461,17 @@ impl Server {
     }
 
     /// Delivery of internally generated messages (JetStream API responses,
-    /// PubAcks, pull-fetch deliveries): full local + route delivery without
-    /// in-stats or JetStream capture.
+    /// PubAcks, pull-fetch deliveries): full local + route delivery within
+    /// one account, without in-stats or JetStream capture.
     pub fn deliver_internal(
         &self,
+        account: &str,
         subject: &str,
         reply: Option<&str>,
         headers: Option<&[u8]>,
         payload: &[u8],
     ) -> u64 {
-        self.route_message(subject, reply, headers, payload)
+        self.route_message(account, subject, reply, headers, payload)
     }
 
     /// Handle a message received from a route: local delivery only, never
@@ -439,6 +481,7 @@ impl Server {
     pub fn route_publish(
         &self,
         _route_id: u64,
+        account: &str,
         subject: &str,
         reply: Option<&str>,
         payload: &[u8],
@@ -447,7 +490,10 @@ impl Server {
         self.in_msgs.fetch_add(1, Ordering::Relaxed);
         self.in_bytes
             .fetch_add(payload.len() as u64, Ordering::Relaxed);
-        let m: Match = self.subs.read().unwrap().match_subject(subject);
+        let m: Match = match self.subs.read().unwrap().get(account) {
+            Some(sl) => sl.match_subject(subject),
+            None => return,
+        };
         if m.is_empty() {
             return;
         }
@@ -535,6 +581,7 @@ impl Server {
             .map(|c| {
                 serde_json::json!({
                     "cid": c.cid,
+                    "account": c.account.read().unwrap().as_str(),
                     "address": c.addr.to_string(),
                     "uptime": fmt_uptime(c.start.elapsed()),
                     "in_msgs": c.in_msgs.load(Ordering::Relaxed),
@@ -643,6 +690,11 @@ fn deliver(
 
 /// Fast u64 -> decimal ASCII, avoiding the formatting machinery on the
 /// per-delivery hot path.
+/// Key for the local subscription registry: account-scoped `cid:sid`.
+fn local_sub_key(account: &str, cid: u64, sid: &str) -> String {
+    format!("{}\u{0}{}:{}", account, cid, sid)
+}
+
 fn push_u64(out: &mut Vec<u8>, mut v: u64) {
     if v == 0 {
         out.push(b'0');

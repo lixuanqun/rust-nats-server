@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::jetstream::stream::{JsError, Stream};
 use crate::jetstream::{now_ns, rfc3339_nanos};
+use crate::opts::GLOBAL_ACCOUNT;
 use crate::server::Server;
 use crate::sublist::subject_matches;
 
@@ -391,6 +392,7 @@ impl Consumer {
                 m.seq
             );
             let delivered = server.deliver_internal(
+                GLOBAL_ACCOUNT,
                 &pull.deliver,
                 Some(&ack_reply),
                 Some(hdrs.as_bytes()),
@@ -547,5 +549,5 @@ fn send_status(server: &Server, deliver: &str, code: u16, desc: &str, extra: Opt
         h.push_str("\r\n");
     }
     h.push_str("\r\n");
-    server.deliver_internal(deliver, None, Some(h.as_bytes()), b"");
+    server.deliver_internal(GLOBAL_ACCOUNT, deliver, None, Some(h.as_bytes()), b"");
 }

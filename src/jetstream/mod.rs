@@ -130,7 +130,30 @@ impl JetStream {
 
     /// Handle a `$JS.API.*` request. MSG.NEXT streams messages to the
     /// reply inbox; everything else gets a single JSON response.
-    pub fn handle_api(&self, server: &Server, subject: &str, reply: Option<&str>, payload: &[u8]) {
+    /// v0: JetStream lives only in the global account ($G).
+    pub fn handle_api(
+        &self,
+        server: &Server,
+        account: &str,
+        subject: &str,
+        reply: Option<&str>,
+        payload: &[u8],
+    ) {
+        if account != crate::opts::GLOBAL_ACCOUNT {
+            if let Some(reply) = reply {
+                let resp = JsError {
+                    code: 503,
+                    err_code: 10061,
+                    description: "JetStream is only available in the global account ($G) in v0"
+                        .into(),
+                }
+                .json();
+                if let Ok(body) = serde_json::to_vec(&resp) {
+                    server.deliver_internal(account, reply, None, None, &body);
+                }
+            }
+            return;
+        }
         let tokens: Vec<&str> = subject.split('.').collect();
         // $JS.API.CONSUMER.MSG.NEXT.<stream>.<consumer>
         if tokens.len() == 7 && tokens[2] == "CONSUMER" && tokens[3] == "MSG" && tokens[4] == "NEXT"
@@ -150,7 +173,7 @@ impl JetStream {
                     // doesn't just time out.
                     let resp = JsError::not_found(10014, "consumer not found").json();
                     if let Ok(body) = serde_json::to_vec(&resp) {
-                        server.deliver_internal(reply, None, None, &body);
+                        server.deliver_internal(account, reply, None, None, &body);
                     }
                     return;
                 };
@@ -163,7 +186,7 @@ impl JetStream {
         let Some(reply) = reply else { return };
         let resp = self.dispatch(&tokens, payload);
         if let Ok(body) = serde_json::to_vec(&resp) {
-            server.deliver_internal(reply, None, None, &body);
+            server.deliver_internal(account, reply, None, None, &body);
         }
     }
 
@@ -538,7 +561,11 @@ impl JetStream {
     // ------------------------------------------------------------------
 
     /// Handle a publish to `$JS.ACK.*` (ack/nak of a delivered message).
-    pub fn handle_ack(&self, server: &Server, subject: &str, payload: &[u8]) {
+    /// v0: JetStream lives only in the global account.
+    pub fn handle_ack(&self, server: &Server, account: &str, subject: &str, payload: &[u8]) {
+        if account != crate::opts::GLOBAL_ACCOUNT {
+            return;
+        }
         let tokens: Vec<&str> = subject.split('.').collect();
         // V1 (9 tokens): $JS.ACK.<stream>.<consumer>.<ndeliv>.<sseq>.<cseq>.<ts>.<pending>
         // V2 (11+):      $JS.ACK.<domain>.<acchash>.<stream>.<consumer>...
@@ -565,14 +592,19 @@ impl JetStream {
 
     /// Capture a client publish into every stream whose subjects match,
     /// feed waiting pull requests, and PubAck the reply subject if set.
+    /// v0: only publishers in the global account are captured.
     pub fn capture(
         &self,
         server: &Server,
+        account: &str,
         subject: &str,
         headers: Option<&[u8]>,
         payload: &[u8],
         reply: Option<&str>,
     ) {
+        if account != crate::opts::GLOBAL_ACCOUNT {
+            return;
+        }
         let names: Vec<String> = {
             let idx = self.capture_index.read().unwrap();
             let m = idx.match_subject(subject);
@@ -614,7 +646,7 @@ impl JetStream {
         if let (Some(reply), Some((name, seq))) = (reply, first_ack) {
             let ack = serde_json::json!({ "stream": name, "seq": seq });
             if let Ok(body) = serde_json::to_vec(&ack) {
-                server.deliver_internal(reply, None, None, &body);
+                server.deliver_internal(account, reply, None, None, &body);
             }
         }
     }

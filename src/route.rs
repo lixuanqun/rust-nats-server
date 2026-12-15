@@ -45,9 +45,6 @@ use tokio::sync::mpsc;
 use crate::server::{Server, OUT_QUEUE};
 use crate::sublist::{subject_is_valid, Sublist, Subscription};
 
-/// The global account — the only account supported in v0.1.
-pub const GLOBAL_ACCOUNT: &str = "$G";
-
 /// Heartbeat interval for route connections.
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// Delay between outbound route (re)connect attempts.
@@ -60,10 +57,10 @@ pub struct Route {
     pub id: u64,
     pub remote_server_id: String,
     tx: mpsc::Sender<Bytes>,
-    /// Interest advertised by the peer (its local subscriptions).
-    interest: RwLock<Sublist>,
-    /// Interest key -> subscription, so `RS-`/re-`RS+` can find what to
-    /// replace or remove.
+    /// Interest advertised by the peer, per account.
+    interest: RwLock<HashMap<String, Sublist>>,
+    /// Interest key (account-scoped) -> subscription, so `RS-`/re-`RS+`
+    /// can find what to replace or remove.
     remote_subs: RwLock<HashMap<String, Subscription>>,
 }
 
@@ -73,25 +70,29 @@ impl Route {
             id,
             remote_server_id,
             tx,
-            interest: RwLock::new(Sublist::new()),
+            interest: RwLock::new(HashMap::new()),
             remote_subs: RwLock::new(HashMap::new()),
         }
     }
 
-    /// Does the peer have any subscription matching this concrete subject?
-    pub fn has_interest(&self, subject: &str) -> bool {
-        !self
-            .interest
-            .read()
-            .unwrap()
-            .match_subject(subject)
-            .is_empty()
+    /// Does the peer have any subscription matching this concrete subject
+    /// in the given account?
+    pub fn has_interest(&self, account: &str, subject: &str) -> bool {
+        match self.interest.read().unwrap().get(account) {
+            Some(sl) => !sl.match_subject(subject).is_empty(),
+            None => false,
+        }
     }
 
     /// Detailed interest for weighted queue selection: does the peer have
-    /// plain subscribers, and which queue groups (with total weights)?
-    pub fn match_interest(&self, subject: &str) -> RouteInterest {
-        let m = self.interest.read().unwrap().match_subject(subject);
+    /// plain subscribers in this account, and which queue groups (with
+    /// total weights)?
+    pub fn match_interest(&self, account: &str, subject: &str) -> RouteInterest {
+        let interest = self.interest.read().unwrap();
+        let Some(sl) = interest.get(account) else {
+            return RouteInterest::default();
+        };
+        let m = sl.match_subject(subject);
         let has_plain = !m.plain.is_empty();
         let mut agg: HashMap<String, u64> = HashMap::new();
         for (qname, subs) in &m.queues {
@@ -117,41 +118,62 @@ impl Route {
     }
 
     /// Record advertised interest. Re-advertisement (weight update) of the
-    /// same (subject, queue) replaces the previous entry.
-    pub fn apply_rs_plus(&self, subject: String, queue: Option<String>, weight: u64) {
-        if !subject_is_valid(&subject) {
+    /// same (account, subject, queue) replaces the previous entry.
+    pub fn apply_rs_plus(
+        &self,
+        account: String,
+        subject: String,
+        queue: Option<String>,
+        weight: u64,
+    ) {
+        if !subject_is_valid(&subject) || account.is_empty() {
             return;
         }
-        let key = interest_key(&subject, queue.as_deref());
+        let key = interest_key(&account, &subject, queue.as_deref());
         // Lock order: remote_subs -> interest (never the reverse).
         let mut remote = self.remote_subs.write().unwrap();
         if let Some(old) = remote.remove(&key) {
-            self.interest.write().unwrap().remove(&old.subject, 0, &key);
+            if let Some(sl) = self.interest.write().unwrap().get_mut(&account) {
+                sl.remove(&old.subject, 0, &key);
+            }
         }
         let mut sub = Subscription::new(0, key.clone(), subject, queue);
         sub.weight = weight.max(1);
-        if self.interest.write().unwrap().insert(sub.clone()).is_ok() {
+        let mut interest = self.interest.write().unwrap();
+        if interest
+            .entry(account)
+            .or_default()
+            .insert(sub.clone())
+            .is_ok()
+        {
             remote.insert(key, sub);
         }
     }
 
-    pub fn apply_rs_minus(&self, subject: &str, queue: Option<&str>) {
-        let key = interest_key(subject, queue);
+    pub fn apply_rs_minus(&self, account: &str, subject: &str, queue: Option<&str>) {
+        let key = interest_key(account, subject, queue);
         let old = self.remote_subs.write().unwrap().remove(&key);
         if let Some(old) = old {
-            self.interest.write().unwrap().remove(&old.subject, 0, &key);
+            if let Some(sl) = self.interest.write().unwrap().get_mut(account) {
+                sl.remove(&old.subject, 0, &key);
+            }
         }
     }
 
     pub fn num_interest(&self) -> u64 {
-        self.interest.read().unwrap().num_subs()
+        self.interest
+            .read()
+            .unwrap()
+            .values()
+            .map(|sl| sl.num_subs())
+            .sum()
     }
 }
 
-fn interest_key(subject: &str, queue: Option<&str>) -> String {
+fn interest_key(account: &str, subject: &str, queue: Option<&str>) -> String {
     match queue {
-        Some(q) => format!("{}\u{0}{}", subject, q),
-        None => subject.to_string(),
+        Some(q) => format!("{}\u{0}{}\u{0}{}", account, subject, q),
+        None => format!("{}\u{0}{}", account, subject),
     }
 }
 
@@ -336,9 +358,7 @@ async fn handle_route(
                         weight,
                     } => {
                         let r = route.as_ref().ok_or("RS+ before route handshake")?;
-                        if account == GLOBAL_ACCOUNT {
-                            r.apply_rs_plus(subject, queue, weight);
-                        }
+                        r.apply_rs_plus(account, subject, queue, weight);
                     }
                     RouteCommand::RsMinus {
                         account,
@@ -346,9 +366,7 @@ async fn handle_route(
                         queue,
                     } => {
                         let r = route.as_ref().ok_or("RS- before route handshake")?;
-                        if account == GLOBAL_ACCOUNT {
-                            r.apply_rs_minus(&subject, queue.as_deref());
-                        }
+                        r.apply_rs_minus(&account, &subject, queue.as_deref());
                     }
                     RouteCommand::Rmsg {
                         account,
@@ -360,15 +378,14 @@ async fn handle_route(
                         if route.is_none() {
                             return Err("RMSG before route handshake".into());
                         }
-                        if account == GLOBAL_ACCOUNT {
-                            server.route_publish(
-                                route_id,
-                                &subject,
-                                reply.as_deref(),
-                                &payload,
-                                &queues,
-                            );
-                        }
+                        server.route_publish(
+                            route_id,
+                            &account,
+                            &subject,
+                            reply.as_deref(),
+                            &payload,
+                            &queues,
+                        );
                     }
                     RouteCommand::Ping => {
                         let _ = tx.try_send(Bytes::from_static(b"PONG\r\n"));
@@ -476,8 +493,9 @@ async fn route_writer(mut wr: tokio::net::tcp::OwnedWriteHalf, mut rx: mpsc::Rec
 
 /// Advertise all aggregated local interest to a freshly registered route.
 fn resync_interest(server: &Server, route: &Route) {
-    for (subject, queue, weight) in server.route_interest_snapshot() {
+    for (account, subject, queue, weight) in server.route_interest_snapshot() {
         route.send(Bytes::from(rs_plus_frame(
+            &account,
             &subject,
             queue.as_deref(),
             weight,
@@ -490,25 +508,31 @@ pub fn sub_key(cid: u64, sid: &str) -> String {
     format!("{}:{}", cid, sid)
 }
 
-pub fn rs_plus_frame(subject: &str, queue: Option<&str>, weight: u64) -> String {
+pub fn rs_plus_frame(account: &str, subject: &str, queue: Option<&str>, weight: u64) -> String {
     match queue {
-        Some(q) => format!("RS+ {} {} {} {}\r\n", GLOBAL_ACCOUNT, subject, q, weight),
-        None => format!("RS+ {} {}\r\n", GLOBAL_ACCOUNT, subject),
+        Some(q) => format!("RS+ {} {} {} {}\r\n", account, subject, q, weight),
+        None => format!("RS+ {} {}\r\n", account, subject),
     }
 }
 
-pub fn rs_minus_frame(subject: &str, queue: Option<&str>) -> String {
+pub fn rs_minus_frame(account: &str, subject: &str, queue: Option<&str>) -> String {
     match queue {
-        Some(q) => format!("RS- {} {} {}\r\n", GLOBAL_ACCOUNT, subject, q),
-        None => format!("RS- {} {}\r\n", GLOBAL_ACCOUNT, subject),
+        Some(q) => format!("RS- {} {} {}\r\n", account, subject, q),
+        None => format!("RS- {} {}\r\n", account, subject),
     }
 }
 
-pub fn rmsg_frame(subject: &str, reply: Option<&str>, payload: &[u8], queues: &[String]) -> Bytes {
+pub fn rmsg_frame(
+    account: &str,
+    subject: &str,
+    reply: Option<&str>,
+    payload: &[u8],
+    queues: &[String],
+) -> Bytes {
     // Build directly into the final buffer — no intermediate header String.
     use std::io::Write;
-    let mut frame = Vec::with_capacity(subject.len() + payload.len() + 32);
-    let _ = write!(frame, "RMSG {} {}", GLOBAL_ACCOUNT, subject);
+    let mut frame = Vec::with_capacity(account.len() + subject.len() + payload.len() + 32);
+    let _ = write!(frame, "RMSG {} {}", account, subject);
     if queues.is_empty() {
         if let Some(r) = reply {
             let _ = write!(frame, " {}", r);
@@ -875,20 +899,25 @@ mod tests {
 
     #[test]
     fn frame_builders_match_go_format() {
-        assert_eq!(rs_plus_frame("foo.*", None, 1), "RS+ $G foo.*\r\n");
-        assert_eq!(rs_plus_frame("foo", Some("q1"), 3), "RS+ $G foo q1 3\r\n");
-        assert_eq!(rs_minus_frame("foo.*", None), "RS- $G foo.*\r\n");
-        assert_eq!(rs_minus_frame("foo", Some("q1")), "RS- $G foo q1\r\n");
+        assert_eq!(rs_plus_frame("$G", "foo.*", None, 1), "RS+ $G foo.*\r\n");
+        assert_eq!(
+            rs_plus_frame("$G", "foo", Some("q1"), 3),
+            "RS+ $G foo q1 3\r\n"
+        );
+        // Account names travel verbatim on the wire.
+        assert_eq!(rs_plus_frame("ACCT1", "foo", None, 1), "RS+ ACCT1 foo\r\n");
+        assert_eq!(rs_minus_frame("$G", "foo.*", None), "RS- $G foo.*\r\n");
+        assert_eq!(rs_minus_frame("$G", "foo", Some("q1")), "RS- $G foo q1\r\n");
         // Simple and reply forms.
-        let f = rmsg_frame("foo", None, b"hi", &[]);
+        let f = rmsg_frame("$G", "foo", None, b"hi", &[]);
         assert_eq!(&f[..], b"RMSG $G foo 2\r\nhi\r\n");
-        let f = rmsg_frame("foo", Some("_INBOX.1"), b"hi", &[]);
+        let f = rmsg_frame("$G", "foo", Some("_INBOX.1"), b"hi", &[]);
         assert_eq!(&f[..], b"RMSG $G foo _INBOX.1 2\r\nhi\r\n");
         // Directed queue guidance forms.
         let q = vec!["q1".to_string(), "q2".to_string()];
-        let f = rmsg_frame("foo", None, b"x", &q);
+        let f = rmsg_frame("$G", "foo", None, b"x", &q);
         assert_eq!(&f[..], b"RMSG $G foo | q1 q2 1\r\nx\r\n");
-        let f = rmsg_frame("foo", Some("_I.1"), b"x", &q);
+        let f = rmsg_frame("$G", "foo", Some("_I.1"), b"x", &q);
         assert_eq!(&f[..], b"RMSG $G foo + _I.1 q1 q2 1\r\nx\r\n");
     }
 
@@ -1018,27 +1047,36 @@ mod tests {
     fn route_interest_roundtrip() {
         let (tx, _rx) = mpsc::channel(16);
         let r = Route::new(1, "peer".into(), tx);
-        assert!(!r.has_interest("foo.bar"));
-        r.apply_rs_plus("foo.*".to_string(), None, 1);
-        assert!(r.has_interest("foo.bar"));
-        assert!(!r.has_interest("foo.bar.baz"));
-        r.apply_rs_plus("foo.>".to_string(), Some("q".to_string()), 3);
-        assert!(r.has_interest("foo.bar.baz"));
+        assert!(!r.has_interest("$G", "foo.bar"));
+        r.apply_rs_plus("$G".into(), "foo.*".to_string(), None, 1);
+        assert!(r.has_interest("$G", "foo.bar"));
+        assert!(!r.has_interest("$G", "foo.bar.baz"));
+        // Interest is account-isolated.
+        assert!(!r.has_interest("OTHER", "foo.bar"));
+        r.apply_rs_plus("$G".into(), "foo.>".to_string(), Some("q".to_string()), 3);
+        assert!(r.has_interest("$G", "foo.bar.baz"));
         // Weighted queue interest is aggregated per queue name.
-        let ri = r.match_interest("foo.bar.baz");
+        let ri = r.match_interest("$G", "foo.bar.baz");
         assert!(!ri.has_plain);
         assert_eq!(ri.queues.len(), 1);
         assert_eq!(ri.queues[0], ("q".to_string(), 3));
-        let ri = r.match_interest("foo.bar");
+        let ri = r.match_interest("$G", "foo.bar");
         assert!(ri.has_plain);
         // "foo.>" also matches "foo.bar", so the queue interest shows up too.
         assert_eq!(ri.queues.len(), 1);
         assert_eq!(ri.queues[0], ("q".to_string(), 3));
-        r.apply_rs_minus("foo.>", Some("q"));
-        assert!(!r.has_interest("foo.bar.baz"));
-        assert!(r.has_interest("foo.bar"));
+        r.apply_rs_minus("$G", "foo.>", Some("q"));
+        assert!(!r.has_interest("$G", "foo.bar.baz"));
+        assert!(r.has_interest("$G", "foo.bar"));
         // Re-advertisement replaces instead of duplicating.
-        r.apply_rs_plus("foo.*".to_string(), None, 1);
+        r.apply_rs_plus("$G".into(), "foo.*".to_string(), None, 1);
         assert_eq!(r.num_interest(), 1);
+        // Same subject in another account is a separate entry.
+        r.apply_rs_plus("A2".into(), "foo.*".to_string(), None, 1);
+        assert_eq!(r.num_interest(), 2);
+        assert!(r.has_interest("A2", "foo.bar"));
+        r.apply_rs_minus("A2", "foo.*", None);
+        assert!(!r.has_interest("A2", "foo.bar"));
+        assert!(r.has_interest("$G", "foo.bar"));
     }
 }

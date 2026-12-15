@@ -1,3 +1,33 @@
+/// The default (global) account name, matching the Go server's `$G`.
+pub const GLOBAL_ACCOUNT: &str = "$G";
+
+/// A user credential, optionally scoped to an account.
+#[derive(Debug, Clone)]
+pub struct UserCred {
+    /// Account this user belongs to (`$G` when unspecified).
+    pub account: String,
+    pub user: String,
+    pub pass: String,
+}
+
+impl UserCred {
+    /// Credential in the default global account.
+    pub fn global(user: &str, pass: &str) -> Self {
+        Self {
+            account: GLOBAL_ACCOUNT.to_string(),
+            user: user.to_string(),
+            pass: pass.to_string(),
+        }
+    }
+    pub fn in_account(account: &str, user: &str, pass: &str) -> Self {
+        Self {
+            account: account.to_string(),
+            user: user.to_string(),
+            pass: pass.to_string(),
+        }
+    }
+}
+
 /// Server configuration.
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -12,9 +42,11 @@ pub struct Options {
     /// Connection token. When set, INFO advertises `auth_required: true`
     /// and clients must send a matching `auth_token` in CONNECT.
     pub auth_token: Option<String>,
-    /// User/password credentials. When non-empty, CONNECT must carry a
-    /// matching `user`/`pass` pair (takes precedence over `auth_token`).
-    pub users: Vec<(String, String)>,
+    /// User/password credentials, each optionally scoped to an account.
+    /// When non-empty, CONNECT must carry a matching `user`/`pass` pair
+    /// (takes precedence over `auth_token`); the connection is bound to
+    /// the matched user's account for subject isolation.
+    pub users: Vec<UserCred>,
     /// Allowed user NKeys (strkey "U..." public keys). When non-empty,
     /// INFO carries a fresh per-connection nonce and CONNECT must carry
     /// a matching `nkey` + `sig` (Ed25519 signature of the nonce).

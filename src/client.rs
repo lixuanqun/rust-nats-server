@@ -96,6 +96,8 @@ async fn run_session<S>(
         || !server.opts.nkeys.is_empty();
     let mut authed = !auth_required;
     let mut closed = false;
+    // Account this connection operates in; resolved during CONNECT auth.
+    let mut account = crate::opts::GLOBAL_ACCOUNT.to_string();
 
     loop {
         let n = match reader.read(&mut buf).await {
@@ -135,11 +137,20 @@ async fn run_session<S>(
                                 .and_then(|v| v.get("pass"))
                                 .and_then(|p| p.as_str())
                                 .unwrap_or("");
-                            server
+                            match server
                                 .opts
                                 .users
                                 .iter()
-                                .any(|(u, p)| ct_eq(u, user) && ct_eq(p, pass))
+                                .find(|c| ct_eq(&c.user, user) && ct_eq(&c.pass, pass))
+                            {
+                                Some(cred) => {
+                                    // Bind this connection to the user's account.
+                                    account = cred.account.clone();
+                                    *cs.account.write().unwrap() = account.clone();
+                                    true
+                                }
+                                None => false,
+                            }
                         } else if !server.opts.nkeys.is_empty() {
                             // NKey challenge-response: the client signs the
                             // INFO nonce with its Ed25519 private key.
@@ -205,11 +216,11 @@ async fn run_session<S>(
                         continue;
                     }
                     if let Some(old) = subs.remove(&sid) {
-                        server.unsubscribe(&old.subject, cid, &sid);
+                        server.unsubscribe(&account, &old.subject, cid, &sid);
                         cs.num_subs.fetch_sub(1, Ordering::Relaxed);
                     }
                     let sub = Subscription::new(cid, sid.clone(), subject, queue);
-                    match server.subscribe(sub.clone()) {
+                    match server.subscribe(&account, sub.clone()) {
                         Ok(()) => {
                             cs.num_subs.fetch_add(1, Ordering::Relaxed);
                             subs.insert(sid, sub);
@@ -220,7 +231,7 @@ async fn run_session<S>(
                 }
                 Command::Unsub { sid, max_msgs } => {
                     if let Some(sub) = subs.remove(&sid) {
-                        server.unsubscribe(&sub.subject, cid, &sid);
+                        server.unsubscribe(&account, &sub.subject, cid, &sid);
                         cs.num_subs.fetch_sub(1, Ordering::Relaxed);
                         if let Some(m) = max_msgs {
                             if m > 0 {
@@ -228,7 +239,7 @@ async fn run_session<S>(
                                 // `m` messages beyond those already delivered.
                                 let mut ns = sub.clone();
                                 ns.max_msgs = Some(ns.delivered.load(Ordering::Relaxed) + m);
-                                if server.subscribe(ns.clone()).is_ok() {
+                                if server.subscribe(&account, ns.clone()).is_ok() {
                                     cs.num_subs.fetch_add(1, Ordering::Relaxed);
                                     subs.insert(sid, ns);
                                 }
@@ -252,7 +263,7 @@ async fn run_session<S>(
                             continue;
                         }
                     }
-                    server.publish(cid, &subject, reply.as_deref(), None, &payload);
+                    server.publish(cid, &account, &subject, reply.as_deref(), None, &payload);
                     send_ok(&tx, verbose);
                 }
                 Command::Hpub {
@@ -271,7 +282,14 @@ async fn run_session<S>(
                             continue;
                         }
                     }
-                    server.publish(cid, &subject, reply.as_deref(), Some(&headers), &payload);
+                    server.publish(
+                        cid,
+                        &account,
+                        &subject,
+                        reply.as_deref(),
+                        Some(&headers),
+                        &payload,
+                    );
                     send_ok(&tx, verbose);
                 }
                 Command::Ping => {
@@ -287,7 +305,7 @@ async fn run_session<S>(
 
     // Cleanup: drop this client's subscriptions, then close the writer.
     for (sid, sub) in &subs {
-        server.unsubscribe(&sub.subject, cid, sid);
+        server.unsubscribe(&account, &sub.subject, cid, sid);
     }
     server.unregister_client(cid);
     drop(tx);
