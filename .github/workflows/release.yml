@@ -8,7 +8,18 @@ permissions:
   contents: write
 
 jobs:
+  # create-gh-release-action creates the Release for the tag; the upload
+  # action only attaches assets to an existing release.
+  create-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/create-gh-release-action@v1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
   publish:
+    needs: create-release
     strategy:
       fail-fast: false
       matrix:
