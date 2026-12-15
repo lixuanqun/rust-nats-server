@@ -412,6 +412,42 @@ impl Stream {
         dropped
     }
 
+    /// Filtered purge (Go's STREAM.PURGE request body): drop messages
+    /// matching `filter` (wildcard-aware; None = all subjects) with
+    /// seq < `up_to` (None = no bound), keeping the newest `keep` matches.
+    /// Returns the number purged. KV's purge_deletes relies on this —
+    /// without filter support it would wipe entire buckets.
+    pub fn purge_filtered(&self, filter: Option<&str>, keep: u64, up_to: Option<u64>) -> u64 {
+        use crate::sublist::subject_matches;
+        let mut store = self.store.lock().unwrap();
+        // Collect matching live sequences ascending (bounded by up_to).
+        let mut matching: Vec<u64> = Vec::new();
+        let _ = store.for_each_from(1, &mut |m| {
+            if let Some(up) = up_to {
+                if m.seq >= up {
+                    return false;
+                }
+            }
+            let matches = filter
+                .map(|p| subject_matches(p, &m.subject))
+                .unwrap_or(true);
+            if matches {
+                matching.push(m.seq);
+            }
+            true
+        });
+        // Keep the newest `keep` matches; drop the rest.
+        let n = matching.len();
+        let to_drop = n.saturating_sub(keep as usize);
+        let mut purged = 0u64;
+        for &s in matching.iter().take(to_drop) {
+            if store.drop_seq(s) {
+                purged += 1;
+            }
+        }
+        purged
+    }
+
     /// Resolve a get selector: `seq` (exact), `next_by_subj` (oldest live
     /// match at/after seq), or `last_by_subj` (newest for a subject).
     fn resolve_get(

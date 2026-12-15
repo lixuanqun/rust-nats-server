@@ -387,7 +387,7 @@ impl Server {
             }
         }
 
-        let delivered = self.route_message(account, subject, reply, headers, payload);
+        let delivered = self.route_message(account, subject, None, reply, headers, payload);
 
         // Capture into JetStream streams (PubAcks the reply subject if set).
         if let Some(js) = &self.js {
@@ -402,14 +402,20 @@ impl Server {
     /// Everything is scoped to one account. Route forwarding carries headers
     /// to peers that advertised `headers: true` (HMSG); others get RMSG with
     /// headers stripped, like the Go server.
+    ///
+    /// `display_subject`: JetStream deliveries route to the deliver subject
+    /// but show the STORED message's subject in the client frame (Go parity;
+    /// KV watchers parse the key from it). None = same as the route subject.
     fn route_message(
         &self,
         account: &str,
         subject: &str,
+        display_subject: Option<&str>,
         reply: Option<&str>,
         headers: Option<&[u8]>,
         payload: &[u8],
     ) -> u64 {
+        let frame_subject = display_subject.unwrap_or(subject);
         let m: Match = match self.subs.read().unwrap().get(account) {
             Some(sl) => sl.match_subject(subject),
             None => Match::default(),
@@ -422,7 +428,7 @@ impl Server {
 
         // Local plain subscribers always get a copy.
         for s in &m.plain {
-            let n = deliver(&clients, s, subject, reply, headers, payload);
+            let n = deliver(&clients, s, frame_subject, reply, headers, payload);
             delivered += (n > 0) as u64;
             out_bytes += n;
         }
@@ -466,7 +472,7 @@ impl Server {
                     let n = deliver(
                         &clients,
                         &locals[pick as usize],
-                        subject,
+                        frame_subject,
                         reply,
                         headers,
                         payload,
@@ -522,7 +528,29 @@ impl Server {
         headers: Option<&[u8]>,
         payload: &[u8],
     ) -> u64 {
-        self.route_message(account, subject, reply, headers, payload)
+        self.route_message(account, subject, None, reply, headers, payload)
+    }
+
+    /// Like `deliver_internal`, but the delivered frame shows
+    /// `display_subject` while routing matches on `subject` (JetStream
+    /// consumer deliveries show the stored message's subject, Go parity).
+    pub fn deliver_internal_as(
+        &self,
+        account: &str,
+        subject: &str,
+        display_subject: &str,
+        reply: Option<&str>,
+        headers: Option<&[u8]>,
+        payload: &[u8],
+    ) -> u64 {
+        self.route_message(
+            account,
+            subject,
+            Some(display_subject),
+            reply,
+            headers,
+            payload,
+        )
     }
 
     /// Handle a message received from a route: local delivery only, never

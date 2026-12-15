@@ -68,6 +68,8 @@ pub trait MsgStore: Send {
     fn bytes(&self) -> u64;
     /// Soft-delete the oldest live message (retention limits).
     fn drop_first(&mut self);
+    /// Soft-delete one specific sequence (filtered stream purge).
+    fn drop_seq(&mut self, seq: u64) -> bool;
     /// Live messages stored for one exact subject.
     fn count_for_subject(&mut self, subject: &str) -> u64;
     /// Soft-delete the oldest live message for one exact subject
@@ -174,6 +176,18 @@ impl MsgStore for MemStore {
     fn drop_first(&mut self) {
         if let Some(m) = self.msgs.pop_front() {
             self.bytes -= m.stored_size();
+        }
+    }
+
+    fn drop_seq(&mut self, seq: u64) -> bool {
+        match self.msgs.iter().position(|m| m.seq == seq) {
+            Some(pos) => {
+                if let Some(m) = self.msgs.remove(pos) {
+                    self.bytes -= m.stored_size();
+                }
+                true
+            }
+            None => false,
         }
     }
 
@@ -508,6 +522,26 @@ impl MsgStore for FileStore {
         }
     }
 
+    fn drop_seq(&mut self, seq: u64) -> bool {
+        let Ok(i) = self.index.binary_search_by_key(&seq, |e| e.seq) else {
+            return false;
+        };
+        let Some(e) = self.index.remove(i) else {
+            return false;
+        };
+        // Keep the per-subject index consistent: recover the subject from
+        // the log record and remove this seq from its queue.
+        if let Ok(m) = self.read_entry(&e) {
+            if let Some(q) = self.subject_seqs.get_mut(&m.subject) {
+                if let Some(pos) = q.iter().position(|s| *s == seq) {
+                    q.remove(pos);
+                }
+            }
+        }
+        self.bytes -= e.stored_size();
+        true
+    }
+
     fn count_for_subject(&mut self, subject: &str) -> u64 {
         self.prune_subject_front(subject);
         self.subject_seqs
@@ -804,6 +838,30 @@ mod tests {
         assert!(s.drop_oldest_for_subject("a"));
         assert_eq!(s.count_for_subject("a"), 0);
         assert!(!s.drop_oldest_for_subject("a"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn drop_seq_removes_specific_message() {
+        fn check<S: MsgStore>(mut s: S) {
+            s.append("a", b"", b"1", 1);
+            s.append("a", b"", b"2", 2);
+            s.append("b", b"", b"3", 3);
+            assert!(s.drop_seq(2));
+            assert!(!s.drop_seq(2), "second drop must miss");
+            assert_eq!(s.count(), 2);
+            assert!(s.get(2).is_none());
+            assert_eq!(
+                s.count_for_subject("a"),
+                1,
+                "subject index must stay in sync"
+            );
+            assert_eq!(s.next_from(1).unwrap().seq, 1);
+            assert_eq!(s.next_from(2).unwrap().seq, 3, "holes are skipped");
+        }
+        check(MemStore::new());
+        let dir = tmpdir("dropseq");
+        check(FileStore::open(&dir).unwrap());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

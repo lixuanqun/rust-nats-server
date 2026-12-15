@@ -717,8 +717,13 @@ impl Consumer {
     }
 
     /// Send one (re)delivery to the pull's inbox. `meta` carries
-    /// (ndeliv, consumer_seq, num_pending). Returns false when the inbox
-    /// is gone (client disconnected).
+    /// (ndeliv, consumer_seq, num_pending) for the ack reply. Returns
+    /// false when the inbox is gone (client disconnected).
+    ///
+    /// Go delivers the STORED message's headers verbatim (metadata travels
+    /// in the ack reply tokens); messages stored without headers go out as
+    /// plain MSG frames. KV relies on this: tombstone KV-Operation headers
+    /// must reach watchers untouched.
     fn send_delivery(
         server: &Server,
         stream: &Stream,
@@ -733,20 +738,20 @@ impl Consumer {
             "$JS.ACK.{}.{}.{}.{}.{}.{}.{}",
             stream.name, c.name, ndeliv, m.seq, cseq, m.ts_ns, available
         );
-        let hdrs = format!(
-            "NATS/1.0\r\nNats-Stream: {}\r\nNats-Sequence: {}\r\nNats-Time-Stamp: {}\r\nNats-Num-Pending: {}\r\nNats-Last-Consumer: {}\r\nNats-Last-Stream: {}\r\n\r\n",
-            stream.name,
-            cseq,
-            rfc3339_nanos(m.ts_ns),
-            available,
-            cseq,
-            m.seq
-        );
-        server.deliver_internal(
+        let headers = if m.headers.is_empty() {
+            None
+        } else {
+            Some(m.headers.as_slice())
+        };
+        // Route to the deliver subject/inbox but SHOW the stored message's
+        // subject in the frame (Go parity — KV watchers parse the key from
+        // msg.subject).
+        server.deliver_internal_as(
             GLOBAL_ACCOUNT,
             &pull.deliver,
+            &m.subject,
             Some(&ack_reply),
-            Some(hdrs.as_bytes()),
+            headers,
             &m.body,
         ) > 0
     }
@@ -949,6 +954,8 @@ impl Consumer {
     /// stale requests (408), send heartbeats (100) and offer expired
     /// messages to parked pulls.
     pub fn tick(&self, server: &Server, stream: &Stream, now: u64) {
+        // Push-mode heartbeat scheduling: Some((last consumer seq, last
+        // stream seq)) when a heartbeat is due this tick.
         let push_hb = {
             let mut st = self.state.lock().unwrap();
             // Drop exhausted messages even when nobody is waiting, so the
@@ -968,21 +975,21 @@ impl Consumer {
                         let due = slot.get_or_insert(now + hb);
                         if now >= *due {
                             *due = now + hb;
-                            true
+                            Some((st.consumer_seq, st.next_seq.saturating_sub(1)))
                         } else {
-                            false
+                            None
                         }
                     }
-                    (None, _) => false,
+                    (None, _) => None,
                 }
             } else {
-                false
+                None
             }
         };
         if self.is_push() {
-            if push_hb {
+            if let Some((dseq, sseq)) = push_hb {
                 let ds = self.deliver_subject.clone().unwrap_or_default();
-                send_status(server, &ds, 100, "Idle Heartbeat", None);
+                send_idle_heartbeat(server, &ds, dseq, sseq);
             }
             self.push_pump(server, stream);
             return;
@@ -992,11 +999,15 @@ impl Consumer {
             if st.waiting.is_empty() {
                 return;
             }
+            // Snapshot for heartbeat sequence reporting (can't borrow st
+            // while draining st.waiting below).
+            let hb_cseq = st.consumer_seq;
+            let hb_sseq = st.next_seq.saturating_sub(1);
             let mut keep = VecDeque::new();
             for mut pull in st.waiting.drain(..) {
                 if let (Some(hb), Some(due)) = (pull.hb_ns, pull.next_hb_ns) {
                     if now >= due {
-                        send_status(server, &pull.deliver, 100, "Idle Heartbeat", None);
+                        send_idle_heartbeat(server, &pull.deliver, hb_cseq, hb_sseq);
                         pull.next_hb_ns = Some(now + hb);
                     }
                 }
@@ -1036,6 +1047,10 @@ impl Consumer {
                 .unwrap_or(0)
         };
         let num_redelivered = st.pending.values().filter(|p| p.ndeliv > 1).count();
+        // Undelivered last_per_subject backfill counts as pending too, so a
+        // fresh watcher sees num_pending>0 before the entries arrive (nats-py
+        // watch fires its end marker on num_pending==0 && received==0).
+        let num_pending = available + st.initial_seqs.len() as u64;
         serde_json::json!({
             "type": "io.nats.jetstream.api.v1.consumer_info_response",
             "stream_name": self.stream_name,
@@ -1053,7 +1068,7 @@ impl Consumer {
             "num_ack_pending": st.pending.len(),
             "num_redelivered": num_redelivered,
             "num_waiting": st.waiting.len(),
-            "num_pending": available,
+            "num_pending": num_pending,
             "ts": rfc3339_nanos(now_ns()),
         })
     }
@@ -1086,5 +1101,20 @@ pub(crate) fn send_status(
         h.push_str("\r\n");
     }
     h.push_str("\r\n");
+    server.deliver_internal(GLOBAL_ACCOUNT, deliver, None, Some(h.as_bytes()), b"");
+}
+
+/// Go-format idle heartbeat: status 100 plus the last delivered consumer
+/// and stream sequences (ordered clients use them for gap detection).
+fn send_idle_heartbeat(
+    server: &Server,
+    deliver: &str,
+    last_consumer_seq: u64,
+    last_stream_seq: u64,
+) {
+    let h = format!(
+        "NATS/1.0 100 Idle Heartbeat\r\nNats-Last-Consumer: {}\r\nNats-Last-Stream: {}\r\n\r\n",
+        last_consumer_seq, last_stream_seq
+    );
     server.deliver_internal(GLOBAL_ACCOUNT, deliver, None, Some(h.as_bytes()), b"");
 }

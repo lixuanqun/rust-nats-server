@@ -368,23 +368,24 @@ async fn pull_fetch_ack_flow() {
     assert_eq!(f1.data(), b"m0");
     assert_eq!(f2.data(), b"m1");
 
-    // Metadata headers on the first message.
+    // Go delivers stored messages verbatim: the frame shows the STORED
+    // subject (routed to the fetch inbox), no stored headers -> plain MSG,
+    // and all metadata travels in the $JS.ACK reply tokens.
     match &f1 {
-        Frame::Hmsg { headers, reply, .. } => {
-            let h = String::from_utf8_lossy(headers);
-            assert!(h.starts_with("NATS/1.0\r\n"), "{}", h);
-            assert!(h.contains("Nats-Stream: s2"), "{}", h);
-            assert!(h.contains("Nats-Sequence: 1"), "{}", h);
-            // After delivering m0, two messages (m1, m2) remain pending.
-            assert!(h.contains("Nats-Num-Pending: 2"), "{}", h);
+        Frame::Msg { subject, reply, .. } => {
+            assert_eq!(subject, "js2.x");
             let reply = reply.as_ref().unwrap();
             let t: Vec<&str> = reply.split('.').collect();
             assert_eq!(t[0..2], ["$JS", "ACK"]);
             assert_eq!(t[2], "s2");
             assert_eq!(t[3], "c1");
+            assert_eq!(t[4], "1", "ndeliv token");
             assert_eq!(t[5], "1", "stream seq token");
+            assert_eq!(t[6], "1", "consumer seq token");
+            // After delivering m0, two messages (m1, m2) remain pending.
+            assert_eq!(t[8], "2", "num-pending token");
         }
-        other => panic!("expected HMSG, got {:?}", other),
+        other => panic!("expected MSG, got {:?}", other),
     }
 
     // Ack both via their reply subjects (empty payload = ack).
@@ -482,7 +483,10 @@ async fn waiting_pull_receives_new_message() {
         "delivery was not prompt"
     );
     assert_eq!(f.data(), b"arrived");
-    assert!(matches!(f, Frame::Hmsg { .. }), "JS delivery must be HMSG");
+    assert!(
+        matches!(f, Frame::Msg { .. }),
+        "header-less stored messages deliver as plain MSG (Go parity)"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -639,7 +643,7 @@ async fn ack_wait_redelivers_expired() {
     // 400ms ack window.
     c.request(
         "$JS.API.CONSUMER.DURABLE.CREATE.s7.c1",
-        br#"{"stream_name":"s7","config":{"durable_name":"c1","ack_wait":400000000}}"#,
+        br#"{"stream_name":"s7","config":{"durable_name":"c1","ack_wait":1200000000}}"#,
     )
     .await
     .json();
@@ -655,8 +659,9 @@ async fn ack_wait_redelivers_expired() {
     assert_eq!(f1.data(), b"tick-tock");
     assert_eq!(ack_meta(f1.reply().unwrap()), (1, 1, 1));
 
-    // Before the deadline: nothing eligible.
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    // Before the deadline: nothing eligible. (Generous margins: the full
+    // suite runs in parallel and sleeps can stretch under load.)
+    tokio::time::sleep(Duration::from_millis(400)).await;
     c.send_pub(
         "$JS.API.CONSUMER.MSG.NEXT.s7.c1",
         Some("_INBOX.a"),
@@ -667,7 +672,7 @@ async fn ack_wait_redelivers_expired() {
     assert_eq!(f.status(), Some(404), "must not redeliver before ack_wait");
 
     // After the deadline: same message, second attempt, new consumer seq.
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    tokio::time::sleep(Duration::from_millis(1000)).await;
     c.send_pub(
         "$JS.API.CONSUMER.MSG.NEXT.s7.c1",
         Some("_INBOX.a"),
@@ -724,9 +729,9 @@ async fn nak_with_delay_postpones_redelivery() {
     )
     .await;
     let f1 = c.next_frame().await;
-    // NAK with a 400ms delay (default ack_wait is 30s, so only the delay
+    // NAK with a 1.2s delay (default ack_wait is 30s, so only the delay
     // drives the redelivery timing here).
-    c.send_pub(f1.reply().unwrap(), None, br#"-NAK {"delay": 400000000}"#)
+    c.send_pub(f1.reply().unwrap(), None, br#"-NAK {"delay": 1200000000}"#)
         .await;
 
     // Immediately: not eligible yet.
@@ -744,7 +749,7 @@ async fn nak_with_delay_postpones_redelivery() {
     );
 
     // After the delay: redelivered with ndeliv=2.
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
     c.send_pub(
         "$JS.API.CONSUMER.MSG.NEXT.s8.c1",
         Some("_INBOX.d"),
@@ -832,7 +837,7 @@ async fn wpi_extends_ack_deadline() {
     c.request("js10.a", b"working").await.json();
     c.request(
         "$JS.API.CONSUMER.DURABLE.CREATE.s10.c1",
-        br#"{"stream_name":"s10","config":{"durable_name":"c1","ack_wait":600000000}}"#,
+        br#"{"stream_name":"s10","config":{"durable_name":"c1","ack_wait":1200000000}}"#,
     )
     .await
     .json();
@@ -845,11 +850,11 @@ async fn wpi_extends_ack_deadline() {
     )
     .await;
     let f1 = c.next_frame().await;
-    // At T+400ms (before the 600ms deadline) signal work-in-progress.
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // At T+500ms (before the 1200ms deadline) signal work-in-progress.
+    tokio::time::sleep(Duration::from_millis(500)).await;
     c.send_pub(f1.reply().unwrap(), None, b"+WPI").await;
-    // T+800ms: the original deadline passed, but WPI moved it to ~T+1000ms.
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    // T+1100ms: still inside the WPI-extended deadline (~T+1700ms).
+    tokio::time::sleep(Duration::from_millis(600)).await;
     c.send_pub(
         "$JS.API.CONSUMER.MSG.NEXT.s10.c1",
         Some("_INBOX.p"),
@@ -859,7 +864,7 @@ async fn wpi_extends_ack_deadline() {
     let f = c.next_frame().await;
     assert_eq!(f.status(), Some(404), "+WPI must extend the ack deadline");
     // Past the extended deadline: redelivered with ndeliv=2.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::sleep(Duration::from_millis(900)).await;
     c.send_pub(
         "$JS.API.CONSUMER.MSG.NEXT.s10.c1",
         Some("_INBOX.p"),
@@ -954,19 +959,17 @@ async fn push_consumer_delivers_spontaneously() {
     c.send_pub("js12.a", None, b"pushed").await;
     let f = c.next_frame().await;
     match &f {
-        Frame::Hmsg {
+        Frame::Msg {
             subject,
             reply,
-            headers,
-            body,
+            payload,
         } => {
-            assert_eq!(subject, "_PUSH1");
-            assert_eq!(body, b"pushed");
+            // Frame shows the STORED subject, routed to _PUSH1.
+            assert_eq!(subject, "js12.a");
+            assert_eq!(payload, b"pushed");
             assert_eq!(ack_meta(reply.as_ref().unwrap()), (1, 1, 1));
-            let h = String::from_utf8_lossy(headers);
-            assert!(h.contains("Nats-Stream: s12"), "{}", h);
         }
-        other => panic!("expected HMSG, got {:?}", other),
+        other => panic!("expected MSG, got {:?}", other),
     }
 
     // Ack: consumer state settles.
@@ -2064,5 +2067,62 @@ async fn duplicate_window_dedupes_by_msg_id() {
     let f = c.next_frame().await;
     let v: serde_json::Value = serde_json::from_slice(f.data()).unwrap();
     assert_eq!(v["seq"], 2, "{}", v);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---- filtered stream purge (KV purge_deletes relies on this) ----
+
+#[tokio::test]
+async fn stream_purge_with_filter_keep_and_seq() {
+    let dir = tmpdir("purge");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.pg",
+        br#"{"name":"pg","subjects":["pg.>"]}"#,
+    )
+    .await
+    .json();
+    c.request("pg.a", b"a1").await.json(); // seq 1
+    c.request("pg.a", b"a2").await.json(); // seq 2
+    c.request("pg.b", b"b1").await.json(); // seq 3
+    c.request("pg.a", b"a3").await.json(); // seq 4
+
+    // Subject filter: purge only pg.a (3 messages).
+    let v = c
+        .request("$JS.API.STREAM.PURGE.pg", br#"{"filter":"pg.a"}"#)
+        .await
+        .json();
+    assert_eq!(v["success"], true);
+    assert_eq!(v["purged"], 3, "{}", v);
+    let v = c.request("$JS.API.STREAM.INFO.pg", b"").await.json();
+    assert_eq!(v["state"]["messages"], 1, "only pg.b/b1 must remain");
+
+    // Filter + keep: retain the newest pg.b only.
+    c.request("pg.b", b"b2").await.json(); // seq 5
+    c.request("pg.b", b"b3").await.json(); // seq 6
+    let v = c
+        .request("$JS.API.STREAM.PURGE.pg", br#"{"filter":"pg.b","keep":1}"#)
+        .await
+        .json();
+    assert_eq!(v["purged"], 2, "{}", v);
+
+    // seq bound: purge everything below seq 8 (b3@6 and c1@7).
+    c.request("pg.c", b"c1").await.json(); // seq 7
+    c.request("pg.c", b"c2").await.json(); // seq 8
+    let v = c
+        .request("$JS.API.STREAM.PURGE.pg", br#"{"seq":8}"#)
+        .await
+        .json();
+    assert_eq!(v["purged"], 2, "{}", v);
+    let v = c.request("$JS.API.STREAM.INFO.pg", b"").await.json();
+    assert_eq!(v["state"]["messages"], 1);
+
+    // The survivor is c2 at seq 8.
+    let f = c
+        .request("$JS.API.DIRECT.GET.pg", br#"{"last_by_subj":"pg.c"}"#)
+        .await;
+    assert_eq!(f.data(), b"c2");
+    assert_eq!(header_field(&f, "Nats-Sequence").as_deref(), Some("8"));
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -390,8 +390,28 @@ impl JetStream {
                 let Some(s) = streams.get(name) else {
                     return JsError::not_found(10059, "stream not found").json();
                 };
-                let purged = s.store.lock().unwrap().count();
-                let _ = s.store.lock().unwrap().purge();
+                // Purge request body (Go's JSApiStreamPurgeRequest):
+                // filter (subject), keep (newest N), seq (exclusive upper
+                // bound). Empty body = full purge. KV's purge_deletes sends
+                // {filter, keep} and must NOT wipe the whole bucket.
+                let req: serde_json::Value = if payload.is_empty() {
+                    serde_json::json!({})
+                } else {
+                    serde_json::from_slice(payload).unwrap_or(serde_json::json!({}))
+                };
+                let filter = req
+                    .get("filter")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty());
+                let keep = req.get("keep").and_then(|v| v.as_u64()).unwrap_or(0);
+                let up_to = req.get("seq").and_then(|v| v.as_u64()).filter(|n| *n > 0);
+                let purged = if filter.is_none() && keep == 0 && up_to.is_none() {
+                    let count = s.store.lock().unwrap().count();
+                    let _ = s.store.lock().unwrap().purge();
+                    count
+                } else {
+                    s.purge_filtered(filter, keep, up_to)
+                };
                 serde_json::json!({
                     "type": "io.nats.jetstream.api.v1.stream_purge_response",
                     "success": true,

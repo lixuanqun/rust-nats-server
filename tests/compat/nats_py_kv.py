@@ -138,6 +138,17 @@ async def main():
     await w.stop()
     print("PASS  watch receives live updates (push consumer)")
 
+    # --- purge_deletes: subject-filtered purge must not wipe the bucket ---
+    await kv.put("pd", b"x")
+    await kv.delete("pd")
+    before = (await js.stream_info("KV_TEST")).state.messages
+    await kv.purge_deletes(olderthan=0)
+    after = (await js.stream_info("KV_TEST")).state.messages
+    assert after < before, (before, after)
+    entry = await kv.get("h")  # live keys untouched
+    assert entry.value == b"6", entry
+    print(f"PASS  purge_deletes: filtered purge ({before} -> {after}), live keys intact")
+
     # --- cleanup ---
     await js.delete_key_value("TEST")
     try:
@@ -148,7 +159,7 @@ async def main():
     print("PASS  delete_key_value")
 
     await nc.close()
-    print("\nnats-py KeyValue compatibility verified (13 checks)")
+    print("\nnats-py KeyValue compatibility verified (14 checks)")
 
 
 asyncio.run(main())

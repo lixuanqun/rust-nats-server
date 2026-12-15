@@ -285,10 +285,16 @@ What's in v0:
   or in-memory (`memory`), with an index rebuilt by replay on startup —
   torn tail records from crashes are detected and truncated
 - **Streams**: create (idempotent)/info/delete/purge/list/names, subject
-  overlap rejection, `max_msgs`/`max_bytes`/`max_age` retention by
-  oldest-eviction (age sweep runs on the server timer), and
+  overlap rejection, purge with `filter`/`keep`/`seq` (the subject-scoped
+  purge KV's `purge_deletes` relies on), `max_msgs`/`max_bytes`/`max_age`
+  retention by oldest-eviction (age sweep runs on the server timer), and
   `duplicate_window` publisher de-duplication (`Nats-Msg-Id` → PubAck
   `duplicate: true`)
+- **Delivery fidelity (Go parity)**: consumer deliveries carry the stored
+  message's own subject and headers verbatim — metadata travels in the
+  `$JS.ACK` reply tokens — and idle heartbeats include
+  `Nats-Last-Consumer`/`Nats-Last-Stream` for ordered-consumer gap
+  detection
 - **Pull consumers**: durable (persisted) + ephemeral, deliver policies
   `all`/`last`/`new`/`by_start_sequence`/`last_per_subject`, filter
   subjects, `MSG.NEXT` with `batch`/`no_wait`/`expires`/`idle_heartbeat`,
