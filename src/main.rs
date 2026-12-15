@@ -29,6 +29,8 @@ OPTIONS:
                                 (repeatable)
         --cluster-tls-cert <F>  PEM cert chain for route TLS (encrypts all
         --cluster-tls-key <F>   route traffic; both flags required together)
+        --cluster-tls-ca <F>    PEM trust anchors for route peers: enables
+                                mutual cert validation (Go's cluster ca_file)
         --tls-cert <FILE>       PEM certificate chain (enables client TLS)
         --tls-key <FILE>        PEM private key (with --tls-cert)
     -J, --jetstream             Enable JetStream (persistent streams)
@@ -177,6 +179,9 @@ fn parse_args() -> Result<Options> {
             "--cluster-tls-key" => {
                 o.cluster_tls_key =
                     Some(args.next().context("--cluster-tls-key requires a value")?);
+            }
+            "--cluster-tls-ca" => {
+                o.cluster_tls_ca = Some(args.next().context("--cluster-tls-ca requires a value")?);
             }
             "--max-payload" => {
                 let v = args.next().context("--max-payload requires a value")?;

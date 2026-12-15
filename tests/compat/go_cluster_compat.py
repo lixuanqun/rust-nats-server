@@ -170,21 +170,42 @@ async def scenario_tests(go_port: int, rust_port: int, label: str):
 
 
 def make_cluster_certs(workdir: str):
-    """Self-signed cert with SANs for localhost/127.0.0.1 (Go verifies the
-    route peer against the SAN of the dial host). None if openssl is absent."""
-    cert = os.path.join(workdir, "cluster-cert.pem")
-    key = os.path.join(workdir, "cluster-key.pem")
+    """Two-tier PKI: a self-signed CA issues a leaf cert with SANs for
+    localhost/127.0.0.1 and both EKUs. (A CA:TRUE self-signed leaf — what
+    `openssl req -x509` produces — is rejected as an end-entity cert by
+    rustls/webpki, so CA and leaf must be separate.) None if openssl is
+    absent."""
+    ca_cert = os.path.join(workdir, "ca.pem")
+    ca_key = os.path.join(workdir, "ca-key.pem")
+    leaf_cert = os.path.join(workdir, "leaf.pem")
+    leaf_key = os.path.join(workdir, "leaf-key.pem")
+    csr = os.path.join(workdir, "leaf.csr")
+    ext = os.path.join(workdir, "leaf.ext")
     try:
         subprocess.run(
-            [
-                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                "-keyout", key, "-out", cert, "-days", "2",
-                "-subj", "/CN=localhost",
-                "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
-            ],
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", ca_key, "-out", ca_cert, "-days", "2",
+             "-subj", "/CN=compat-test-ca"],
             check=True, capture_output=True, timeout=60,
         )
-        return cert, key
+        subprocess.run(
+            ["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", leaf_key, "-out", csr, "-subj", "/CN=localhost"],
+            check=True, capture_output=True, timeout=60,
+        )
+        with open(ext, "w") as f:
+            f.write(
+                "basicConstraints=CA:FALSE\n"
+                "subjectAltName=DNS:localhost,IP:127.0.0.1\n"
+                "extendedKeyUsage=serverAuth,clientAuth\n"
+            )
+        subprocess.run(
+            ["openssl", "x509", "-req", "-in", csr,
+             "-CA", ca_cert, "-CAkey", ca_key, "-CAcreateserial",
+             "-out", leaf_cert, "-days", "2", "-extfile", ext],
+            check=True, capture_output=True, timeout=60,
+        )
+        return leaf_cert, leaf_key, ca_cert
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as e:
         print(f"WARN  openssl unavailable, skipping TLS scenarios: {e}", flush=True)
         return None
@@ -198,14 +219,14 @@ def run_scenario(label: str, go_bin: str, rust_bin: str, base: int, tls=None):
     conf = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)
     routes = f'\n  routes: ["nats://127.0.0.1:{rust_cluster}"]' if go_dials else ""
     if tls:
-        cert, key = (p.replace(os.sep, "/") for p in tls)
-        # ca_file makes Go (when dialing) verify the Rust peer's cert;
-        # without `verify: true` Go does NOT demand a client cert.
+        leaf_c, leaf_k, ca_c = (p.replace(os.sep, "/") for p in tls)
+        # ca_file makes Go (when dialing) verify the Rust peer's cert and
+        # (when accepting) require+verify the Rust client cert.
         tls_conf = f"""
   tls {{
-    cert_file: "{cert}"
-    key_file: "{key}"
-    ca_file: "{cert}"
+    cert_file: "{leaf_c}"
+    key_file: "{leaf_k}"
+    ca_file: "{ca_c}"
     timeout: 5
   }}"""
     else:
@@ -231,7 +252,12 @@ cluster {{
     else:
         rust_cmd += ["--route", f"nats://127.0.0.1:{go_cluster}"]
     if tls:
-        rust_cmd += ["--cluster-tls-cert", tls[0], "--cluster-tls-key", tls[1]]
+        rust_cmd += [
+            "--cluster-tls-cert", tls[0],
+            "--cluster-tls-key", tls[1],
+            # Full mutual validation, mirroring Go's cluster ca_file.
+            "--cluster-tls-ca", tls[2],
+        ]
     rust = subprocess.Popen(rust_cmd,
                             stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
     try:

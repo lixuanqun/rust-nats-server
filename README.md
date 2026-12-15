@@ -134,6 +134,8 @@ client.publish("foo.bar", "hello".into()).await?;
                             (repeatable, comma-separated)
     --cluster-tls-cert <F>  PEM cert chain for route (cluster) TLS;
     --cluster-tls-key <F>   encrypts all route traffic (pair required)
+    --cluster-tls-ca <F>    PEM trust anchors for route peers: mutual
+                            cert validation (Go's cluster ca_file)
 -J, --jetstream             Enable JetStream (persistent streams)
     --store-dir <DIR>       JetStream storage directory
                             (default: rust-nats-jetstream)
@@ -175,9 +177,12 @@ cargo run -- -c 6222 \        cargo run -- --port 4223 -c 6223 \
   --route nats://127.0.0.1:6223 --route nats://127.0.0.1:6222
 ```
 
-v0 note: the dialer accepts any peer certificate (encryption-only;
-use inside a trusted network/VPN). Peer CA validation
-(`--cluster-tls-ca`, mirroring Go's `ca_file`) is on the roadmap.
+With `--cluster-tls-ca <ca.pem>` peers are fully validated both ways —
+dialers check the peer's server certificate and the listener requires and
+verifies peer client certificates (mirroring Go's cluster `ca_file`, which
+forces `RequireAndVerifyClientCert`). Without a CA, route TLS is
+encryption-only (any peer certificate is accepted): use it inside a
+trusted network/VPN.
 
 ## Authentication
 

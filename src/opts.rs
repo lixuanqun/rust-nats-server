@@ -75,6 +75,12 @@ pub struct Options {
     pub cluster_tls_cert: Option<String>,
     /// PEM private key file for `cluster_tls_cert`.
     pub cluster_tls_key: Option<String>,
+    /// PEM trust anchors for route peers (Go's cluster `ca_file`). When
+    /// set, dialers validate the peer's server certificate and the route
+    /// listener requires + verifies peer client certificates — the full
+    /// mutual-TLS behavior Go forces on cluster connections. Without it,
+    /// route TLS is encryption-only (any peer certificate is accepted).
+    pub cluster_tls_ca: Option<String>,
 }
 
 impl Default for Options {
@@ -97,6 +103,7 @@ impl Default for Options {
             routes: Vec::new(),
             cluster_tls_cert: None,
             cluster_tls_key: None,
+            cluster_tls_ca: None,
         }
     }
 }

@@ -24,13 +24,14 @@ async fn spawn_node(cluster_name: &str, want_cluster: bool, routes: Vec<String>)
     spawn_node_tls(cluster_name, want_cluster, routes, None).await
 }
 
-/// Like `spawn_node`, with optional (cert, key) PEM paths enabling cluster
-/// TLS on both the route listener and the dialer.
+/// Like `spawn_node`, with optional (cert, key, ca) PEM paths enabling
+/// cluster TLS on both the route listener and the dialer. `ca: Some`
+/// turns on mutual certificate validation (Go's ca_file behavior).
 async fn spawn_node_tls(
     cluster_name: &str,
     want_cluster: bool,
     routes: Vec<String>,
-    cluster_tls: Option<(String, String)>,
+    cluster_tls: Option<(String, String, Option<String>)>,
 ) -> Node {
     let cl = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client_port = cl.local_addr().unwrap().port();
@@ -46,8 +47,9 @@ async fn spawn_node_tls(
     let opts = Options {
         cluster_port: cport,
         cluster_name: cluster_name.to_string(),
-        cluster_tls_cert: cluster_tls.as_ref().map(|(c, _)| c.clone()),
-        cluster_tls_key: cluster_tls.as_ref().map(|(_, k)| k.clone()),
+        cluster_tls_cert: cluster_tls.as_ref().map(|(c, _, _)| c.clone()),
+        cluster_tls_key: cluster_tls.as_ref().map(|(_, k, _)| k.clone()),
+        cluster_tls_ca: cluster_tls.as_ref().and_then(|(_, _, ca)| ca.clone()),
         routes,
         ..Default::default()
     };
@@ -536,7 +538,9 @@ async fn headers_survive_route_forwarding() {
 /// Unique cert dir per call (parallel tests must not share files).
 static CERT_DIR_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Self-signed localhost cert/key PEMs for cluster TLS tests.
+/// Self-signed localhost cert/key PEMs for cluster TLS tests. SANs cover
+/// DNS:localhost and IP:127.0.0.1 so CA-validating dialers (which connect
+/// to 127.0.0.1) accept the peer certificate.
 fn write_cluster_certs() -> (String, String) {
     let n = CERT_DIR_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
@@ -550,20 +554,27 @@ fn write_cluster_certs() -> (String, String) {
         n
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-    let cert = dir.join("cert.pem");
-    let key = dir.join("key.pem");
-    std::fs::write(&cert, ck.cert.pem()).unwrap();
-    std::fs::write(&key, ck.key_pair.serialize_pem()).unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    params.subject_alt_names = vec![
+        rcgen::SanType::DnsName("localhost".try_into().unwrap()),
+        rcgen::SanType::IpAddress(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1))),
+    ];
+    let key_pair = rcgen::KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key_pair).unwrap();
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    std::fs::write(&cert_path, cert.pem()).unwrap();
+    std::fs::write(&key_path, key_pair.serialize_pem()).unwrap();
     (
-        cert.to_string_lossy().to_string(),
-        key.to_string_lossy().to_string(),
+        cert_path.to_string_lossy().to_string(),
+        key_path.to_string_lossy().to_string(),
     )
 }
 
 #[tokio::test]
 async fn cluster_tls_encrypts_routes() {
-    let certs = write_cluster_certs();
+    let (cert, key) = write_cluster_certs();
+    let certs = (cert, key, None);
     let a = spawn_node_tls(CLUSTER, true, vec![], Some(certs.clone())).await;
     let b = spawn_node_tls(
         CLUSTER,
@@ -589,8 +600,8 @@ async fn cluster_tls_encrypts_routes() {
 #[tokio::test]
 async fn cluster_tls_rejects_plaintext_peer() {
     // TLS acceptor; plaintext dialer: handshakes fail, no route forms.
-    let certs = write_cluster_certs();
-    let a = spawn_node_tls(CLUSTER, true, vec![], Some(certs)).await;
+    let (cert, key) = write_cluster_certs();
+    let a = spawn_node_tls(CLUSTER, true, vec![], Some((cert, key, None))).await;
     let b = spawn_node(
         CLUSTER,
         false,
@@ -609,4 +620,60 @@ async fn cluster_tls_rejects_plaintext_peer() {
         0,
         "plaintext peer established a route"
     );
+}
+
+#[tokio::test]
+async fn cluster_tls_ca_mutual_verification() {
+    // Both nodes validate peers against the (self-signed) CA anchor: the
+    // dialer checks the server cert, the listener requires + verifies the
+    // dialer's client cert — Go's cluster ca_file semantics.
+    let (cert, key) = write_cluster_certs();
+    let certs = (cert.clone(), key.clone(), Some(cert));
+    let a = spawn_node_tls(CLUSTER, true, vec![], Some(certs.clone())).await;
+    let b = spawn_node_tls(
+        CLUSTER,
+        false,
+        vec![format!("127.0.0.1:{}", a.cluster_port.unwrap())],
+        Some(certs),
+    )
+    .await;
+    wait_routes(&a.server, &b.server).await;
+
+    let mut sub_a = Raw::connect(a.client_port).await;
+    let mut pub_b = Raw::connect(b.client_port).await;
+    sub_a.send("SUB mtls.route 1\r\n").await;
+    sub_a.flush().await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    pub_b.send_pub("mtls.route", b"mutual").await;
+    let m = sub_a.next_msg().await;
+    assert_eq!(m.payload, b"mutual");
+}
+
+#[tokio::test]
+async fn cluster_tls_ca_rejects_untrusted_peer() {
+    // Node A validates peers against its own cert as CA anchor; node B
+    // presents a DIFFERENT self-signed cert -> handshake must fail.
+    let (cert_a, key_a) = write_cluster_certs();
+    let (cert_b, key_b) = write_cluster_certs();
+    let a = spawn_node_tls(
+        CLUSTER,
+        true,
+        vec![],
+        Some((cert_a.clone(), key_a, Some(cert_a))),
+    )
+    .await;
+    let b = spawn_node_tls(
+        CLUSTER,
+        false,
+        vec![format!("127.0.0.1:{}", a.cluster_port.unwrap())],
+        Some((cert_b, key_b, None)),
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        a.server.num_routes(),
+        0,
+        "untrusted client certificate was accepted"
+    );
+    assert_eq!(b.server.num_routes(), 0);
 }
