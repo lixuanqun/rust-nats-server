@@ -431,11 +431,12 @@ src/
 ├── sublist.rs      subject tree: wildcards, queue groups, matching
 ├── server.rs       routing core: registry, publish fan-out, stats
 ├── client.rs       per-connection read loop + writer task (tokio, TLS)
-├── route.rs        clustering: Go-compatible route protocol
+├── route.rs        clustering: Go route protocol, HMSG, route TLS
 ├── monitor.rs      hand-rolled HTTP server for /varz /connz /subsz /healthz
 ├── nkeys.rs        strkey codec, nonce, Ed25519 verification
+├── jwt.rs          NATS JWT v2 decode/verify, account chains, permissions
 └── jetstream/
-    ├── mod.rs      $JS.API router, capture hook, ack routing, timers
+    ├── mod.rs      $JS.API router, capture hook, ack/FC routing, timers
     ├── store.rs    append-only CRC-32 log + in-memory store
     ├── stream.rs   config/state/capture/retention/direct-get
     └── consumer.rs pull (fetch/ack/waiting) + push (proactive) consumers
