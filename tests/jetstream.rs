@@ -236,6 +236,23 @@ impl Raw {
         self.w.write_all(b"\r\n").await.unwrap();
         self.w.flush().await.unwrap();
     }
+
+    /// HPUB with headers and a reply subject (for PubAck inspection).
+    async fn send_hpub_reply(
+        &mut self,
+        subject: &str,
+        reply: &str,
+        headers: &[u8],
+        payload: &[u8],
+    ) {
+        let total = headers.len() + payload.len();
+        let head = format!("HPUB {} {} {} {}\r\n", subject, reply, headers.len(), total);
+        self.w.write_all(head.as_bytes()).await.unwrap();
+        self.w.write_all(headers).await.unwrap();
+        self.w.write_all(payload).await.unwrap();
+        self.w.write_all(b"\r\n").await.unwrap();
+        self.w.flush().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -1859,5 +1876,76 @@ async fn direct_get_wildcard_last_by_subject() {
         .request("$JS.API.DIRECT.GET.dw", br#"{"last_by_subj":"dw.b"}"#)
         .await;
     assert_eq!(f.data(), b"b1");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---- conditional publish (expected-sequence headers, KV create/update) ----
+
+#[tokio::test]
+async fn expected_last_subject_sequence_gates_publish() {
+    let dir = tmpdir("cond");
+    let port = spawn_js(dir.clone()).await;
+    let mut c = Raw::connect(port).await;
+    c.request(
+        "$JS.API.STREAM.CREATE.cs",
+        br#"{"name":"cs","subjects":["cs.>"]}"#,
+    )
+    .await
+    .json();
+    // Seed key cs.k at seq 1.
+    c.request("cs.k", b"v1").await.json();
+
+    // create()-style: expected last-subject-seq 0 must FAIL (key exists)
+    // with 10071, and the message must NOT be stored.
+    c.send("SUB _INBOX.cond 1\r\n").await;
+    c.send_hpub_reply(
+        "cs.k",
+        "_INBOX.cond",
+        b"NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: 0\r\n\r\n",
+        b"v2",
+    )
+    .await;
+    let f = c.next_frame().await;
+    let v: serde_json::Value = serde_json::from_slice(f.data()).unwrap();
+    assert_eq!(v["error"]["err_code"], 10071, "{}", v);
+
+    // Correct expected seq (1) succeeds -> seq 2.
+    c.send_hpub_reply(
+        "cs.k",
+        "_INBOX.cond",
+        b"NATS/1.0\r\nNats-Expected-Last-Subject-Sequence: 1\r\n\r\n",
+        b"v2",
+    )
+    .await;
+    let f = c.next_frame().await;
+    let v: serde_json::Value = serde_json::from_slice(f.data()).unwrap();
+    assert_eq!(v["seq"], 2, "{}", v);
+
+    // Stream-wide expected last sequence: current last_seq is 2.
+    c.send_hpub_reply(
+        "cs.k",
+        "_INBOX.cond",
+        b"NATS/1.0\r\nNats-Expected-Last-Sequence: 99\r\n\r\n",
+        b"v3",
+    )
+    .await;
+    let f = c.next_frame().await;
+    let v: serde_json::Value = serde_json::from_slice(f.data()).unwrap();
+    assert_eq!(v["error"]["err_code"], 10071, "{}", v);
+
+    c.send_hpub_reply(
+        "cs.k",
+        "_INBOX.cond",
+        b"NATS/1.0\r\nNats-Expected-Last-Sequence: 2\r\n\r\n",
+        b"v3",
+    )
+    .await;
+    let f = c.next_frame().await;
+    let v: serde_json::Value = serde_json::from_slice(f.data()).unwrap();
+    assert_eq!(v["seq"], 3, "{}", v);
+
+    // Rejected publishes must not have been stored: only 3 messages total.
+    let v = c.request("$JS.API.STREAM.INFO.cs", b"").await.json();
+    assert_eq!(v["state"]["messages"], 3, "{}", v["state"]);
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -92,6 +92,29 @@ async def main():
     assert info.state.messages == 4, info.state
     print("PASS  purge -> KeyNotFoundError + rollup compaction")
 
+    # --- create: conditional publish (Nats-Expected-Last-Subject-Sequence) ---
+    await kv.create("c1", b"cv1")
+    try:
+        await kv.create("c1", b"cv2")
+        raise AssertionError("expected KeyWrongLastSequenceError")
+    except nats.js.errors.KeyWrongLastSequenceError:
+        pass
+    entry = await kv.get("c1")
+    assert entry.value == b"cv1", entry
+    print("PASS  create once; duplicate create -> KeyWrongLastSequenceError (10071)")
+
+    # --- update with explicit revision (optimistic concurrency) ---
+    rev = entry.revision
+    await kv.update("c1", b"cv2", last=rev)
+    entry = await kv.get("c1")
+    assert entry.value == b"cv2", entry
+    try:
+        await kv.update("c1", b"cv3", last=rev)  # stale revision
+        raise AssertionError("expected KeyWrongLastSequenceError")
+    except nats.js.errors.KeyWrongLastSequenceError:
+        pass
+    print("PASS  update(last=revision) + stale revision rejected")
+
     # --- history honors max_msgs_per_subject ---
     for i in range(7):
         await kv.put("h", str(i).encode())
@@ -125,7 +148,7 @@ async def main():
     print("PASS  delete_key_value")
 
     await nc.close()
-    print("\nnats-py KeyValue compatibility verified (11 checks)")
+    print("\nnats-py KeyValue compatibility verified (13 checks)")
 
 
 asyncio.run(main())

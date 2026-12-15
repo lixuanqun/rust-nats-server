@@ -287,10 +287,14 @@ What's in v0:
 - **KeyValue**: the official clients' KV API works end-to-end (verified
   with `nats-py`, see
   [`tests/compat/nats_py_kv.py`](tests/compat/nats_py_kv.py)): bucket
-  create/delete, put/get/get-by-revision, delete + purge tombstones with
-  `Nats-Rollup: sub` compaction, `history` via `max_msgs_per_subject`,
-  and `watch` via push consumers with `last_per_subject`. Reads use
-  consumer-less `$JS.API.DIRECT.GET` and the JSON `STREAM.MSG.GET`
+  create/delete, put/get/get-by-revision, create/update with optimistic
+  concurrency (`Nats-Expected-Last-Subject-Sequence` /
+  `Nats-Expected-Last-Sequence` gates, rejected publishes get a PubAck
+  carrying Go's `10071 wrong last sequence` error), delete + purge
+  tombstones with `Nats-Rollup: sub` compaction, `history` via
+  `max_msgs_per_subject`, and `watch` via push consumers with
+  `last_per_subject`. Reads use consumer-less `$JS.API.DIRECT.GET`
+  (wildcard-aware, like Go's LoadLastMsg) and the JSON `STREAM.MSG.GET`
   fallback
 - **Object Store**: bucket lifecycle, chunked put/get with client-side
   SHA-256 digest verification, `get_info`/`list` (wildcard last-by-subject

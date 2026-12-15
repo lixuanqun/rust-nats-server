@@ -672,7 +672,7 @@ impl JetStream {
             return;
         }
         let ts = now_ns();
-        let mut first_ack: Option<(String, u64)> = None;
+        let mut first_ack: Option<(String, Result<u64, JsError>)> = None;
         for name in &names {
             let stream = {
                 let streams = self.streams.read().unwrap();
@@ -682,7 +682,7 @@ impl JetStream {
             match stream.capture(subject, headers.unwrap_or(&[]), payload, ts) {
                 Ok(seq) => {
                     if first_ack.is_none() {
-                        first_ack = Some((name.clone(), seq));
+                        first_ack = Some((name.clone(), Ok(seq)));
                     }
                     let consumers: Vec<Arc<Consumer>> =
                         stream.consumers.read().unwrap().values().cloned().collect();
@@ -696,11 +696,27 @@ impl JetStream {
                 }
                 Err(e) => {
                     tracing::debug!(stream = %name, error = %e.description, "capture rejected");
+                    if first_ack.is_none() {
+                        first_ack = Some((name.clone(), Err(e)));
+                    }
                 }
             }
         }
-        if let (Some(reply), Some((name, seq))) = (reply, first_ack) {
-            let ack = serde_json::json!({ "stream": name, "seq": seq });
+        // PubAck the publisher (Go answers rejections the same way: a
+        // PubAck carrying the error envelope, so clients surface it
+        // instead of timing out — e.g. KV create -> KeyWrongLastSequence).
+        if let (Some(reply), Some((name, result))) = (reply, first_ack) {
+            let ack = match result {
+                Ok(seq) => serde_json::json!({ "stream": name, "seq": seq }),
+                Err(e) => serde_json::json!({
+                    "stream": name,
+                    "error": {
+                        "code": e.code,
+                        "err_code": e.err_code,
+                        "description": e.description,
+                    }
+                }),
+            };
             if let Ok(body) = serde_json::to_vec(&ack) {
                 server.deliver_internal(account, reply, None, None, &body);
             }

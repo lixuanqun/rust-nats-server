@@ -293,6 +293,28 @@ impl Stream {
             });
         }
         let mut store = self.store.lock().unwrap();
+        // Conditional publishes (Go parity, KV create/update semantics):
+        // expected-sequence headers must match current store state or the
+        // publish is rejected with 10071 "wrong last sequence: <current>".
+        if let Some(v) = header_value(headers, "Nats-Expected-Last-Sequence") {
+            let expected: u64 = v.parse().unwrap_or(u64::MAX);
+            let current = store.last_seq();
+            if expected != current {
+                return Err(wrong_last_seq(current));
+            }
+        }
+        if let Some(v) = header_value(headers, "Nats-Expected-Last-Subject-Sequence") {
+            let check_subj = header_value(headers, "Nats-Expected-Last-Subject-Sequence-Subject")
+                .unwrap_or_else(|| subject.to_string());
+            let expected: u64 = v.parse().unwrap_or(u64::MAX);
+            let current = store
+                .last_for_subject(&check_subj)
+                .map(|m| m.seq)
+                .unwrap_or(0);
+            if expected != current {
+                return Err(wrong_last_seq(current));
+            }
+        }
         let seq = store.append(subject, headers, body, ts_ns);
         // Retention: evict oldest beyond limits (soft delete).
         while self.max_msgs > 0 && store.count() as i64 > self.max_msgs {
@@ -529,22 +551,33 @@ impl Stream {
     }
 }
 
-/// Extract the `Nats-Rollup` header value ("sub" or "all") from a raw
-/// header block, if present. Case-insensitive on the header name.
-fn rollup_scope(headers: &[u8]) -> Option<String> {
+/// First value of a header field (case-insensitive name, exact match).
+fn header_value(headers: &[u8], name: &str) -> Option<String> {
     if headers.is_empty() {
         return None;
     }
     let text = String::from_utf8_lossy(headers);
     for line in text.lines() {
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("Nats-Rollup") {
-                let v = v.trim().to_ascii_lowercase();
-                if v == "sub" || v == "all" {
-                    return Some(v);
-                }
+            if k.trim().eq_ignore_ascii_case(name) {
+                return Some(v.trim().to_string());
             }
         }
     }
     None
+}
+
+/// Extract the `Nats-Rollup` header value ("sub" or "all"), if present.
+fn rollup_scope(headers: &[u8]) -> Option<String> {
+    let v = header_value(headers, "Nats-Rollup")?.to_ascii_lowercase();
+    (v == "sub" || v == "all").then_some(v)
+}
+
+/// Go's JSStreamWrongLastSequenceErrF (400 / 10071).
+fn wrong_last_seq(current: u64) -> JsError {
+    JsError {
+        code: 400,
+        err_code: 10071,
+        description: format!("wrong last sequence: {}", current),
+    }
 }
