@@ -50,6 +50,89 @@ pub enum Level {
 }
 
 // ---------------------------------------------------------------------------
+// Mode negotiation (Go parity: server.go selectCompressionMode & friends;
+// shared by leafnode and route compression). Modes are asymmetric: each
+// side picks the level for its SEND direction; the decoder is
+// level-agnostic, so mismatched levels interoperate.
+// ---------------------------------------------------------------------------
+
+/// Go: needsCompression — the mode asks for negotiation.
+pub fn needs_compression(m: &str) -> bool {
+    !m.is_empty() && m != "off" && m != "not supported"
+}
+
+/// Go: selectCompressionMode. `scm` is our configured mode (not off /
+/// not-supported), `rcm` what the peer announced in its INFO. None =
+/// no compression; Err = unknown remote mode (Go closes the connection).
+pub fn select_compression_mode(scm: &str, rcm: &str) -> Result<Option<String>, String> {
+    if rcm.is_empty() || rcm == "not supported" {
+        return Ok(None);
+    }
+    match rcm {
+        "off" => Ok(None),
+        "accept" => {
+            if scm == "accept" {
+                Ok(None)
+            } else {
+                Ok(Some(scm.to_string()))
+            }
+        }
+        "s2_auto" | "s2_uncompressed" | "s2_fast" | "s2_better" | "s2_best" => {
+            if scm == "accept" {
+                // Adopt their mode; auto peers fall back to fast (Go parity).
+                Ok(Some(if rcm == "s2_auto" {
+                    "s2_fast".to_string()
+                } else {
+                    rcm.to_string()
+                }))
+            } else {
+                Ok(Some(scm.to_string()))
+            }
+        }
+        other => Err(format!("unsupported compression mode {:?}", other)),
+    }
+}
+
+/// Go: selectS2AutoModeBasedOnRTT with the default thresholds, where RTT
+/// is computeRTT(connStart) — the time elapsed since the connection was
+/// established (Go uses exactly that as its RTT estimate).
+pub fn resolve_auto(mode: &str, rtt: std::time::Duration) -> String {
+    if mode != "s2_auto" {
+        return mode.to_string();
+    }
+    if rtt <= std::time::Duration::from_millis(10) {
+        "s2_uncompressed".to_string()
+    } else if rtt <= std::time::Duration::from_millis(50) {
+        "s2_fast".to_string()
+    } else if rtt <= std::time::Duration::from_millis(100) {
+        "s2_better".to_string()
+    } else {
+        "s2_best".to_string()
+    }
+}
+
+/// Go: compressionModeForInfoProtocol — an auto-configured server keeps
+/// announcing "s2_auto"; otherwise the concrete selected mode.
+pub fn announce_mode(configured: &str, selected: &str) -> String {
+    if configured == "s2_auto" {
+        "s2_auto".to_string()
+    } else {
+        selected.to_string()
+    }
+}
+
+/// s2 writer level for a resolved mode. v1 simplification: better/best
+/// emit snap (fast-class) blocks — decode is level-agnostic, so this only
+/// affects our compression ratio, never interop.
+pub fn level_for(mode: &str) -> Level {
+    if mode == "s2_uncompressed" {
+        Level::Uncompressed
+    } else {
+        Level::Fast
+    }
+}
+
+// ---------------------------------------------------------------------------
 // CRC-32C (Castagnoli), reflected table, + snappy mask
 // ---------------------------------------------------------------------------
 

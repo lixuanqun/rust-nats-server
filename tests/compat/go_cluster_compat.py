@@ -211,10 +211,11 @@ def make_cluster_certs(workdir: str):
         return None
 
 
-def run_scenario(label: str, go_bin: str, rust_bin: str, base: int, tls=None):
+def run_scenario(label: str, go_bin: str, rust_bin: str, base: int, tls=None,
+                 cmpr=None):
     go_port, go_cluster = base, base + 2000
     rust_port, rust_cluster, rust_mon = base + 1, base + 2001, base + 4001
-    go_dials = label.startswith(("B", "D"))
+    go_dials = label.startswith(("B", "D", "F"))
 
     conf = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)
     routes = f'\n  routes: ["nats://127.0.0.1:{rust_cluster}"]' if go_dials else ""
@@ -231,13 +232,16 @@ def run_scenario(label: str, go_bin: str, rust_bin: str, base: int, tls=None):
   }}"""
     else:
         tls_conf = ""
+    # Compression scenarios carry (go_mode, rust_mode); everything else
+    # keeps Go explicitly uncompressed.
+    go_cmpr = cmpr[0] if cmpr else "disabled"
     conf.write(
         f"""
 port: {go_port}
 cluster {{
   name: "{CLUSTER_NAME}"
   listen: 127.0.0.1:{go_cluster}
-  compression: disabled{routes}{tls_conf}
+  compression: {go_cmpr}{routes}{tls_conf}
 }}
 """
     )
@@ -251,6 +255,8 @@ cluster {{
         rust_cmd += ["--cluster-port", str(rust_cluster)]
     else:
         rust_cmd += ["--route", f"nats://127.0.0.1:{go_cluster}"]
+    if cmpr:
+        rust_cmd += ["--cluster-compression", cmpr[1]]
     if tls:
         rust_cmd += [
             "--cluster-tls-cert", tls[0],
@@ -289,19 +295,29 @@ def main() -> int:
     tls_workdir = tempfile.mkdtemp(prefix="rns-compat-tls-")
     tls = make_cluster_certs(tls_workdir)
 
-    scenarios = [("A(rust-dials-go)", 24222, None), ("B(go-dials-rust)", 24444, None)]
+    scenarios = [
+        ("A(rust-dials-go)", 24222, None, None),
+        ("B(go-dials-rust)", 24444, None, None),
+    ]
     if tls:
         scenarios += [
-            ("C(rust-dials-go+TLS)", 24666, tls),
-            ("D(go-dials-rust+TLS)", 24888, tls),
+            ("C(rust-dials-go+TLS)", 24666, tls, None),
+            ("D(go-dials-rust+TLS)", 24888, tls, None),
         ]
+    # s2 route compression, both dial directions; E uses asymmetric
+    # levels (Go sends s2_best, rust sends s2_fast) to exercise the
+    # per-direction level independence.
+    scenarios += [
+        ("E(rust-dials-go+s2)", 25110, None, ("s2_best", "s2_fast")),
+        ("F(go-dials-rust+s2)", 25330, None, ("s2_fast", "s2_fast")),
+    ]
 
     all_ok = []
     failures = 0
-    for label, base, stls in scenarios:
+    for label, base, stls, cmpr in scenarios:
         print(f"--- Scenario {label} ---", flush=True)
         try:
-            all_ok += run_scenario(label, args.go, args.rust, base, stls)
+            all_ok += run_scenario(label, args.go, args.rust, base, stls, cmpr)
         except Exception as e:  # noqa: BLE001 - report and continue
             failures += 1
             print(f"FAIL  {label}: {type(e).__name__}: {e}", flush=True)

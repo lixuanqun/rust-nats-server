@@ -74,6 +74,7 @@ with environment — treat these as a baseline, not a verdict.
 | Accounts: per-account subject isolation (config users, `$G` default, route-aware) | ✅ |
 | Clustering (full-mesh routes, interest propagation, resync on reconnect) | ✅ |
 | Route wire-compat with Go `nats-server` (mixed clusters, HMSG headers, CI-verified) | ✅ |
+| Route compression (`--cluster-compression`, Go's s2 framing + delayed-INFO handshake, asymmetric levels Go-interop both directions) | ✅ |
 | Gateways / Super Cluster (`--gateway-name/--gateway-listen/--gateway-remote`, Go-interop both directions) | ✅ |
 | Leaf nodes (`--leaf-listen` hub / `--leaf-remote` spoke, Go-interop both directions) | ✅ |
 | TLS for leafnodes (`--leaf-tls-cert/--leaf-tls-key/--leaf-tls-ca`, Go-interop verified) | ✅ |
@@ -438,9 +439,20 @@ on reconnect** — so dial retries converge after an outage without clients
 noticing. `curl :8222/varz | jq .routes` shows the route count.
 
 Current v0.1 semantics: full mesh only (messages from a route are never
-re-forwarded), no route compression. Accounts ride on routes (interest and
-messages carry the account token), and route TLS is supported
+re-forwarded). Accounts ride on routes (interest and messages carry the
+account token), and route TLS is supported
 (`--cluster-tls-cert/--cluster-tls-key`, see [TLS](#tls)).
+
+**Route compression** (`--cluster-compression`, same modes as leafnodes:
+`off | accept | s2_auto | s2_uncompressed | s2_fast | s2_better | s2_best`)
+implements Go's exact route handshake sequencing: the solicitor sends its
+plaintext `CONNECT` on connect (Go's parser rejects INFO-before-CONNECT on
+route connections), negotiates on the acceptor's INFO, sends its plaintext
+INFO#2, switches to s2 framing, consumes the acceptor's COMPRESSED INFO#2
+and then re-sends its delayed initial INFO **through the framing** — the
+Go acceptor completes route registration only on that second INFO
+(`addRoute`'s `sendDelayedInfo` path). Compression layers inside route TLS
+when both are enabled.
 
 ### Mixed clusters with the real Go nats-server
 
@@ -458,7 +470,9 @@ cargo run -- --port 4223 --cluster-name c1 --route nats://127.0.0.1:6222
 
 This is verified end-to-end in CI (`go-compat` job) and locally via
 [`tests/compat/go_cluster_compat.py`](tests/compat/go_cluster_compat.py),
-which drives both dial directions with the official `nats-py` client:
+which drives both dial directions — plaintext, TLS, and s2 compression
+(including asymmetric levels: Go `s2_best` ↔ Rust `s2_fast`) — with the
+official `nats-py` client (6 scenarios × 8 checks):
 
 ```
 PASS  A(rust-dials-go): rust -> go  wildcard '>' pubsub
@@ -728,7 +742,7 @@ Design notes:
 1. **Phase 2**: NKey/JWT accounts, route TLS, route pooling.
 2. **Phase 3**: JetStream (WAL-based storage + Raft replicas via `openraft`), KV, object store.
 3. **Later**: MQTT session persistence (clean_session=0), multi-account
-   gateways, route compression (reuses the s2 framing codec).
+   gateways.
 
 ## License
 

@@ -34,7 +34,10 @@ use tokio::sync::{mpsc, Notify};
 
 use crate::opts::GLOBAL_ACCOUNT;
 use crate::route::RouteInterest;
-use crate::s2frame::{Level, S2Reader, S2Writer};
+use crate::s2frame::{
+    announce_mode, level_for, needs_compression, resolve_auto, select_compression_mode, S2Reader,
+    S2Writer,
+};
 use crate::server::{Server, OUT_QUEUE};
 use crate::sublist::{subject_is_valid, Sublist, Subscription};
 
@@ -52,87 +55,11 @@ const MAX_QUEUE_WEIGHT: u64 = 999_999_999;
 const LDS_PREFIX: &str = "$LDS.";
 
 // ---------------------------------------------------------------------------
-// Compression negotiation (Go parity: server.go selectCompressionMode &
-// leafnode.go negotiateLeafCompression). Modes are asymmetric: each side
-// picks the level for its SEND direction; the s2/snappy decoder is
-// level-agnostic, so mismatched levels interoperate.
+// Compression negotiation lives in crate::s2frame (shared with routes).
+// The handshake sequencing (plaintext INFO#2 from the soliciting side,
+// compressed INFO#2 from the accepting side) mirrors Go's
+// negotiateLeafCompression, leafnode.go.
 // ---------------------------------------------------------------------------
-
-/// Go: needsCompression — the mode asks for negotiation.
-fn needs_compression(m: &str) -> bool {
-    !m.is_empty() && m != "off" && m != "not supported"
-}
-
-/// Go: selectCompressionMode. `scm` is our configured mode (not off /
-/// not-supported), `rcm` what the peer announced in its INFO. None =
-/// no compression; Err = unknown remote mode (Go closes the connection).
-fn select_compression_mode(scm: &str, rcm: &str) -> Result<Option<String>, String> {
-    if rcm.is_empty() || rcm == "not supported" {
-        return Ok(None);
-    }
-    match rcm {
-        "off" => Ok(None),
-        "accept" => {
-            if scm == "accept" {
-                Ok(None)
-            } else {
-                Ok(Some(scm.to_string()))
-            }
-        }
-        "s2_auto" | "s2_uncompressed" | "s2_fast" | "s2_better" | "s2_best" => {
-            if scm == "accept" {
-                // Adopt their mode; auto peers fall back to fast (Go parity).
-                Ok(Some(if rcm == "s2_auto" {
-                    "s2_fast".to_string()
-                } else {
-                    rcm.to_string()
-                }))
-            } else {
-                Ok(Some(scm.to_string()))
-            }
-        }
-        other => Err(format!("unsupported leaf compression mode {:?}", other)),
-    }
-}
-
-/// Go: selectS2AutoModeBasedOnRTT with the default thresholds, where RTT
-/// is computeRTT(connStart) — the time elapsed since the connection was
-/// established (Go uses exactly that as its RTT estimate).
-fn resolve_auto(mode: &str, rtt: Duration) -> String {
-    if mode != "s2_auto" {
-        return mode.to_string();
-    }
-    if rtt <= Duration::from_millis(10) {
-        "s2_uncompressed".to_string()
-    } else if rtt <= Duration::from_millis(50) {
-        "s2_fast".to_string()
-    } else if rtt <= Duration::from_millis(100) {
-        "s2_better".to_string()
-    } else {
-        "s2_best".to_string()
-    }
-}
-
-/// Go: compressionModeForInfoProtocol — an auto-configured server keeps
-/// announcing "s2_auto"; otherwise the concrete selected mode.
-fn announce_mode(configured: &str, selected: &str) -> String {
-    if configured == "s2_auto" {
-        "s2_auto".to_string()
-    } else {
-        selected.to_string()
-    }
-}
-
-/// s2 writer level for a resolved mode. v1 simplification: better/best
-/// emit snap (fast-class) blocks — decode is level-agnostic, so this only
-/// affects our compression ratio, never interop.
-fn level_for(mode: &str) -> Level {
-    if mode == "s2_uncompressed" {
-        Level::Uncompressed
-    } else {
-        Level::Fast
-    }
-}
 
 /// An s2-compressed leaf stream: the base stream is split and each half
 /// gets its framing codec. Constructed once the INFO#2 exchange decided
@@ -2131,6 +2058,7 @@ mod tests {
 
     #[test]
     fn level_mapping() {
+        use crate::s2frame::Level;
         assert_eq!(level_for("s2_uncompressed"), Level::Uncompressed);
         assert_eq!(level_for("s2_fast"), Level::Fast);
         assert_eq!(level_for("s2_best"), Level::Fast);

@@ -89,6 +89,11 @@ pub struct Options {
     /// mutual-TLS behavior Go forces on cluster connections. Without it,
     /// route TLS is encryption-only (any peer certificate is accepted).
     pub cluster_tls_ca: Option<String>,
+    /// Cluster (route) compression mode — the same s2/snappy negotiation
+    /// as leafnodes (Go's `cluster { compression { mode } }`): off |
+    /// accept | s2_auto | s2_uncompressed | s2_fast | s2_better | s2_best.
+    /// None = not advertised (behaves like an old server).
+    pub cluster_compression: Option<String>,
     /// Port accepting inbound leafnode connections (this server acts as
     /// the hub/cluster side). Disabled when `None`.
     pub leaf_listen: Option<u16>,
@@ -168,6 +173,7 @@ impl Default for Options {
             cluster_tls_cert: None,
             cluster_tls_key: None,
             cluster_tls_ca: None,
+            cluster_compression: None,
             leaf_listen: None,
             leaf_remotes: Vec::new(),
             leaf_tls_cert: None,

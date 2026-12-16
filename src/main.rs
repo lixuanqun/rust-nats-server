@@ -37,6 +37,10 @@ OPTIONS:
         --cluster-tls-key <F>   route traffic; both flags required together)
         --cluster-tls-ca <F>    PEM trust anchors for route peers: enables
                                 mutual cert validation (Go's cluster ca_file)
+        --cluster-compression <M>
+                                Route compression mode (Go parity): off |
+                                accept | s2_auto | s2_uncompressed | s2_fast
+                                | s2_better | s2_best
         --leaf-listen <PORT>    Accept leafnode connections on PORT
                                 (this server acts as the hub)
         --leaf-remote <URL>     Hub to connect to as a leafnode, e.g.
@@ -255,6 +259,24 @@ fn parse_args() -> Result<Options> {
             }
             "--cluster-tls-ca" => {
                 o.cluster_tls_ca = Some(args.next().context("--cluster-tls-ca requires a value")?);
+            }
+            "--cluster-compression" => {
+                let v = args
+                    .next()
+                    .context("--cluster-compression requires a value")?;
+                if !matches!(
+                    v.as_str(),
+                    "off"
+                        | "accept"
+                        | "s2_auto"
+                        | "s2_uncompressed"
+                        | "s2_fast"
+                        | "s2_better"
+                        | "s2_best"
+                ) {
+                    bail!("--cluster-compression wants off|accept|s2_auto|s2_uncompressed|s2_fast|s2_better|s2_best");
+                }
+                o.cluster_compression = Some(v);
             }
             "--leaf-listen" => {
                 let v = args.next().context("--leaf-listen requires a value")?;

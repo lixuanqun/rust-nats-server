@@ -33,6 +33,18 @@ async fn spawn_node_tls(
     routes: Vec<String>,
     cluster_tls: Option<(String, String, Option<String>)>,
 ) -> Node {
+    spawn_node_full(cluster_name, want_cluster, routes, cluster_tls, |_| {}).await
+}
+
+/// Full-control spawner: `patch` tweaks the Options (compression etc.)
+/// before the server is built.
+async fn spawn_node_full(
+    cluster_name: &str,
+    want_cluster: bool,
+    routes: Vec<String>,
+    cluster_tls: Option<(String, String, Option<String>)>,
+    patch: impl FnOnce(&mut Options),
+) -> Node {
     let cl = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client_port = cl.local_addr().unwrap().port();
 
@@ -44,7 +56,7 @@ async fn spawn_node_tls(
         (None, None)
     };
 
-    let opts = Options {
+    let mut opts = Options {
         cluster_port: cport,
         cluster_name: cluster_name.to_string(),
         cluster_tls_cert: cluster_tls.as_ref().map(|(c, _, _)| c.clone()),
@@ -53,6 +65,7 @@ async fn spawn_node_tls(
         routes,
         ..Default::default()
     };
+    patch(&mut opts);
     let server = Server::new(opts);
 
     let s = Arc::clone(&server);
@@ -676,4 +689,89 @@ async fn cluster_tls_ca_rejects_untrusted_peer() {
         "untrusted client certificate was accepted"
     );
     assert_eq!(b.server.num_routes(), 0);
+}
+
+/// B9: route compression — both nodes configured with s2_fast, so the
+/// double-INFO negotiation puts the whole route protocol inside s2
+/// framing: interest propagation, small pubsub, a multi-chunk payload
+/// and HMSG headers all ride the compressed link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compression_s2_fast_route() {
+    let a = spawn_node_full(CLUSTER, true, vec![], None, |o| {
+        o.cluster_compression = Some("s2_fast".to_string());
+    })
+    .await;
+    let a_cport = a.cluster_port.unwrap();
+    let b = spawn_node_full(
+        CLUSTER,
+        false,
+        vec![format!("nats://127.0.0.1:{}", a_cport)],
+        None,
+        |o| o.cluster_compression = Some("s2_fast".to_string()),
+    )
+    .await;
+    wait_routes(&a.server, &b.server).await;
+    // Let the RS+ interest settle over the compressed link.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let mut sub_a = Raw::connect(a.client_port).await;
+    sub_a.send("SUB comp.small s1\r\n").await;
+    sub_a.send("SUB comp.big s2\r\n").await;
+    sub_a.send("SUB comp.hdr s3\r\n").await;
+    sub_a.flush().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let mut pub_b = Raw::connect(b.client_port).await;
+    pub_b.send_pub("comp.small", b"hello-s2").await;
+    let m = sub_a.next_msg().await;
+    assert_eq!(m.subject, "comp.small");
+    assert_eq!(m.payload, b"hello-s2");
+
+    // A 300 KB payload: spans many s2 chunks in both directions.
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    pub_b.send_pub("comp.big", &big).await;
+    let m = sub_a.next_msg().await;
+    assert_eq!(m.subject, "comp.big");
+    assert_eq!(m.payload.len(), big.len());
+    assert_eq!(m.payload, big);
+
+    // Headers survive the compressed route as HMSG.
+    let hdrs = b"NATS/1.0\r\nK: v\r\n\r\n";
+    pub_b.send_hpub("comp.hdr", hdrs, b"with-headers").await;
+    let m = sub_a.next_msg().await;
+    assert_eq!(m.subject, "comp.hdr");
+    assert_eq!(m.payload, b"with-headers");
+    assert!(m.headers.is_some(), "headers must survive the route");
+}
+
+/// Mixed configuration: the acceptor announces s2_auto, the dialer is not
+/// configured — negotiation yields no compression and the route stays
+/// plain, like an old server talking to a compression-ready peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compression_mixed_route_stays_plain() {
+    let a = spawn_node_full(CLUSTER, true, vec![], None, |o| {
+        o.cluster_compression = Some("s2_auto".to_string());
+    })
+    .await;
+    let a_cport = a.cluster_port.unwrap();
+    let b = spawn_node_full(
+        CLUSTER,
+        false,
+        vec![format!("nats://127.0.0.1:{}", a_cport)],
+        None,
+        |_| {},
+    )
+    .await;
+    wait_routes(&a.server, &b.server).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let mut sub_a = Raw::connect(a.client_port).await;
+    sub_a.send("SUB plain.route p1\r\n").await;
+    sub_a.flush().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let mut pub_b = Raw::connect(b.client_port).await;
+    pub_b.send_pub("plain.route", b"still-works").await;
+    let m = sub_a.next_msg().await;
+    assert_eq!(m.subject, "plain.route");
+    assert_eq!(m.payload, b"still-works");
 }

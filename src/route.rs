@@ -40,13 +40,17 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Notify};
 
+use crate::s2frame::{
+    announce_mode, level_for, needs_compression, resolve_auto, select_compression_mode, S2Reader,
+    S2Writer,
+};
 use crate::server::{Server, OUT_QUEUE};
 use crate::sublist::{subject_is_valid, Sublist, Subscription};
 
@@ -317,27 +321,220 @@ pub async fn accept_routes(server: Arc<Server>, listener: TcpListener) -> std::i
 /// stream is plain TCP or an established TLS tunnel (cluster TLS).
 async fn handle_route<S>(server: Arc<Server>, stream: S, did_solicit: bool) -> Result<(), String>
 where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let start = Instant::now();
     let route_id = server.next_route_id();
-    let (rd, wr) = tokio::io::split(stream);
+    let cfg_mode = server.opts.cluster_compression.as_deref().unwrap_or("");
+    let want = needs_compression(cfg_mode);
+    let (rd, mut wr) = tokio::io::split(stream);
+
+    if did_solicit {
+        // Go's solicitor sends its plaintext CONNECT the instant the
+        // connection is up (createRoute, before any negotiation), and Go's
+        // parser rejects INFO-before-CONNECT on ROUTER connections with an
+        // Authorization Violation — CONNECT always travels plaintext and
+        // first when we are compression-aware too.
+        if want {
+            let connect = format!("CONNECT {}\r\n", route_connect_json(&server));
+            wr.write_all(connect.as_bytes())
+                .await
+                .map_err(|e| format!("cannot send route CONNECT: {}", e))?;
+            wr.flush()
+                .await
+                .map_err(|e| format!("cannot flush route CONNECT: {}", e))?;
+            // Then negotiate on the acceptor's INFO#1: send our plaintext
+            // INFO#2, flush, switch to s2 framing, and read the acceptor's
+            // COMPRESSED INFO#2 (Go parity: negotiateRouteCompression).
+            let (rd, line1, lo0) = peek_line(rd, "route INFO").await?;
+            let rcm = info_compression(&line1)
+                .ok_or_else(|| format!("expected route INFO, got: {}", line1.trim()))?;
+            if let Some(sel) = select_compression_mode(cfg_mode, &rcm)? {
+                let resolved = resolve_auto(&sel, start.elapsed());
+                let info2 = format!(
+                    "INFO {}\r\n",
+                    route_info_json(&server, Some(&announce_mode(cfg_mode, &resolved)))
+                );
+                wr.write_all(info2.as_bytes())
+                    .await
+                    .map_err(|e| format!("cannot send route INFO#2: {}", e))?;
+                wr.flush()
+                    .await
+                    .map_err(|e| format!("cannot flush route INFO#2: {}", e))?;
+                let cw = S2Writer::new(wr, level_for(&resolved));
+                let cr = S2Reader::with_leftover(rd, lo0);
+                let (cr, line2, lo1) = peek_line(cr, "compressed route INFO").await?;
+                if !line2.starts_with("INFO ") {
+                    return Err(format!(
+                        "expected compressed route INFO, got: {}",
+                        line2.trim()
+                    ));
+                }
+                // Feed both INFOs back to the steady-state parser (the
+                // first registers the route; the second is ignored).
+                let mut initial = line1.into_bytes();
+                initial.extend_from_slice(line2.as_bytes());
+                initial.extend_from_slice(&lo1);
+                tracing::info!(mode = %resolved, "route compression enabled (solicit)");
+                // Go parity (addRoute's sendDelayedInfo): after consuming
+                // the acceptor's compressed INFO#2, the solicitor sends
+                // its delayed initial INFO AGAIN — now through the s2
+                // writer. The Go acceptor only completes route
+                // registration when this second INFO arrives.
+                let handshake = format!(
+                    "INFO {}\r\n",
+                    route_info_json(&server, Some(&announce_mode(cfg_mode, &resolved)))
+                );
+                return steady_route(&server, route_id, true, cr, cw, initial, handshake).await;
+            }
+            // Negotiated off (peer silent/off/accept-vs-accept): plain
+            // flow; CONNECT is already out, so only our INFO remains.
+            let mut initial = line1.into_bytes();
+            initial.extend_from_slice(&lo0);
+            let handshake = format!("INFO {}\r\n", route_info_json(&server, Some(cfg_mode)));
+            return steady_route(&server, route_id, true, rd, wr, initial, handshake).await;
+        }
+        // Not configured: speak immediately (CONNECT then INFO, Go order).
+        let handshake = format!(
+            "CONNECT {}\r\nINFO {}\r\n",
+            route_connect_json(&server),
+            route_info_json(&server, None)
+        );
+        return steady_route(&server, route_id, true, rd, wr, Vec::new(), handshake).await;
+    }
+
+    // Acceptor: INFO#1 goes out first, always plaintext. The compression
+    // field announces our configured mode (Go announces it whenever the
+    // mode is not "not supported", including "off").
+    let info1 = format!(
+        "INFO {}\r\n",
+        route_info_json(&server, server.opts.cluster_compression.as_deref())
+    );
+    wr.write_all(info1.as_bytes())
+        .await
+        .map_err(|e| format!("cannot send route INFO: {}", e))?;
+    wr.flush()
+        .await
+        .map_err(|e| format!("cannot flush route INFO: {}", e))?;
+    // Consume the peer's opening lines: CONNECT arrives first (Go order),
+    // and when compression is in play the solicitor's plaintext INFO#2
+    // follows it — both must be read BEFORE any s2 bytes appear. ONE
+    // BufReader spans both lines: each peek_line call would strand the
+    // previous buffer's bytes outside the returned reader.
+    let mut br = tokio::io::BufReader::new(rd);
+    let mut prefix: Vec<u8> = Vec::new();
+    let mut line1 = String::new();
+    tokio::time::timeout(Duration::from_secs(10), br.read_line(&mut line1))
+        .await
+        .map_err(|_| "timed out waiting for route CONNECT".to_string())?
+        .map_err(|e| format!("route read error: {}", e))?;
+    if line1.is_empty() {
+        return Err("route closed before CONNECT".into());
+    }
+    prefix.extend_from_slice(line1.as_bytes());
+    let mut info_line: Option<String> = None;
+    if line1.starts_with("INFO ") {
+        info_line = Some(line1);
+    } else if want && line1.starts_with("CONNECT ") {
+        // The solicitor's plaintext INFO#2 follows its CONNECT.
+        let mut line2 = String::new();
+        tokio::time::timeout(Duration::from_secs(10), br.read_line(&mut line2))
+            .await
+            .map_err(|_| "timed out waiting for route INFO#2".to_string())?
+            .map_err(|e| format!("route read error: {}", e))?;
+        if line2.is_empty() {
+            return Err("route closed before INFO#2".into());
+        }
+        prefix.extend_from_slice(line2.as_bytes());
+        if line2.starts_with("INFO ") {
+            info_line = Some(line2);
+        }
+    }
+    let leftover = br.buffer().to_vec();
+    let rd = br.into_inner();
+    if want {
+        if let Some(il) = &info_line {
+            // Solicitor proposed compression with its plaintext INFO#2.
+            let rcm = info_compression(il).unwrap_or_default();
+            if let Some(sel) = select_compression_mode(cfg_mode, &rcm)? {
+                let resolved = resolve_auto(&sel, start.elapsed());
+                // The acceptor creates the s2 writer FIRST: its own INFO#2
+                // travels compressed (Go parity).
+                let mut cw = S2Writer::new(wr, level_for(&resolved));
+                let info2 = format!(
+                    "INFO {}\r\n",
+                    route_info_json(&server, Some(&announce_mode(cfg_mode, &resolved)))
+                );
+                cw.write_all(info2.as_bytes())
+                    .await
+                    .map_err(|e| format!("cannot send compressed route INFO: {}", e))?;
+                cw.flush()
+                    .await
+                    .map_err(|e| format!("cannot flush compressed route INFO: {}", e))?;
+                let cr = S2Reader::with_leftover(rd, leftover);
+                tracing::info!(mode = %resolved, "route compression enabled (accept)");
+                return steady_route(&server, route_id, false, cr, cw, prefix, String::new()).await;
+            }
+        }
+    }
+    // Plain acceptor: the consumed lines go back through the parser.
+    prefix.extend_from_slice(&leftover);
+    steady_route(&server, route_id, false, rd, wr, prefix, String::new()).await
+}
+
+/// Read one line (with timeout) and return the reader, the line, and any
+/// pipelined bytes behind it.
+async fn peek_line<R: AsyncRead + Unpin>(
+    rd: R,
+    what: &str,
+) -> Result<(R, String, Vec<u8>), String> {
+    let mut br = tokio::io::BufReader::new(rd);
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(10), br.read_line(&mut line))
+        .await
+        .map_err(|_| format!("timed out waiting for {}", what))?
+        .map_err(|e| format!("route read error: {}", e))?;
+    if line.is_empty() {
+        return Err(format!("route closed before {}", what));
+    }
+    let leftover = br.buffer().to_vec();
+    Ok((br.into_inner(), line, leftover))
+}
+
+/// The `compression` field of an INFO line ("" when absent; None when the
+/// line is not a parseable INFO).
+fn info_compression(line: &str) -> Option<String> {
+    let json = line.strip_prefix("INFO ")?.trim();
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    Some(
+        v.get("compression")
+            .and_then(|c| c.as_str())
+            .unwrap_or("")
+            .to_string(),
+    )
+}
+
+/// Steady state of one route connection: `initial` is parsed before the
+/// first socket read (handshake lines already consumed by negotiation),
+/// `handshake` is queued to the writer on start (empty = nothing to send).
+#[allow(clippy::too_many_arguments)]
+async fn steady_route<R, W>(
+    server: &Server,
+    route_id: u64,
+    did_solicit: bool,
+    rd: R,
+    wr: W,
+    initial: Vec<u8>,
+    handshake: String,
+) -> Result<(), String>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     let mut reader = tokio::io::BufReader::new(rd);
     let (tx, rx) = mpsc::channel::<Bytes>(OUT_QUEUE);
     let writer = tokio::spawn(route_writer(wr, rx));
-
-    // Handshake. Soliciting side: CONNECT then INFO (matches the Go order).
-    // Accepting side: INFO immediately; the peer's CONNECT arrives first on
-    // modern Go servers (they delay their INFO until they see ours).
-    let handshake = if did_solicit {
-        format!(
-            "CONNECT {}\r\nINFO {}\r\n",
-            route_connect_json(&server),
-            route_info_json(&server)
-        )
-    } else {
-        format!("INFO {}\r\n", route_info_json(&server))
-    };
-    if tx.send(Bytes::from(handshake)).await.is_err() {
+    if !handshake.is_empty() && tx.send(Bytes::from(handshake)).await.is_err() {
         return Err("route closed during handshake".into());
     }
 
@@ -356,15 +553,23 @@ where
     let shutdown = Arc::new(Notify::new());
 
     let result: Result<(), String> = async {
+        let mut pending = initial;
         loop {
-            let n = match reader.read(&mut buf).await {
-                Ok(0) => return Err("route EOF".into()),
-                Ok(n) => n,
-                Err(e) => return Err(format!("route read error: {}", e)),
+            let cmds = if !pending.is_empty() {
+                let p = std::mem::take(&mut pending);
+                parser
+                    .parse(&p)
+                    .map_err(|e| format!("route protocol error: {}", e))?
+            } else {
+                let n = match reader.read(&mut buf).await {
+                    Ok(0) => return Err("route EOF".into()),
+                    Ok(n) => n,
+                    Err(e) => return Err(format!("route read error: {}", e)),
+                };
+                parser
+                    .parse(&buf[..n])
+                    .map_err(|e| format!("route protocol error: {}", e))?
             };
-            let cmds = parser
-                .parse(&buf[..n])
-                .map_err(|e| format!("route protocol error: {}", e))?;
             for cmd in cmds {
                 match cmd {
                     RouteCommand::Info(json) => {
@@ -376,7 +581,7 @@ where
                         pending_info = Some(v);
                         if got_connect {
                             route = Some(register_route(
-                                &server,
+                                server,
                                 route_id,
                                 &pending_info,
                                 &tx,
@@ -401,7 +606,7 @@ where
                         if let Some(info) = &pending_info {
                             if route.is_none() {
                                 route = Some(register_route(
-                                    &server,
+                                    server,
                                     route_id,
                                     &Some(info.clone()),
                                     &tx,
@@ -528,15 +733,10 @@ fn register_route(
     if remote_id == server.server_id {
         return Err("route to self detected".into());
     }
-    // We only speak the plain-text route protocol; refuse compressed peers
-    // instead of silently failing. Wire values meaning "no compression":
-    // "off" and "not supported" (what modern Go sends when it detects a
-    // peer without compression support); "disabled" is a config alias.
-    if let Some(c) = v.get("compression").and_then(|c| c.as_str()) {
-        if !c.is_empty() && c != "disabled" && c != "off" && c != "not supported" {
-            return Err(format!("route compression '{}' not supported", c));
-        }
-    }
+    // NOTE: the INFO `compression` field is the peer's CONFIGURED-mode
+    // announcement, not a claim about the live framing (Go negotiates via
+    // the double-INFO exchange and never rejects on this field), so it is
+    // intentionally not validated here.
     let r = Arc::new(Route::new(
         route_id,
         remote_id,
@@ -580,9 +780,9 @@ fn register_route(
     Ok(r)
 }
 
-async fn route_writer<S>(mut wr: tokio::io::WriteHalf<S>, mut rx: mpsc::Receiver<Bytes>)
+async fn route_writer<W>(mut wr: W, mut rx: mpsc::Receiver<Bytes>)
 where
-    S: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
     // Burst coalescing, same as the client writer: drain the queued burst
     // into one contiguous buffer, single write syscall per batch.
@@ -599,6 +799,11 @@ where
             }
         }
         if wr.write_all(&buf).await.is_err() {
+            break;
+        }
+        // Flush matters when the writer is an S2Writer (compression
+        // buffers plaintext until flush); a no-op on plain streams.
+        if wr.flush().await.is_err() {
             break;
         }
         buf.clear();
@@ -718,8 +923,8 @@ pub fn hmsg_frame(
     Bytes::from(frame)
 }
 
-fn route_info_json(server: &Server) -> String {
-    serde_json::json!({
+fn route_info_json(server: &Server, compression: Option<&str>) -> String {
+    let mut v = serde_json::json!({
         "server_id": server.server_id,
         "server_name": server.opts.server_name,
         "version": env!("CARGO_PKG_VERSION"),
@@ -731,8 +936,14 @@ fn route_info_json(server: &Server) -> String {
         "tls_required": server.route_tls_acceptor.is_some(),
         "max_payload": server.opts.max_payload,
         "cluster": server.opts.cluster_name,
-    })
-    .to_string()
+    });
+    // Go announces the configured mode whenever it is not "not supported"
+    // (including "off"); the INFO#2 of a negotiated link carries the
+    // announced/selected mode instead.
+    if let Some(c) = compression {
+        v["compression"] = serde_json::Value::String(c.to_string());
+    }
+    v.to_string()
 }
 
 fn route_connect_json(server: &Server) -> String {
