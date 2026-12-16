@@ -620,7 +620,7 @@ impl Server {
 
     /// Update the aggregated (account, subject, queue) interest counter and
     /// broadcast the change to all routes (RS+/RS-), leaves (LS+/LS-) and
-    /// inbound gateways (RS+/RS-, $G only in v0). Queue interest
+    /// inbound gateways (RS+/RS- for every account). Queue interest
     /// re-advertises its weight on every change (Go replaces the previous
     /// entry); plain interest only toggles.
     /// `origin_leaf`: when the change came from a leaf's LS±, that leaf is
@@ -671,12 +671,10 @@ impl Server {
             (rf, lf)
         };
         if let Some(frame) = route_frame {
-            // Gateway RS± uses the exact route syntax (account included);
-            // v0 gateways serve $G only. Sent on INBOUND connections —
+            // Gateway RS± uses the exact route syntax (account included)
+            // and is sent for EVERY account. Sent on INBOUND connections —
             // the remote's outbound matches its sends against them.
-            if account == GLOBAL_ACCOUNT {
-                self.broadcast_gw_frame(&frame);
-            }
+            self.broadcast_gw_interest(account, &frame);
             self.broadcast_route_frame(frame);
         }
         if let Some(frame) = leaf_frame {
@@ -684,15 +682,33 @@ impl Server {
         }
     }
 
-    /// Send an RS+/RS- frame to every inbound gateway connection.
-    fn broadcast_gw_frame(&self, frame: &str) {
+    /// Send an RS± frame to every inbound gateway connection. Go's
+    /// interest-only mode silently drops a plain RS+ for an account that
+    /// was never introduced with cmd(2)/cmd(3) AllSubs brackets, so each
+    /// connection wraps the FIRST RS+ per account in those brackets and
+    /// sends bare frames afterwards.
+    fn broadcast_gw_interest(&self, account: &str, frame: &str) {
         let gws = self.gateways_in.read().unwrap();
         if gws.is_empty() {
             return;
         }
-        let b = Bytes::from(frame.to_string());
+        let plain = Bytes::from(frame.to_string());
+        let is_rs_plus = frame.starts_with("RS+");
+        let wrapped = if is_rs_plus {
+            Some(Bytes::from(crate::gateway::bracketed_batch(
+                self.opts.gateway_name.as_deref().unwrap_or_default(),
+                account,
+                frame,
+            )))
+        } else {
+            None
+        };
         for g in gws.values() {
-            g.send(b.clone());
+            if is_rs_plus && g.mark_bracketed(account) {
+                g.send(wrapped.clone().unwrap());
+            } else {
+                g.send(plain.clone());
+            }
         }
     }
 
@@ -1320,10 +1336,12 @@ impl Server {
         delivered_queues: &[String],
     ) {
         let gws = self.gateways_out.read().unwrap();
-        // v0: gateways serve the global account only. Internal cluster
-        // subjects ($RNS.*, e.g. JetStream metadata sync) never cross
-        // gateways — independent clusters keep independent namespaces.
-        if gws.is_empty() || account != GLOBAL_ACCOUNT || subject.starts_with("$RNS.") {
+        // All accounts ride gateways (B11); the remote's per-account
+        // interest (RS± with account tokens, A- markers) decides
+        // delivery. Internal cluster subjects ($RNS.*, e.g. JetStream
+        // metadata sync) never cross gateways — independent clusters keep
+        // independent namespaces.
+        if gws.is_empty() || subject.starts_with("$RNS.") {
             return;
         }
         let hdrs = headers.filter(|h| !h.is_empty());

@@ -75,7 +75,7 @@ with environment — treat these as a baseline, not a verdict.
 | Clustering (full-mesh routes, interest propagation, resync on reconnect) | ✅ |
 | Route wire-compat with Go `nats-server` (mixed clusters, HMSG headers, CI-verified) | ✅ |
 | Route compression (`--cluster-compression`, Go's s2 framing + delayed-INFO handshake, asymmetric levels Go-interop both directions) | ✅ |
-| Gateways / Super Cluster (`--gateway-name/--gateway-listen/--gateway-remote`, Go-interop both directions) | ✅ |
+| Gateways / Super Cluster (`--gateway-name/--gateway-listen/--gateway-remote`, multi-account, Go-interop both directions) | ✅ |
 | Leaf nodes (`--leaf-listen` hub / `--leaf-remote` spoke, Go-interop both directions) | ✅ |
 | TLS for leafnodes (`--leaf-tls-cert/--leaf-tls-key/--leaf-tls-ca`, Go-interop verified) | ✅ |
 | Leafnode auth (user/pass, token, nkey+nonce, JWT chain; URL creds/.creds/seed on spokes) | ✅ |
@@ -601,7 +601,16 @@ The implementation follows Go's modern gateway behavior:
   sends the full interest graph bracketed by INFO commands
   (`gateway_cmd` 2/3, base64 `gateway_cmd_payload` — Go encodes it as
   `[]byte`), then incremental `RS+ <acc> <subj> [queue weight]` /
-  `RS- <acc> <subj> [queue]` and account-level `A+`/`A-`.
+  `RS- <acc> <subj> [queue]`.
+- **Multi-account**: RS± carries the account token for every account, not
+  just `$G`, and registration brackets every known account ($G, accounts
+  with interest, and all configured `--user` accounts). The bracket rule
+  is load-bearing: Go's `processGatewayRSub` silently drops a plain RS+
+  for an account it has no `outsim` entry for, and under InterestOnly
+  only the cmd(2)/cmd(3) brackets create one — so each connection wraps
+  the FIRST RS+ per account in brackets and sends bare frames after.
+  Optimistic-mode `A+`/`A-` markers are never sent (Go's IOM peers don't
+  use them) but are still accepted defensively on receipt.
 - **Messages use the exact route frames** (`RMSG`/`HMSG` with `+`/`|`
   queue guidance and account token), so gateways reuse the clustering
   wire code; RMSG on an outbound connection (or RS± on an inbound one)
@@ -624,13 +633,14 @@ The implementation follows Go's modern gateway behavior:
   as a client/route on the wrong port.
 
 Interop is verified against the real Go nats-server in **both dial
-directions** (CI `go-compat` job,
+directions** plus a **multi-account** scenario (CI `go-compat` job,
 [`tests/compat/go_gateway_compat.py`](tests/compat/go_gateway_compat.py)):
 wildcard pubsub, queue groups, request/reply both ways (exercising the
-`_GR_` hashes byte-for-byte), and headers — 16/16 locally.
+`_GR_` hashes byte-for-byte), headers, cross-account isolation and
+interest churn — 20/20 locally.
 
-Current v0 limits: `$G` account only, no gossip-driven discovery beyond
-the implicit dial-back, no gateway auth/TLS-pinned certs.
+Current v0 limits: no gossip-driven discovery beyond the implicit
+dial-back, no gateway auth/TLS-pinned certs.
 
 ## MQTT
 
@@ -743,8 +753,9 @@ Design notes:
 
 1. **Phase 2**: NKey/JWT accounts, route TLS, route pooling.
 2. **Phase 3**: JetStream (WAL-based storage + Raft replicas via `openraft`), KV, object store.
-3. **Later**: MQTT session persistence (clean_session=0), multi-account
-   gateways.
+3. **Later**: MQTT session persistence (clean_session=0) and multi-account
+   gateways — both delivered; remaining candidates are gossip-driven
+   gateway discovery and gateway auth.
 
 ## License
 

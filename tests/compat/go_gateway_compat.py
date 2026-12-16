@@ -186,18 +186,102 @@ async def scenario_tests(go_port: int, rust_port: int, label: str):
     return ok
 
 
-def run_scenario(label: str, go_bin: str, rust_bin: str, base: int):
+async def account_tests(go_port: int, rust_port: int, label: str):
+    """Multi-account gateway checks (scenario C): non-$G accounts ride
+    the same gateway connection, stay isolated, and survive an A-/A+
+    interest-marker cycle against the real Go implementation."""
+    ok = []
+    go1 = await nats.connect(f"nats://gwu1:gwp1@127.0.0.1:{go_port}")
+    rust1 = await nats.connect(f"nats://gwu1:gwp1@127.0.0.1:{rust_port}")
+    go2 = await nats.connect(f"nats://gwu2:gwp2@127.0.0.1:{go_port}")
+
+    # 1. ACC1: sub on Go, pub on Rust.
+    sub = await go1.subscribe("acc1.gw.>")
+    await go1.flush()
+    time.sleep(SETTLE)
+    await rust1.publish("acc1.gw.test", b"r2g-acc1")
+    await rust1.flush()
+    m = await asyncio.wait_for(sub.next_msg(), timeout=3)
+    assert m.data == b"r2g-acc1", m.data
+    ok.append(f"{label}: ACC1 rust -> go across gateway")
+
+    # 2. ACC1: sub on Rust, pub on Go.
+    sub2 = await rust1.subscribe("acc1.back.*")
+    await rust1.flush()
+    time.sleep(SETTLE)
+    await go1.publish("acc1.back.x", b"g2r-acc1")
+    await go1.flush()
+    m = await asyncio.wait_for(sub2.next_msg(), timeout=3)
+    assert m.data == b"g2r-acc1", m.data
+    ok.append(f"{label}: ACC1 go -> rust across gateway")
+
+    # 3. Isolation: Go's ACC2 publishes onto a subject Rust's ACC1 is
+    #    subscribed to — separate namespaces, nothing may arrive.
+    sub3 = await rust1.subscribe("acc1.iso")
+    await rust1.flush()
+    time.sleep(SETTLE)
+    await go2.publish("acc1.iso", b"wrong-account")
+    await go2.flush()
+    leaked = None
+    try:
+        leaked = await asyncio.wait_for(sub3.next_msg(), timeout=1.0)
+    except (asyncio.TimeoutError, TimeoutError):
+        pass
+    assert leaked is None, "ACC2 publish leaked into ACC1"
+    ok.append(f"{label}: ACC2 -> ACC1 subject stays isolated")
+
+    # 4. Interest churn: drop ALL of rust's ACC1 interest (RS-), then
+    #    re-subscribe (bare RS+ — the account already has its cmd2/cmd3
+    #    AllSubs brackets on this connection). Go must resume forwarding
+    #    ACC1: its processGatewayRSub only honors plain RS+ for accounts
+    #    with an outsim entry, which the brackets created.
+    await sub2.unsubscribe()
+    await sub3.unsubscribe()
+    await rust1.flush()
+    time.sleep(SETTLE)
+    sub4 = await rust1.subscribe("acc1.cycle")
+    await rust1.flush()
+    got4 = None
+    for _ in range(12):
+        await go1.publish("acc1.cycle", b"resumed")
+        await go1.flush()
+        try:
+            got4 = await asyncio.wait_for(sub4.next_msg(), timeout=0.5)
+            break
+        except (asyncio.TimeoutError, TimeoutError):
+            await asyncio.sleep(0.3)
+    assert got4 is not None and got4.data == b"resumed", "churn did not resume ACC1"
+    ok.append(f"{label}: interest churn resumes ACC1 delivery")
+
+    await go1.close()
+    await go2.close()
+    await rust1.close()
+    return ok
+
+
+def run_scenario(label: str, go_bin: str, rust_bin: str, base: int,
+                 accounts: bool = False):
     go_port, go_gw, go_mon = base, base + 3000, base + 5000
     rust_port, rust_gw, rust_mon = base + 1, base + 3001, base + 5001
-    rust_dials = label == "A"
+    rust_dials = label in ("A", "C")
 
+    # Multi-account scenario: the same user/pass -> account mapping on
+    # both servers (Go config accounts block, rust --user ACC:NAME:PASS).
+    go_accounts = ""
+    if accounts:
+        go_accounts = """
+accounts {
+  ACC1 { users: [ { user: "gwu1", password: "gwp1" } ] }
+  ACC2 { users: [ { user: "gwu2", password: "gwp2" } ] }
+}
+"""
     conf = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)
     if rust_dials:
         # Go accepts + knows rust as a remote too (both sides dial; the
         # duplicate-name registration guard keeps one outbound each way).
         conf.write(
             f"""
-port: {go_port}
+port: {go_port}{go_accounts}
 gateway {{
   name: "gwGO"
   listen: 127.0.0.1:{go_gw}
@@ -208,7 +292,7 @@ gateway {{
         # Go dials the Rust gateway.
         conf.write(
             f"""
-port: {go_port}
+port: {go_port}{go_accounts}
 gateway {{
   name: "gwGO"
   listen: 127.0.0.1:{go_gw}
@@ -228,6 +312,8 @@ gateway {{
                 "--gateway-name", "gwRUST", "--gateway-listen", str(rust_gw)]
     if rust_dials:
         rust_cmd += ["--gateway-remote", f"gwGO@127.0.0.1:{go_gw}"]
+    if accounts:
+        rust_cmd += ["--user", "ACC1:gwu1:gwp1", "--user", "ACC2:gwu2:gwp2"]
     rust = subprocess.Popen(rust_cmd, stdout=subprocess.DEVNULL,
                             stderr=subprocess.STDOUT)
 
@@ -243,7 +329,10 @@ gateway {{
             raise RuntimeError("rust gateway connections never established")
         if not wait_go_gateways(go_mon):
             raise RuntimeError("go outbound gateway never established")
-        checks = asyncio.run(scenario_tests(go_port, rust_port, label))
+        if accounts:
+            checks = asyncio.run(account_tests(go_port, rust_port, label))
+        else:
+            checks = asyncio.run(scenario_tests(go_port, rust_port, label))
     finally:
         for p in (go, rust):
             p.kill()
@@ -258,13 +347,17 @@ def main() -> int:
     args = ap.parse_args()
 
     total, failed = 0, 0
-    for i, (label, desc) in enumerate(
-        (("A", "rust dials go gateway"), ("B", "go dials rust gateway"))
+    for i, (label, desc, accounts) in enumerate(
+        (
+            ("A", "rust dials go gateway", False),
+            ("B", "go dials rust gateway", False),
+            ("C", "multi-account rust dials go gateway", True),
+        )
     ):
         base = 16400 + i * 100
         print(f"--- scenario {label}: {desc} (ports {base}+) ---", flush=True)
         try:
-            checks = run_scenario(label, args.go, args.rust, base)
+            checks = run_scenario(label, args.go, args.rust, base, accounts)
         except Exception as e:  # noqa: BLE001 - report and continue
             print(f"FAIL  scenario {label}: {e}", flush=True)
             failed += 1

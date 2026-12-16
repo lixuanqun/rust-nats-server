@@ -6,6 +6,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use rust_nats_server::opts::UserCred;
 use rust_nats_server::server::Server;
 use rust_nats_server::Options;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -20,6 +21,17 @@ struct GwNode {
 /// Spawn a server with gateway name `gw_name`; `want_listen` opens the
 /// gateway accept port, `remotes` are explicit (name, host:port) dials.
 async fn spawn_gw_node(gw_name: &str, want_listen: bool, remotes: Vec<(String, String)>) -> GwNode {
+    spawn_gw_node_full(gw_name, want_listen, remotes, |_| {}).await
+}
+
+/// Full-control spawner: `patch` tweaks the Options (accounts etc.)
+/// before the server is built.
+async fn spawn_gw_node_full(
+    gw_name: &str,
+    want_listen: bool,
+    remotes: Vec<(String, String)>,
+    patch: impl FnOnce(&mut Options),
+) -> GwNode {
     let cl = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client_port = cl.local_addr().unwrap().port();
     let (gwl, gw_port) = if want_listen {
@@ -29,12 +41,13 @@ async fn spawn_gw_node(gw_name: &str, want_listen: bool, remotes: Vec<(String, S
     } else {
         (None, None)
     };
-    let opts = Options {
+    let mut opts = Options {
         gateway_name: Some(gw_name.to_string()),
         gateway_listen: gw_port,
         gateway_remotes: remotes,
         ..Default::default()
     };
+    patch(&mut opts);
     let server = Server::new(opts);
     let s = Arc::clone(&server);
     tokio::spawn(async move {
@@ -236,6 +249,37 @@ impl Raw {
                 _ => continue,
             }
         }
+    }
+
+    /// Like `connect` but authenticates into a non-$G account.
+    async fn connect_auth(port: u16, user: &str, pass: &str) -> Self {
+        let mut s = None;
+        for _ in 0..50 {
+            if let Ok(st) = TcpStream::connect(("127.0.0.1", port)).await {
+                s = Some(st);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let st = s.expect("server did not come up");
+        st.set_nodelay(true).unwrap();
+        let (r, mut w) = st.into_split();
+        let mut r = BufReader::new(r);
+        let mut info = String::new();
+        r.read_line(&mut info).await.unwrap();
+        assert!(info.starts_with("INFO "), "expected INFO, got {}", info);
+        let cj = format!(
+            "CONNECT {{\"verbose\":false,\"user\":\"{}\",\"pass\":\"{}\"}}\r\n",
+            user, pass
+        );
+        w.write_all(cj.as_bytes()).await.unwrap();
+        w.flush().await.unwrap();
+        Self { r, w }
+    }
+
+    /// Next MSG within `d`, or None (for asserting non-delivery).
+    async fn next_msg_timeout(&mut self, d: Duration) -> Option<Msg> {
+        tokio::time::timeout(d, self.next_msg()).await.ok()
     }
 }
 
@@ -552,4 +596,82 @@ async fn interest_withdraw_stops_delivery() {
     if let Ok(m) = tokio::time::timeout(Duration::from_millis(400), sub_b.next_msg()).await {
         panic!("message arrived after UNSUB: {:?}", m);
     }
+}
+
+/// B11: multi-account gateways — non-$G accounts flow across the super
+/// cluster, accounts stay isolated, and interest churn (UNSUB → SUB) on a
+/// non-$G account resumes delivery. Under interest-only mode no A-/A+
+/// markers are sent (Go drops them); account interest rides RS± frames,
+/// with each connection's first RS+ per account wrapped in cmd(2)/cmd(3)
+/// AllSubs brackets (the exact rule Go enforces — see compat scenario C).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_account_pubsub_isolation_and_churn() {
+    let users = |o: &mut Options| {
+        o.users = vec![
+            UserCred {
+                account: "ACC1".to_string(),
+                user: "gwu1".to_string(),
+                pass: "gwp1".to_string(),
+            },
+            UserCred {
+                account: "ACC2".to_string(),
+                user: "gwu2".to_string(),
+                pass: "gwp2".to_string(),
+            },
+        ];
+    };
+    let east = spawn_gw_node_full("east", true, vec![], users).await;
+    let egw = east.gw_port.unwrap();
+    let west = spawn_gw_node_full(
+        "west",
+        true,
+        vec![("east".to_string(), format!("127.0.0.1:{}", egw))],
+        users,
+    )
+    .await;
+    wait_gateways(&east.server, 2).await;
+    wait_gateways(&west.server, 2).await;
+
+    // ACC1 and ACC2 subscribers on EAST.
+    let mut e1 = Raw::connect_auth(east.client_port, "gwu1", "gwp1").await;
+    e1.send("SUB acc1.sub s1\r\n").await;
+    e1.flush().await;
+    let mut e2 = Raw::connect_auth(east.client_port, "gwu2", "gwp2").await;
+    e2.send("SUB acc2.sub s2\r\n").await;
+    e2.flush().await;
+
+    // WEST ACC1 publishes; the interest race is absorbed by the retry
+    // loop, and the message must arrive on EAST's ACC1 subscriber.
+    let mut w1 = Raw::connect_auth(west.client_port, "gwu1", "gwp1").await;
+    publish_until_delivered(&mut w1, &mut e1, "acc1.sub", b"cross-acc1").await;
+
+    // Account isolation: WEST ACC2 publishing to ACC1's subject must NOT
+    // reach the ACC1 subscriber, and ACC1 -> ACC2's subject must not
+    // reach the ACC2 subscriber.
+    let mut w2 = Raw::connect_auth(west.client_port, "gwu2", "gwp2").await;
+    w2.send_pub("acc1.sub", b"wrong-account").await;
+    assert!(
+        e1.next_msg_timeout(Duration::from_millis(500))
+            .await
+            .is_none(),
+        "ACC2 publish leaked into ACC1"
+    );
+    w1.send_pub("acc2.sub", b"leak-attempt").await;
+    assert!(
+        e2.next_msg_timeout(Duration::from_millis(500))
+            .await
+            .is_none(),
+        "ACC1 publish leaked into ACC2"
+    );
+
+    // Interest churn: east's ACC1 interest vanishes (UNSUB → RS-), then a
+    // new subscription re-advertises it (bare RS+ — the account was
+    // already bracket-introduced on this connection). Delivery MUST
+    // resume; a second bracket is neither sent nor needed.
+    e1.send("UNSUB s1\r\n").await;
+    e1.flush().await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    e1.send("SUB acc1.sub s3\r\n").await;
+    e1.flush().await;
+    publish_until_delivered(&mut w1, &mut e1, "acc1.sub", b"resumed").await;
 }

@@ -109,6 +109,11 @@ pub struct Gateway {
     remote_subs: RwLock<HashMap<String, Subscription>>,
     /// Accounts the remote marked with A- (no interest at all).
     no_interest: RwLock<HashSet<String>>,
+    /// Accounts already introduced to the peer with cmd(2)/cmd(3)
+    /// AllSubsStart/Complete brackets. Go's interest-only mode silently
+    /// DROPS a plain RS+ for an account that never got brackets, so the
+    /// first RS+ per account per connection must travel wrapped.
+    bracketed: RwLock<HashSet<String>>,
 }
 
 impl Gateway {
@@ -130,7 +135,15 @@ impl Gateway {
             interest: RwLock::new(HashMap::new()),
             remote_subs: RwLock::new(HashMap::new()),
             no_interest: RwLock::new(HashSet::new()),
+            bracketed: RwLock::new(HashSet::new()),
         }
+    }
+
+    /// Record the account as bracket-introduced on this connection.
+    /// Returns true when this is the FIRST time (caller must wrap the
+    /// pending RS+ in cmd(2)/cmd(3) AllSubs brackets).
+    pub fn mark_bracketed(&self, account: &str) -> bool {
+        self.bracketed.write().unwrap().insert(account.to_string())
     }
 
     /// Detailed interest for a concrete subject, empty when the account is
@@ -180,6 +193,9 @@ impl Gateway {
         if !subject_is_valid(&subject) || account.is_empty() {
             return 0;
         }
+        // A fresh RS+ means the remote DOES have interest: clear any
+        // stale A- marker (self-healing against mode-mixing peers).
+        self.no_interest.write().unwrap().remove(&account);
         let w = weight.max(1);
         let key = gw_sub_key(&account, &subject, queue.as_deref());
         // Lock order: remote_subs -> interest (never the reverse).
@@ -791,24 +807,44 @@ fn register_inbound(
     spawn_gw_heartbeat(heartbeat_tx, shutdown);
     tracing::info!(gateway = %remote_name, id = gw_id, "inbound gateway registered");
 
-    // Full interest batch for $G: cmd(2) → RS+ lines → cmd(3). Only local,
-    // leaf and stream interest is included (route_interest); other remote
-    // clusters' interest is NOT relayed (Go keeps gateways non-transitive).
+    // Full interest batch, one bracketed section per account: cmd(2) →
+    // RS+ lines → cmd(3) (Go's ALL_SUBS_START/COMPLETE carries the
+    // account name as the base64 cmd payload). Only local, leaf and
+    // stream interest is included (route_interest); other remote
+    // clusters' interest is NOT relayed (Go keeps gateways
+    // non-transitive). $G always gets a section, even when empty, and
+    // every configured account gets one too (Go brackets all known
+    // accounts at connect time) — a bracketed account is what lets a
+    // later plain RS+ be honored under interest-only mode.
     let own = server.opts.gateway_name.clone().unwrap_or_default();
-    let mut batch = String::new();
-    batch.push_str(&gw_cmd_info(&own, CMD_ALL_SUBS_START, GLOBAL_ACCOUNT));
-    for (acc, subject, queue, weight) in server.route_interest_snapshot() {
-        if acc != GLOBAL_ACCOUNT {
-            continue;
+    let snap = server.route_interest_snapshot();
+    let mut accounts: Vec<String> = vec![GLOBAL_ACCOUNT.to_string()];
+    for (acc, _, _, _) in &snap {
+        if acc != GLOBAL_ACCOUNT && !accounts.iter().any(|a| a == acc) {
+            accounts.push(acc.clone());
         }
-        batch.push_str(&crate::route::rs_plus_frame(
-            &acc,
-            &subject,
-            queue.as_deref(),
-            weight,
-        ));
     }
-    batch.push_str(&gw_cmd_info(&own, CMD_ALL_SUBS_COMPLETE, GLOBAL_ACCOUNT));
+    for u in &server.opts.users {
+        if !accounts.contains(&u.account) {
+            accounts.push(u.account.clone());
+        }
+    }
+    let mut batch = String::new();
+    for acc in &accounts {
+        batch.push_str(&gw_cmd_info(&own, CMD_ALL_SUBS_START, acc));
+        for (a, subject, queue, weight) in &snap {
+            if a == acc {
+                batch.push_str(&crate::route::rs_plus_frame(
+                    a,
+                    subject,
+                    queue.as_deref(),
+                    *weight,
+                ));
+            }
+        }
+        batch.push_str(&gw_cmd_info(&own, CMD_ALL_SUBS_COMPLETE, acc));
+        g.mark_bracketed(acc);
+    }
     g.send(Bytes::from(batch));
 
     // Implicit dial-back (Go: processImplicitGateway) so messages flow both
@@ -913,6 +949,17 @@ fn gw_cmd_info(own_name: &str, cmd: u64, account: &str) -> String {
                 base64::engine::general_purpose::STANDARD.encode(account.as_bytes()),
         })
     )
+}
+
+/// Wrap one RS+ frame in cmd(2)/cmd(3) AllSubs brackets for `account`.
+/// Go's processGatewayRSub drops plain RS+ frames for accounts it has no
+/// outsim entry for, and under interest-only mode only the bracket
+/// commands create one — so every account's first RS+ must be wrapped.
+pub(crate) fn bracketed_batch(own_name: &str, account: &str, frame: &str) -> String {
+    let mut b = gw_cmd_info(own_name, CMD_ALL_SUBS_START, account);
+    b.push_str(frame);
+    b.push_str(&gw_cmd_info(own_name, CMD_ALL_SUBS_COMPLETE, account));
+    b
 }
 
 /// Decode a gateway_cmd_payload (base64, Go []byte JSON encoding).
