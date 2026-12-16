@@ -74,6 +74,14 @@ pub const MQTT_RMSG_STREAM: &str = "$MQTT_rmsgs";
 pub const MQTT_RMSG_PATTERN: &str = "$MQTT.rmsgs.>";
 /// Prefix of a retained record's subject.
 pub const MQTT_RMSG_PREFIX: &str = "$MQTT.rmsgs.";
+/// Internal JetStream stream persisting MQTT sessions (clean_session=0;
+/// Go stores sessions in JetStream too).
+pub const MQTT_SESS_STREAM: &str = "$MQTT_sess";
+/// Subject pattern of the session store; one record per client id, keyed
+/// `$MQTT.sess.<sha256(client_id)[..16] hex>`.
+pub const MQTT_SESS_PATTERN: &str = "$MQTT.sess.>";
+/// Prefix of a session record's subject.
+pub const MQTT_SESS_PREFIX: &str = "$MQTT.sess.";
 /// Go: mqttMultiLevelSidSuffix — sid of the level-up subscription that
 /// makes "a/#" also match the parent level "a".
 const FWC_SID_SUFFIX: &str = " fwc";
@@ -539,26 +547,32 @@ impl MqttSession {
 }
 
 // ---------------------------------------------------------------------------
-// Persistent sessions (clean_session=0): <store_dir>/mqtt-sessions/<hash>.json
+// Persistent sessions (clean_session=0) — B10: records live in the internal
+// `$MQTT_sess` JetStream stream (Go stores sessions in JetStream too), so
+// they survive restarts AND interest-route to every node's capture: a
+// session created on one node is honored cluster-wide. The in-memory index
+// (Server::mqtt_saved_sessions) is the serving copy, updated by the capture
+// hook and rebuilt at startup. Without JS the index itself is the store
+// (in-memory, server-local).
 // ---------------------------------------------------------------------------
 
-/// Session storage directory — only when JetStream is enabled (Go parity:
-/// Go's MQTT requires JetStream for session/retained persistence).
-fn session_dir(server: &Server) -> Option<std::path::PathBuf> {
-    server.js.as_ref()?;
-    Some(std::path::Path::new(&server.opts.store_dir).join("mqtt-sessions"))
+fn sess_store_ready(server: &Server) -> bool {
+    server
+        .js
+        .as_ref()
+        .map(|js| js.streams.read().unwrap().contains_key(MQTT_SESS_STREAM))
+        .unwrap_or(false)
 }
 
-/// File name = first 16 bytes of sha256(client_id), hex — client ids may
-/// contain path-hostile characters; the record itself stores the id for
-/// verification.
-fn session_file(dir: &std::path::Path, client_id: &str) -> std::path::PathBuf {
+/// Record subject key: first 16 bytes of sha256(client_id), hex — client
+/// ids may contain subject-hostile characters; the record itself stores
+/// the id.
+fn session_key(client_id: &str) -> String {
     let digest = ring::digest::digest(&ring::digest::SHA256, client_id.as_bytes());
-    let hex: String = digest.as_ref()[..16]
+    digest.as_ref()[..16]
         .iter()
         .map(|b| format!("{:02x}", b))
-        .collect();
-    dir.join(format!("{}.json", hex))
+        .collect()
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -566,32 +580,94 @@ struct SessionRecord {
     client_id: String,
     /// Original MQTT filters with requested QoS.
     subs: Vec<(String, u8)>,
+    /// Tombstone: a clean_session=1 connect discards the session.
+    #[serde(default)]
+    del: bool,
 }
 
-fn load_session(dir: &std::path::Path, client_id: &str) -> Option<Vec<(String, u8)>> {
-    let raw = std::fs::read(session_file(dir, client_id)).ok()?;
-    let rec: SessionRecord = serde_json::from_slice(&raw).ok()?;
-    if rec.client_id != client_id {
-        return None; // hash collision guard (paranoid)
-    }
-    Some(rec.subs)
-}
-
-fn save_session(dir: &std::path::Path, client_id: &str, subs: &[(String, u8)]) {
-    if std::fs::create_dir_all(dir).is_err() {
+fn save_session(server: &Server, client_id: &str, subs: &[(String, u8)]) {
+    if sess_store_ready(server) {
+        let rec = SessionRecord {
+            client_id: client_id.to_string(),
+            subs: subs.to_vec(),
+            del: false,
+        };
+        if let Ok(body) = serde_json::to_vec(&rec) {
+            server.publish(
+                0,
+                GLOBAL_ACCOUNT,
+                &format!("{}{}", MQTT_SESS_PREFIX, session_key(client_id)),
+                None,
+                None,
+                &body,
+            );
+        }
         return;
     }
-    let rec = SessionRecord {
-        client_id: client_id.to_string(),
-        subs: subs.to_vec(),
+    server.mqtt_set_saved_session(client_id.to_string(), subs.to_vec());
+}
+
+fn delete_session(server: &Server, client_id: &str) {
+    // Nothing known locally -> (barring async-copy lag) nothing stored;
+    // skip the tombstone so ordinary clean connects don't write records.
+    if server.mqtt_get_saved_session(client_id).is_none() {
+        return;
+    }
+    if sess_store_ready(server) {
+        let rec = SessionRecord {
+            client_id: client_id.to_string(),
+            subs: Vec::new(),
+            del: true,
+        };
+        if let Ok(body) = serde_json::to_vec(&rec) {
+            server.publish(
+                0,
+                GLOBAL_ACCOUNT,
+                &format!("{}{}", MQTT_SESS_PREFIX, session_key(client_id)),
+                None,
+                None,
+                &body,
+            );
+        }
+        return;
+    }
+    server.mqtt_remove_saved_session(client_id);
+}
+
+/// Apply one `$MQTT.sess.<key>` record to the in-memory index. Runs on
+/// EVERY node that stores the record (origin via the publish path, peers
+/// via routed capture) and during startup rebuild.
+pub fn apply_session_record(server: &Server, record_subject: &str, body: &[u8]) {
+    if !record_subject.starts_with(MQTT_SESS_PREFIX) {
+        return;
+    }
+    let Ok(rec) = serde_json::from_slice::<SessionRecord>(body) else {
+        return;
     };
-    if let Ok(bytes) = serde_json::to_vec(&rec) {
-        let _ = std::fs::write(session_file(dir, client_id), bytes);
+    if rec.del {
+        server.mqtt_remove_saved_session(&rec.client_id);
+    } else {
+        server.mqtt_set_saved_session(rec.client_id, rec.subs);
     }
 }
 
-fn delete_session(dir: &std::path::Path, client_id: &str) {
-    let _ = std::fs::remove_file(session_file(dir, client_id));
+/// Startup: rebuild the session index from the `$MQTT_sess` store
+/// (max_msgs_per_subject=1 keeps only the newest record per client).
+pub fn rebuild_sessions_from_stream(server: &Server) {
+    let Some(js) = &server.js else { return };
+    let stream = js.streams.read().unwrap().get(MQTT_SESS_STREAM).cloned();
+    let Some(stream) = stream else { return };
+    let mut store = stream.store.lock().unwrap();
+    let (first, last) = (store.first_seq(), store.last_seq());
+    let mut count = 0u64;
+    for seq in first..=last {
+        let Some(m) = store.get(seq) else { continue };
+        apply_session_record(server, &m.subject, &m.body);
+        count += 1;
+    }
+    if count > 0 {
+        tracing::info!(records = count, "MQTT sessions restored");
+    }
 }
 
 /// Register a SUBSCRIBE filter for the session: main subject plus the
@@ -770,26 +846,20 @@ async fn handle_conn(server: Arc<Server>, stream: TcpStream) -> Result<(), Strin
 
     let id = server.next_mqtt_id();
     let persistent = !info.clean_session;
-    // Persistent-session bookkeeping (Go parity: sessions live in JS; here
-    // a JSON file per client under the store dir, enabled with -J). A
-    // session exists from the moment a clean_session=0 CONNECT is
+    // Persistent-session bookkeeping (B10): records live in the internal
+    // `$MQTT_sess` stream when JetStream is enabled — they survive
+    // restarts and sync cluster-wide; the in-memory index is the serving
+    // copy. A session exists from the moment a clean_session=0 CONNECT is
     // accepted, so session_present follows the record's existence.
-    let sess_dir = if persistent {
-        session_dir(&server)
+    let saved = if persistent {
+        server.mqtt_get_saved_session(&info.client_id)
     } else {
+        // clean_session=1 discards any stored session [MQTT-3.1.2-4].
+        delete_session(&server, &info.client_id);
         None
     };
-    let saved = sess_dir
-        .as_ref()
-        .and_then(|dir| load_session(dir, &info.client_id));
     let session_present = saved.is_some();
     let saved_subs = saved.unwrap_or_default();
-    if !persistent {
-        // clean_session=1 discards any stored session [MQTT-3.1.2-4].
-        if let Some(dir) = session_dir(&server) {
-            delete_session(&dir, &info.client_id);
-        }
-    }
     let sess = Arc::new(MqttSession {
         id,
         client_id: info.client_id.clone(),
@@ -811,8 +881,8 @@ async fn handle_conn(server: Arc<Server>, stream: TcpStream) -> Result<(), Strin
     // A persistent session exists from the moment it is accepted (even
     // with zero subscriptions yet), and restored subscriptions are
     // silently re-established — retained messages redeliver per filter.
-    if let Some(dir) = &sess_dir {
-        save_session(dir, &info.client_id, &saved_subs);
+    if persistent {
+        save_session(&server, &info.client_id, &saved_subs);
     }
     for (filter, qos) in &saved_subs {
         if let Ok((subject, granted)) = session_subscribe(&server, &sess, filter, *qos) {
@@ -881,8 +951,8 @@ async fn handle_conn(server: Arc<Server>, stream: TcpStream) -> Result<(), Strin
                 if !ok {
                     break;
                 }
-                if let Some(dir) = &sess_dir {
-                    save_session(dir, &sess.client_id, &sess.filter_snapshot());
+                if sess.persistent {
+                    save_session(&server, &sess.client_id, &sess.filter_snapshot());
                 }
                 send(simple_ack(PKT_SUBACK, pid, &codes));
                 // Retained delivery follows the SUBACK (Go ordering).
@@ -908,8 +978,8 @@ async fn handle_conn(server: Arc<Server>, stream: TcpStream) -> Result<(), Strin
                 if !ok {
                     break;
                 }
-                if let Some(dir) = &sess_dir {
-                    save_session(dir, &sess.client_id, &sess.filter_snapshot());
+                if sess.persistent {
+                    save_session(&server, &sess.client_id, &sess.filter_snapshot());
                 }
                 send(simple_ack(PKT_UNSUBACK, pid, &[]));
             }

@@ -1206,3 +1206,119 @@ async fn persistent_session_survives_restart() {
     p2.wait().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// B10: persistent sessions cluster through the $MQTT_sess stream — a
+/// session created on node A is honored on node B (session_present=1 and
+/// the restored subscription delivers), and a clean connect tombstones
+/// it cluster-wide.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn persistent_session_propagates_across_cluster() {
+    let la = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lb = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let aa = format!("127.0.0.1:{}", la.local_addr().unwrap().port());
+    let ba = format!("127.0.0.1:{}", lb.local_addr().unwrap().port());
+    let dira = mqtt_tmpdir("sessa");
+    let dirb = mqtt_tmpdir("sessb");
+    let a = spawn_js_mqtt_node(la, vec![ba], dira.clone()).await;
+    let b = spawn_js_mqtt_node(lb, vec![aa], dirb.clone()).await;
+    for _ in 0..200 {
+        if a.server.num_routes() == 1 && b.server.num_routes() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        a.server.num_routes() == 1 && b.server.num_routes() == 1,
+        "mesh not formed"
+    );
+    // Let the cluster metadata sync settle (both internal streams).
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    // Session established on NODE A.
+    let (mut c1, rc, sp) = MqttC::connect_full(
+        a.mqtt_port,
+        ConnOpts {
+            cid: "cl-sess",
+            clean: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(rc, RC_ACCEPTED);
+    assert!(!sp, "brand-new session must report session_present=0");
+    let codes = c1.subscribe(1, &[("cl/topic", 0)]).await;
+    assert_eq!(codes, vec![0]);
+    c1.send(&frame(PKT_DISCONNECT << 4, &[])).await;
+    drop(c1);
+
+    // The session record propagates A -> B (poll B's serving index).
+    for _ in 0..100 {
+        if b.server.mqtt_get_saved_session("cl-sess").is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        b.server.mqtt_get_saved_session("cl-sess").is_some(),
+        "session record never reached node B"
+    );
+
+    // Reconnect on NODE B: honored from B's own synced index.
+    let (mut c2, rc, sp) = MqttC::connect_full(
+        b.mqtt_port,
+        ConnOpts {
+            cid: "cl-sess",
+            clean: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(rc, RC_ACCEPTED);
+    assert!(sp, "node B must see the session created on node A");
+    let mut pubr = MqttC::connect(b.mqtt_port, "cl-pub").await;
+    pubr.send(&publish_pkt("cl/topic", b"clustered", 0, false, 0))
+        .await;
+    let m = c2.expect_publish().await;
+    assert_eq!(m.topic, "cl/topic");
+    assert_eq!(m.payload, b"clustered");
+    c2.send(&frame(PKT_DISCONNECT << 4, &[])).await;
+    drop(c2);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // A clean connect on node B discards the session cluster-wide.
+    let (_c3, rc, sp) = MqttC::connect_full(
+        b.mqtt_port,
+        ConnOpts {
+            cid: "cl-sess",
+            clean: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(rc, RC_ACCEPTED);
+    assert!(!sp, "clean connect reports session_present=0");
+    for _ in 0..100 {
+        if a.server.mqtt_get_saved_session("cl-sess").is_none() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        a.server.mqtt_get_saved_session("cl-sess").is_none(),
+        "tombstone never reached node A"
+    );
+    let (_c4, rc, sp) = MqttC::connect_full(
+        a.mqtt_port,
+        ConnOpts {
+            cid: "cl-sess",
+            clean: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(rc, RC_ACCEPTED);
+    assert!(!sp, "discarded session must not come back on node A");
+
+    std::fs::remove_dir_all(&dira).ok();
+    std::fs::remove_dir_all(&dirb).ok();
+}

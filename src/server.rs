@@ -105,10 +105,18 @@ pub struct Server {
     /// only). Kept apart from `subs`: MQTT delivery is PUBLISH frames,
     /// not NATS MSG frames, and MQTT has no queue groups.
     mqtt_subs: RwLock<Sublist>,
-    /// In-memory retained MQTT messages: subject -> (qos, payload).
-    /// v0: server-local, not persisted (Go uses the `$MQTT_rmsgs`
-    /// JetStream stream); documented limitation.
+    /// In-memory index of retained MQTT messages: subject -> (qos,
+    /// payload). With JetStream enabled the records persist and cluster
+    /// through the internal `$MQTT_rmsgs` stream (B6); this map is the
+    /// serving copy, kept in sync by the capture hook and rebuilt at
+    /// startup. Without JS it is the store (server-local).
     mqtt_retained: RwLock<HashMap<String, (u8, Vec<u8>)>>,
+    /// In-memory index of saved MQTT sessions (clean_session=0):
+    /// client_id -> [(filter, requested qos)]. Same JS-backed pattern as
+    /// retained messages via the internal `$MQTT_sess` stream (B10), so
+    /// a session created on one node is honored on every other node
+    /// (Go stores sessions in JetStream too).
+    mqtt_saved_sessions: RwLock<HashMap<String, Vec<(String, u8)>>>,
     next_client_id: AtomicU64,
     next_route_id: AtomicU64,
     next_leaf_id: AtomicU64,
@@ -234,6 +242,7 @@ impl Server {
             mqtt_by_client: RwLock::new(HashMap::new()),
             mqtt_subs: RwLock::new(Sublist::new()),
             mqtt_retained: RwLock::new(HashMap::new()),
+            mqtt_saved_sessions: RwLock::new(HashMap::new()),
             next_client_id: AtomicU64::new(1),
             next_route_id: AtomicU64::new(1),
             next_leaf_id: AtomicU64::new(1),
@@ -269,12 +278,13 @@ impl Server {
                 }
             }
             drop(streams);
-            // MQTT retained persistence (Go parity): provision the internal
-            // $MQTT_rmsgs stream and rebuild the in-memory retained map
-            // from it (latest record per subject wins).
+            // MQTT persistence (Go parity): provision the internal
+            // $MQTT_rmsgs / $MQTT_sess streams and rebuild the in-memory
+            // indexes from them (latest record per subject wins).
             if server.opts.mqtt_listen.is_some() {
                 js.ensure_mqtt_stream(&server);
                 crate::mqtt::rebuild_retained_from_stream(&server);
+                crate::mqtt::rebuild_sessions_from_stream(&server);
             }
         }
         server
@@ -1681,6 +1691,27 @@ impl Server {
             .filter(|(k, _)| crate::sublist::subject_matches(pattern, k))
             .map(|(k, (q, p))| (k.clone(), *q, p.clone()))
             .collect()
+    }
+
+    // --- saved MQTT sessions (clean_session=0), see crate::mqtt B10 ---
+
+    pub fn mqtt_set_saved_session(&self, client_id: String, subs: Vec<(String, u8)>) {
+        self.mqtt_saved_sessions
+            .write()
+            .unwrap()
+            .insert(client_id, subs);
+    }
+
+    pub fn mqtt_remove_saved_session(&self, client_id: &str) {
+        self.mqtt_saved_sessions.write().unwrap().remove(client_id);
+    }
+
+    pub fn mqtt_get_saved_session(&self, client_id: &str) -> Option<Vec<(String, u8)>> {
+        self.mqtt_saved_sessions
+            .read()
+            .unwrap()
+            .get(client_id)
+            .cloned()
     }
 
     pub fn num_mqtt_clients(&self) -> usize {

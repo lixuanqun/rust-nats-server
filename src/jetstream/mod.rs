@@ -445,39 +445,46 @@ impl JetStream {
         }
     }
 
-    /// Ensure the internal `$MQTT_rmsgs` stream exists (MQTT retained
-    /// message persistence, Go parity: retained messages live in a
-    /// JetStream stream with one message per subject). Registered like
-    /// any stream, so cluster metadata sync replicates it to peers and
-    /// routed retained publishes are captured on every node.
+    /// Ensure the internal MQTT streams exist: `$MQTT_rmsgs` (retained
+    /// messages) and `$MQTT_sess` (persistent sessions) — Go parity: both
+    /// live in JetStream, one record per subject. Registered like any
+    /// stream, so cluster metadata sync replicates them to peers and the
+    /// routed record publishes are captured on every node.
     pub fn ensure_mqtt_stream(&self, server: &Server) {
-        use crate::mqtt::{MQTT_RMSG_PATTERN, MQTT_RMSG_STREAM};
-        if self.streams.read().unwrap().contains_key(MQTT_RMSG_STREAM) {
-            return;
-        }
-        let cfg = serde_json::json!({
-            "name": MQTT_RMSG_STREAM,
-            "subjects": [MQTT_RMSG_PATTERN],
-            "max_msgs_per_subject": 1,
-            "storage": "file",
-        });
-        match Stream::create(MQTT_RMSG_STREAM, cfg, &self.store_dir) {
-            Ok(s) => {
-                let (created_ns, config) = (s.created_ns, s.config.clone());
-                self.register_stream(s, Some(server));
-                self.broadcast_ctl(
-                    server,
-                    serde_json::json!({
-                        "op": "stream.create",
-                        "config": config,
-                        "created_ns": created_ns,
-                        "raft_members": [],
-                    }),
-                );
-                tracing::info!("MQTT retained store {} ready", MQTT_RMSG_STREAM);
+        use crate::mqtt::{
+            MQTT_RMSG_PATTERN, MQTT_RMSG_STREAM, MQTT_SESS_PATTERN, MQTT_SESS_STREAM,
+        };
+        for (name, pattern) in [
+            (MQTT_RMSG_STREAM, MQTT_RMSG_PATTERN),
+            (MQTT_SESS_STREAM, MQTT_SESS_PATTERN),
+        ] {
+            if self.streams.read().unwrap().contains_key(name) {
+                continue;
             }
-            Err(e) => {
-                tracing::error!(error = %e.description, "cannot create {} stream", MQTT_RMSG_STREAM)
+            let cfg = serde_json::json!({
+                "name": name,
+                "subjects": [pattern],
+                "max_msgs_per_subject": 1,
+                "storage": "file",
+            });
+            match Stream::create(name, cfg, &self.store_dir) {
+                Ok(s) => {
+                    let (created_ns, config) = (s.created_ns, s.config.clone());
+                    self.register_stream(s, Some(server));
+                    self.broadcast_ctl(
+                        server,
+                        serde_json::json!({
+                            "op": "stream.create",
+                            "config": config,
+                            "created_ns": created_ns,
+                            "raft_members": [],
+                        }),
+                    );
+                    tracing::info!("MQTT internal store {} ready", name);
+                }
+                Err(e) => {
+                    tracing::error!(error = %e.description, "cannot create {} stream", name)
+                }
             }
         }
     }
@@ -1836,11 +1843,14 @@ impl JetStream {
                     }
                     // Duplicates are not re-stored, so consumers see nothing.
                     if !duplicate {
-                        // MQTT retained store: the capture keeps the
-                        // in-memory retained map in sync on EVERY node
-                        // that stores a copy (origin and routed peers).
+                        // MQTT internal stores: the capture keeps the
+                        // in-memory indexes (retained messages, saved
+                        // sessions) in sync on EVERY node that stores a
+                        // copy (origin and routed peers).
                         if stream.name == crate::mqtt::MQTT_RMSG_STREAM {
                             crate::mqtt::apply_retained_record(server, subject, payload);
+                        } else if stream.name == crate::mqtt::MQTT_SESS_STREAM {
+                            crate::mqtt::apply_session_record(server, subject, payload);
                         }
                         let consumers: Vec<Arc<Consumer>> =
                             stream.consumers.read().unwrap().values().cloned().collect();

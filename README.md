@@ -679,17 +679,19 @@ the normal capture routing. The stream is invisible to the client API
 MQTT clients cannot subscribe or publish into `$MQTT.` topics.
 
 **Persistent sessions** (`clean_session=0`, with `-J`): the subscription
-set is saved per client (`<store_dir>/mqtt-sessions/`, sha256-named JSON
-records) on every SUBSCRIBE/UNSUBSCRIBE, restored on reconnect with
-`session_present=1` (retained messages redeliver for restored filters),
-and discarded by a `clean_session=1` connect [MQTT-3.1.2-4]. paho
-verifies both against the Go server (27 checks each for the JS flavors,
-29/29 total across all three).
+set is saved per client in the internal `$MQTT_sess` stream (one record
+per client id, keyed by its sha256 — the same JS-backed pattern Go uses
+and the retained store above), rewritten on every SUBSCRIBE/UNSUBSCRIBE,
+restored on reconnect with `session_present=1` (retained messages
+redeliver for restored filters), and tombstoned by a `clean_session=1`
+connect [MQTT-3.1.2-4]. Because the records ride the normal capture
+routing, sessions **survive restarts and are honored on every cluster
+node** — a client may reconnect to any node (R1 async-copy semantics:
+propagation is milliseconds-fast but not synchronous). paho verifies
+this against the Go server (29/29 across all three flavors).
 
 Current v0 limits: session persistence covers subscriptions only — no
-in-flight QoS 1/2 redelivery across reconnects, and sessions are
-per-node files (Go's live in JetStream and are cluster-wide: reconnect
-to the same node, or use sticky routing); without `-J` retained
+in-flight QoS 1/2 redelivery across reconnects; without `-J` retained
 messages and sessions are in-memory, server-local; no outbound QoS 2,
 no shared subscriptions, MQTT 5 is rejected with CONNACK code 1.
 
