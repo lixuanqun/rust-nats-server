@@ -913,6 +913,24 @@ impl Consumer {
         self.persist(&st);
     }
 
+    /// Apply a raft-replicated settled ack on this replica (B5): drop the
+    /// in-flight entry and advance the ack floor. Idempotent — returns
+    /// false when this replica was not tracking the sequence (the ack
+    /// landed here and was already applied locally, or the entry never
+    /// existed on this member).
+    pub fn apply_replicated_ack(&self, sseq: u64) -> bool {
+        if self.ack_none {
+            return false;
+        }
+        let mut st = self.state.lock().unwrap();
+        if st.pending.remove(&sseq).is_none() {
+            return false;
+        }
+        Self::advance_floor(&mut st);
+        self.persist(&st);
+        true
+    }
+
     /// Process an ack/nak published to the message's $JS.ACK reply subject.
     ///
     /// - empty / `+ACK` / `+TERM`: settle the message, advance the floor.

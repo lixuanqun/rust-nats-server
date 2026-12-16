@@ -127,7 +127,11 @@ fn parse_create_target<'a>(op: &str, t: &[&'a str]) -> Option<CreateTarget<'a>> 
 #[derive(serde::Deserialize)]
 struct CapiEnvelope {
     op: String,
+    /// Client inbox to answer (create/delete); empty for acks.
+    #[serde(default)]
     reply: String,
+    /// Consumer name (all ops).
+    #[serde(default)]
     name: String,
     #[serde(default)]
     path_filter: Option<String>,
@@ -136,6 +140,9 @@ struct CapiEnvelope {
     /// Raw CONSUMER.CREATE payload (JSON array of bytes on the wire).
     #[serde(default)]
     body: Vec<u8>,
+    /// Settled-ack stream sequence (op "ack" only).
+    #[serde(default)]
+    sseq: u64,
 }
 
 impl JetStream {
@@ -626,6 +633,40 @@ impl JetStream {
                                             ),
                                         },
                                     }
+                                }
+                                JsRequest::ConsumerAck { consumer, sseq, .. } => {
+                                    // Clear the in-flight entry on THIS
+                                    // replica (idempotent: false when the
+                                    // ack landed here and was already
+                                    // applied, or the seq was never
+                                    // delivered from here).
+                                    if let Some(c) =
+                                        stream.consumers.read().unwrap().get(consumer).cloned()
+                                    {
+                                        if c.apply_replicated_ack(*sseq) && c.is_push() {
+                                            // A freed max_ack_pending slot
+                                            // may unblock push delivery —
+                                            // only the leader pumps.
+                                            let is_leader = jsw
+                                                .as_ref()
+                                                .and_then(|w| w.upgrade())
+                                                .and_then(|js| {
+                                                    js.groups
+                                                        .read()
+                                                        .unwrap()
+                                                        .get(&stream.name)
+                                                        .cloned()
+                                                })
+                                                .map(|g| g.is_leader())
+                                                .unwrap_or(false);
+                                            if is_leader {
+                                                if let Some(srv) = sv.upgrade() {
+                                                    c.push_pump(&srv, &stream);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    JsResponse::default()
                                 }
                             }
                         },
@@ -1362,8 +1403,16 @@ impl JetStream {
                 stream: stream_name.to_string(),
                 name: env.name.clone(),
             },
+            // Settled ack (B5): replicated so every member clears the
+            // in-flight entry; fire-and-forget (no client reply).
+            "ack" => JsRequest::ConsumerAck {
+                stream: stream_name.to_string(),
+                consumer: env.name.clone(),
+                sseq: env.sseq,
+            },
             _ => return,
         };
+        let wants_reply = !matches!(req, JsRequest::ConsumerAck { .. });
         let is_create = matches!(req, JsRequest::CreateConsumer { .. });
         let name = env.name.clone();
         let raft = group.raft.clone();
@@ -1401,8 +1450,16 @@ impl JetStream {
                 }
                 .json(),
             };
-            if let Ok(body) = serde_json::to_vec(&resp) {
-                server.deliver_internal(crate::opts::GLOBAL_ACCOUNT, &env.reply, None, None, &body);
+            if wants_reply {
+                if let Ok(body) = serde_json::to_vec(&resp) {
+                    server.deliver_internal(
+                        crate::opts::GLOBAL_ACCOUNT,
+                        &env.reply,
+                        None,
+                        None,
+                        &body,
+                    );
+                }
             }
         });
     }
@@ -1619,6 +1676,30 @@ impl JetStream {
         let Some((stream, c)) = self.lookup_consumer(sname, cname) else {
             return;
         };
+        // B5: settled acks (+ACK/+TERM/empty) on R>1 consumers replicate
+        // through the stream's raft group so EVERY member clears its
+        // in-flight entry — a message delivered by node A and acked on
+        // node B must not be redelivered by A when its ack_wait expires.
+        // NAK/WPI only affect redelivery timing on the delivering member
+        // and stay node-local.
+        let settling = payload.is_empty()
+            || payload.starts_with(b"+ACK")
+            || payload.starts_with(b"ACK")
+            || payload.starts_with(b"+TERM");
+        if settling && stream.num_replicas > 1 && !c.ack_none {
+            if let Ok(body) =
+                serde_json::to_vec(&serde_json::json!({ "op": "ack", "name": cname, "sseq": sseq }))
+            {
+                server.publish(
+                    0,
+                    crate::opts::GLOBAL_ACCOUNT,
+                    &format!("{}{}", CAPI_PREFIX, sname),
+                    None,
+                    None,
+                    &body,
+                );
+            }
+        }
         c.process_ack(server, &stream, sseq, payload);
     }
 

@@ -90,6 +90,7 @@ with environment — treat these as a baseline, not a verdict.
 | JetStream: Raft-replicated streams (num_replicas 2-8, majority-acked PubAcks, openraft over the route fabric) | ✅ |
 | JetStream: durable raft log + crash/restart recovery (CRC journal, fsynced votes, idempotent apply, process-kill tested) | ✅ |
 | JetStream: replicated consumers for R>1 streams (create/delete via raft, visible + pullable on every member, survives restarts) | ✅ |
+| JetStream: replicated consumer acks for R>1 (settled acks clear in-flight state cluster-wide — ack on any member, no redelivery from any member) | ✅ |
 | MQTT 3.1.1 adapter (`--mqtt-listen`, QoS 0/1/2, retained, wills, takeover, `+`/`#` level-up; paho-verified identical to Go) | ✅ |
 
 ## Quickstart
@@ -386,12 +387,15 @@ What's in v0:
   rendered error travels back through the commit response. Push
   consumers deliver from the group leader only (no per-replica
   duplicates); pull requests are served by whichever member the client
-  asks.
+  asks. **Settled acks replicate too** (`+ACK`/`+TERM`/empty): a message
+  delivered by node A and acked on node B is cleared from A's in-flight
+  set through the group, so no member redelivers it after its ack_wait
+  expires — verified by a cross-node ack test with a 2s ack_wait.
 
-v0 limits (documented, on the roadmap): consumer ack/redelivery state
-is node-local (each member tracks its own deliveries — pull from one
-node consistently, or rely on at-least-once semantics); push delivery
-position is leader-local (failover may redeliver) and ephemeral-consumer
+v0 limits (documented, on the roadmap): per-node delivery tracking
+stays local — NAK/WPI timing, redelivery counters and the push delivery
+position are not replicated (at-least-once semantics; pull from one
+node consistently for exact-once-ish behavior); ephemeral-consumer
 inactivity cleanup is skipped for R>1 (activity is node-local, so the
 leader cannot tell idle from active-elsewhere); on a cluster larger than
 `num_replicas`, read APIs (CONSUMER.INFO/LIST/NAMES) served by a

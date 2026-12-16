@@ -766,3 +766,223 @@ async fn bind_listeners(n: usize) -> Vec<TcpListener> {
     }
     v
 }
+
+/// Publish with a commit-confirmed PubAck (retry covers leader failover).
+async fn publish_acked(c: &mut Raw, subject: &str, body: &str, expect_seq: u64) {
+    for _ in 0..15 {
+        c.inbox_n += 1;
+        let inbox = format!("_INBOX.pa.{}", c.inbox_n);
+        c.send(&format!("SUB {} pa{}\r\n", inbox, c.inbox_n)).await;
+        c.send(&format!(
+            "PUB {} {} {}\r\n{}\r\n",
+            subject,
+            inbox,
+            body.len(),
+            body
+        ))
+        .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        let mut ack = serde_json::json!({});
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let mut line = String::new();
+            match tokio::time::timeout(deadline - now, c.r.read_line(&mut line)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(_)) => {}
+                _ => break,
+            }
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.first().copied() == Some("MSG") && parts.len() >= 4 {
+                let nbytes: usize = parts[parts.len() - 1].parse().unwrap();
+                let mut buf = vec![0u8; nbytes + 2];
+                c.r.read_exact(&mut buf).await.unwrap();
+                buf.truncate(nbytes);
+                ack = serde_json::from_slice(&buf).unwrap_or(serde_json::json!({}));
+                break;
+            }
+        }
+        if ack.get("seq").and_then(|v| v.as_u64()) == Some(expect_seq) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    panic!("no PubAck with seq {} for {}", expect_seq, subject);
+}
+
+/// One batch-1 pull from a durable consumer; returns the delivered MSG's
+/// (subject, reply, payload) or None on timeout. The reply is the $JS.ACK
+/// token used to settle the message.
+async fn pull_one(
+    c: &mut Raw,
+    consumer_subject: &str,
+    timeout: Duration,
+) -> Option<(String, Option<String>, Vec<u8>)> {
+    c.inbox_n += 1;
+    let inbox = format!("_INBOX.pl.{}", c.inbox_n);
+    let sid = format!("pl{}", c.inbox_n);
+    c.send(&format!("SUB {} {}\r\n", inbox, sid)).await;
+    let body = br#"{"batch":1}"#;
+    c.send(&format!(
+        "PUB {} {} {}\r\n",
+        consumer_subject,
+        inbox,
+        body.len()
+    ))
+    .await;
+    c.w.write_all(body).await.unwrap();
+    c.w.write_all(b"\r\n").await.unwrap();
+    c.w.flush().await.unwrap();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let mut line = String::new();
+        match tokio::time::timeout(deadline - now, c.r.read_line(&mut line)).await {
+            Ok(Ok(0)) => return None,
+            Ok(Ok(_)) => {}
+            _ => return None,
+        }
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.first().copied() == Some("MSG") && parts.len() >= 4 {
+            // MSG <subject> <sid> [<reply>] <len>
+            let (subject, reply, len) = if parts.len() == 5 {
+                (parts[1], Some(parts[3]), parts[4])
+            } else {
+                (parts[1], None, parts[3])
+            };
+            let nbytes: usize = len.parse().unwrap();
+            let mut buf = vec![0u8; nbytes + 2];
+            c.r.read_exact(&mut buf).await.unwrap();
+            buf.truncate(nbytes);
+            return Some((subject.to_string(), reply.map(String::from), buf));
+        }
+        // Status frames (408/404) and anything else: keep reading.
+    }
+}
+
+/// B5: settled acks replicate through the R>1 stream's raft group. A
+/// message delivered by node A and acked on node B must NOT be
+/// redelivered by A when its ack_wait expires — without replication the
+/// redelivery (phase 1 of pull fulfillment) wins over the backlog.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r3_ack_replicated_across_nodes() {
+    let listeners = bind_listeners(3).await;
+    let addrs: Vec<String> = listeners
+        .iter()
+        .map(|l| format!("127.0.0.1:{}", l.local_addr().unwrap().port()))
+        .collect();
+    let dirs: Vec<PathBuf> = (1..=3).map(|i| js_tmpdir(&format!("ack{}", i))).collect();
+    let mut nodes = Vec::new();
+    for (i, l) in listeners.into_iter().enumerate() {
+        let routes: Vec<String> = addrs
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .map(|(_, a)| a.clone())
+            .collect();
+        nodes.push(spawn_js_node_with(CLUSTER, Some(l), routes, dirs[i].clone()).await);
+    }
+    for _ in 0..200 {
+        if nodes.iter().all(|n| n.server.num_routes() == 2) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        nodes.iter().all(|n| n.server.num_routes() == 2),
+        "mesh not formed"
+    );
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let mut c1 = Raw::connect(nodes[0].client_port).await;
+    let v = c1
+        .request(
+            "$JS.API.STREAM.CREATE.r3a",
+            br#"{"name":"r3a","subjects":["r3a.>"],"num_replicas":3}"#,
+        )
+        .await;
+    assert_eq!(v["config"]["num_replicas"].as_u64(), Some(3), "{:?}", v);
+    // The group must be up (leader elected) before consumer ops can be
+    // replicated — otherwise the intercept answers a retryable 503.
+    for _ in 0..100 {
+        if !c1.request("$JS.API.STREAM.INFO.r3a", b"").await["cluster"]["leader"].is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    // Short ack_wait (2s): an unacked delivery becomes redeliverable fast,
+    // which is exactly what makes the cross-node ack observable.
+    let v = c1
+        .request(
+            "$JS.API.CONSUMER.CREATE.r3a.ackc",
+            br#"{"config":{"durable_name":"ackc","ack_policy":"explicit","ack_wait":2000000000}}"#,
+        )
+        .await;
+    assert_eq!(
+        v["type"].as_str(),
+        Some("io.nats.jetstream.api.v1.consumer_create_response"),
+        "{:?}",
+        v
+    );
+    // The consumer must exist on every member before pulling.
+    for n in &nodes {
+        let mut c = Raw::connect(n.client_port).await;
+        for _ in 0..50 {
+            if c.request("$JS.API.CONSUMER.INFO.r3a.ackc", b"").await["name"].as_str()
+                == Some("ackc")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+
+    publish_acked(&mut c1, "r3a.x", "m1", 1).await;
+    publish_acked(&mut c1, "r3a.x", "m2", 2).await;
+
+    // Deliver m1 from node A (nodes[0]).
+    let mut ca = Raw::connect(nodes[0].client_port).await;
+    let (subj, ack_reply, payload) = pull_one(
+        &mut ca,
+        "$JS.API.CONSUMER.MSG.NEXT.r3a.ackc",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("first pull delivered nothing");
+    assert_eq!(subj, "r3a.x");
+    assert_eq!(payload, b"m1");
+    let ack_reply = ack_reply.expect("delivery carries a $JS.ACK reply");
+    assert!(ack_reply.starts_with("$JS.ACK.r3a.ackc."), "{}", ack_reply);
+
+    // Settle it on NODE B (nodes[1]) — a member that never delivered it.
+    let mut cb = Raw::connect(nodes[1].client_port).await;
+    cb.send(&format!("PUB {} 0\r\n\r\n", ack_reply)).await;
+
+    // Outlive ack_wait on node A: without replication, seq 1 is now due
+    // for redelivery there and phase 1 of fulfillment would offer it
+    // before the backlog.
+    tokio::time::sleep(Duration::from_millis(2600)).await;
+
+    let (subj2, _, payload2) = pull_one(
+        &mut ca,
+        "$JS.API.CONSUMER.MSG.NEXT.r3a.ackc",
+        Duration::from_secs(5),
+    )
+    .await
+    .expect("second pull delivered nothing");
+    assert_eq!(subj2, "r3a.x");
+    assert_eq!(
+        String::from_utf8_lossy(&payload2),
+        "m2",
+        "cross-node ack did not replicate: node A redelivered the acked m1"
+    );
+
+    for d in &dirs {
+        std::fs::remove_dir_all(d).ok();
+    }
+}

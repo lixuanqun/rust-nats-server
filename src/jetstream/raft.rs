@@ -88,6 +88,16 @@ pub enum JsRequest {
         stream: String,
         name: String,
     },
+    /// A settled ack (+ACK/+TERM/empty) for one in-flight message (B5).
+    /// Replicated so EVERY member clears the pending entry: a message
+    /// delivered by node A and acked on node B must not be redelivered
+    /// by A when its ack_wait expires. NAK/WPI stay node-local (they
+    /// only affect redelivery timing on the delivering member).
+    ConsumerAck {
+        stream: String,
+        consumer: String,
+        sseq: u64,
+    },
 }
 
 impl std::fmt::Display for JsRequest {
@@ -103,6 +113,13 @@ impl std::fmt::Display for JsRequest {
             }
             JsRequest::DeleteConsumer { stream, name } => {
                 write!(f, "DeleteConsumer({}/{})", stream, name)
+            }
+            JsRequest::ConsumerAck {
+                stream,
+                consumer,
+                sseq,
+            } => {
+                write!(f, "ConsumerAck({}/{}/{})", stream, consumer, sseq)
             }
         }
     }
