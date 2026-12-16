@@ -66,6 +66,14 @@ pub const RC_NOT_AUTHORIZED: u8 = 5;
 
 /// Internal subject prefix reserved by the broker (Go: mqttPrefix).
 pub const MQTT_PREFIX: &str = "$MQTT.";
+/// Internal JetStream stream persisting retained messages (Go parity:
+/// the Go server stores them in a stream of the same name).
+pub const MQTT_RMSG_STREAM: &str = "$MQTT_rmsgs";
+/// Subject pattern of the retained store; one record per retained topic,
+/// keyed `$MQTT.rmsgs.<converted subject>` with max_msgs_per_subject=1.
+pub const MQTT_RMSG_PATTERN: &str = "$MQTT.rmsgs.>";
+/// Prefix of a retained record's subject.
+pub const MQTT_RMSG_PREFIX: &str = "$MQTT.rmsgs.";
 /// Go: mqttMultiLevelSidSuffix — sid of the level-up subscription that
 /// makes "a/#" also match the parent level "a".
 const FWC_SID_SUFFIX: &str = " fwc";
@@ -803,14 +811,88 @@ async fn handle_conn(server: Arc<Server>, stream: TcpStream) -> Result<(), Strin
 }
 
 /// Store/remove a retained message when `retain` is set on a publish.
+///
+/// With JetStream enabled the record goes through the internal
+/// `$MQTT_rmsgs` stream (Go parity): the publish is captured locally AND
+/// interest-routes to peers' copies, and the capture hook keeps the
+/// in-memory map in sync on every node — so retained survives restarts
+/// and propagates across the cluster. Without JS (or if the stream is
+/// missing) the map is the store: in-memory, server-local.
 fn apply_retained(server: &Server, subject: &str, qos: u8, payload: &[u8], retain: bool) {
     if !retain {
+        return;
+    }
+    let js_ready = server
+        .js
+        .as_ref()
+        .map(|js| js.streams.read().unwrap().contains_key(MQTT_RMSG_STREAM))
+        .unwrap_or(false);
+    if js_ready {
+        let rec = serde_json::json!({
+            "q": qos,
+            "p": payload,
+            "del": payload.is_empty(),
+        });
+        if let Ok(body) = serde_json::to_vec(&rec) {
+            server.publish(
+                0,
+                GLOBAL_ACCOUNT,
+                &format!("{}{}", MQTT_RMSG_PREFIX, subject),
+                None,
+                None,
+                &body,
+            );
+        }
         return;
     }
     if payload.is_empty() {
         server.mqtt_remove_retained(subject);
     } else {
         server.mqtt_set_retained(subject.to_string(), qos, payload.to_vec());
+    }
+}
+
+/// Apply one `$MQTT.rmsgs.<subject>` record to the in-memory retained
+/// map. Runs on EVERY node that captures the record (origin via the
+/// publish path, peers via routed capture) and during startup rebuild.
+pub fn apply_retained_record(server: &Server, record_subject: &str, body: &[u8]) {
+    let Some(key) = record_subject.strip_prefix(MQTT_RMSG_PREFIX) else {
+        return;
+    };
+    #[derive(serde::Deserialize)]
+    struct Rec {
+        q: u8,
+        p: Vec<u8>,
+        #[serde(default)]
+        del: bool,
+    }
+    let Ok(rec) = serde_json::from_slice::<Rec>(body) else {
+        return;
+    };
+    if rec.del || rec.p.is_empty() {
+        server.mqtt_remove_retained(key);
+    } else {
+        server.mqtt_set_retained(key.to_string(), rec.q, rec.p);
+    }
+}
+
+/// Startup: rebuild the in-memory retained map from the persisted
+/// `$MQTT_rmsgs` stream (max_msgs_per_subject=1 keeps only the newest
+/// record per topic, so a sequential replay yields the live set).
+pub fn rebuild_retained_from_stream(server: &Server) {
+    let Some(js) = &server.js else { return };
+    let stream = js.streams.read().unwrap().get(MQTT_RMSG_STREAM).cloned();
+    let Some(stream) = stream else { return };
+    let mut store = stream.store.lock().unwrap();
+    let (first, last) = (store.first_seq(), store.last_seq());
+    let mut count = 0u64;
+    for seq in first..=last {
+        let Some(m) = store.get(seq) else { continue };
+        apply_retained_record(server, &m.subject, &m.body);
+        count += 1;
+    }
+    if count > 0 {
+        tracing::info!(records = count, "MQTT retained messages restored");
     }
 }
 

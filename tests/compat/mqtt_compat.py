@@ -242,15 +242,20 @@ async def run_checks(flavor: str, nats_port: int, mqtt_port: int):
 # ---------------------------------------------------------------------------
 
 
-def start_rust(binary: str, nats_port: int, mqtt_port: int):
+def start_rust(binary: str, nats_port: int, mqtt_port: int, js_dir: str = None):
+    cmd = [
+        binary,
+        "--port",
+        str(nats_port),
+        "--mqtt-listen",
+        str(mqtt_port),
+    ]
+    if js_dir:
+        # JetStream on: retained messages persist in the internal
+        # $MQTT_rmsgs stream (Go-parity path).
+        cmd += ["-J", "--store-dir", js_dir]
     proc = subprocess.Popen(
-        [
-            binary,
-            "--port",
-            str(nats_port),
-            "--mqtt-listen",
-            str(mqtt_port),
-        ],
+        cmd,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
@@ -299,6 +304,12 @@ async def main():
     rust_proc = start_rust(args.rust, 14360, 14361)
     flavors.append(("rust", 14360, 14361, rust_proc))
 
+    # Rust with JetStream: retained messages go through the persistent
+    # $MQTT_rmsgs stream (the same machinery Go uses).
+    rustjs_tmp = tempfile.mkdtemp(prefix="rust-mqtt-js-")
+    rustjs_proc = start_rust(args.rust, 14364, 14365, js_dir=rustjs_tmp)
+    flavors.append(("rust-js", 14364, 14365, rustjs_proc))
+
     gotmp = tempfile.mkdtemp(prefix="go-mqtt-")
     go_proc = start_go(args.go, 14362, 14363, gotmp)
     flavors.append(("go", 14362, 14363, go_proc))
@@ -320,7 +331,7 @@ async def main():
             print(f"  [{f}] {n}")
         sys.exit(1)
     print(f"MQTT compatibility: {total}/{total} checks passed "
-          f"(rust + real Go nats-server)")
+          f"(rust, rust+JetStream, and the real Go nats-server)")
 
 
 if __name__ == "__main__":

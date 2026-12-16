@@ -268,6 +268,14 @@ impl Server {
                     server.add_stream_interest(subj);
                 }
             }
+            drop(streams);
+            // MQTT retained persistence (Go parity): provision the internal
+            // $MQTT_rmsgs stream and rebuild the in-memory retained map
+            // from it (latest record per subject wins).
+            if server.opts.mqtt_listen.is_some() {
+                js.ensure_mqtt_stream(&server);
+                crate::mqtt::rebuild_retained_from_stream(&server);
+            }
         }
         server
     }

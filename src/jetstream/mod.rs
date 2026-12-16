@@ -445,6 +445,43 @@ impl JetStream {
         }
     }
 
+    /// Ensure the internal `$MQTT_rmsgs` stream exists (MQTT retained
+    /// message persistence, Go parity: retained messages live in a
+    /// JetStream stream with one message per subject). Registered like
+    /// any stream, so cluster metadata sync replicates it to peers and
+    /// routed retained publishes are captured on every node.
+    pub fn ensure_mqtt_stream(&self, server: &Server) {
+        use crate::mqtt::{MQTT_RMSG_PATTERN, MQTT_RMSG_STREAM};
+        if self.streams.read().unwrap().contains_key(MQTT_RMSG_STREAM) {
+            return;
+        }
+        let cfg = serde_json::json!({
+            "name": MQTT_RMSG_STREAM,
+            "subjects": [MQTT_RMSG_PATTERN],
+            "max_msgs_per_subject": 1,
+            "storage": "file",
+        });
+        match Stream::create(MQTT_RMSG_STREAM, cfg, &self.store_dir) {
+            Ok(s) => {
+                let (created_ns, config) = (s.created_ns, s.config.clone());
+                self.register_stream(s, Some(server));
+                self.broadcast_ctl(
+                    server,
+                    serde_json::json!({
+                        "op": "stream.create",
+                        "config": config,
+                        "created_ns": created_ns,
+                        "raft_members": [],
+                    }),
+                );
+                tracing::info!("MQTT retained store {} ready", MQTT_RMSG_STREAM);
+            }
+            Err(e) => {
+                tracing::error!(error = %e.description, "cannot create {} stream", MQTT_RMSG_STREAM)
+            }
+        }
+    }
+
     fn server_arc(&self) -> Option<Arc<Server>> {
         self.server_w.read().unwrap().as_ref()?.upgrade()
     }
@@ -975,7 +1012,13 @@ impl JetStream {
         let streams = self.streams.read().unwrap();
         let mut storage = 0u64;
         let mut consumers = 0usize;
-        for s in streams.values() {
+        // System streams ($MQTT_rmsgs) don't count toward user quotas.
+        let visible: Vec<&Arc<Stream>> = streams
+            .iter()
+            .filter(|(name, _)| !name.starts_with('$'))
+            .map(|(_, s)| s)
+            .collect();
+        for s in &visible {
             storage += s.store.lock().unwrap().bytes();
             consumers += s.consumers.read().unwrap().len();
         }
@@ -983,7 +1026,7 @@ impl JetStream {
             "type": "io.nats.jetstream.api.v1.account_info_response",
             "memory": 0,
             "storage": storage,
-            "streams": streams.len(),
+            "streams": visible.len(),
             "consumers": consumers,
             "limits": { "max_memory": -1, "max_storage": -1 },
             "reserved_memory": 0,
@@ -998,6 +1041,16 @@ impl JetStream {
             Some(op) => op,
             None => return JsError::not_found(10000, "malformed stream API subject").json(),
         };
+        // Internal system streams ($MQTT_rmsgs — MQTT retained storage,
+        // Go parity) are invisible to the client API: creates reject the
+        // '$' prefix, everything else answers "stream not found".
+        if t.get(1).map(|n| n.starts_with('$')).unwrap_or(false) {
+            return if op == "CREATE" {
+                JsError::bad_request(10027, "invalid stream name").json()
+            } else {
+                JsError::not_found(10059, "stream not found").json()
+            };
+        }
         match op {
             "CREATE" => {
                 let Some(name) = t.get(1).copied() else {
@@ -1224,12 +1277,10 @@ impl JetStream {
                     .and_then(|v| v.get("subject").and_then(|s| s.as_str()).map(String::from));
                 let mut names: Vec<&String> = streams
                     .iter()
-                    .filter(|(name, s)| match &filter {
+                    .filter(|(name, _)| !name.starts_with('$')) // system streams are invisible
+                    .filter(|(_, s)| match &filter {
                         Some(subj) => s.subjects.iter().any(|pat| subjects_overlap(pat, subj)),
-                        None => {
-                            let _ = name;
-                            true
-                        }
+                        None => true,
                     })
                     .map(|(name, _)| name)
                     .collect();
@@ -1245,8 +1296,11 @@ impl JetStream {
             "LIST" => {
                 let streams = self.streams.read().unwrap();
                 let infos: Vec<serde_json::Value> = streams
-                    .values()
-                    .map(|s| s.info_json("io.nats.jetstream.api.v1.stream_info_response", None))
+                    .iter()
+                    .filter(|(name, _)| !name.starts_with('$')) // system streams are invisible
+                    .map(|(_, s)| {
+                        s.info_json("io.nats.jetstream.api.v1.stream_info_response", None)
+                    })
                     .collect();
                 serde_json::json!({
                     "type": "io.nats.jetstream.api.v1.stream_list_response",
@@ -1782,6 +1836,12 @@ impl JetStream {
                     }
                     // Duplicates are not re-stored, so consumers see nothing.
                     if !duplicate {
+                        // MQTT retained store: the capture keeps the
+                        // in-memory retained map in sync on EVERY node
+                        // that stores a copy (origin and routed peers).
+                        if stream.name == crate::mqtt::MQTT_RMSG_STREAM {
+                            crate::mqtt::apply_retained_record(server, subject, payload);
+                        }
                         let consumers: Vec<Arc<Consumer>> =
                             stream.consumers.read().unwrap().values().cloned().collect();
                         for c in consumers {

@@ -3,6 +3,7 @@
 //! '#' level-up), retained messages, wills, takeover, keepalive, and
 //! MQTT<->NATS cross-protocol delivery through the shared subject space.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,6 +14,7 @@ use rust_nats_server::mqtt::{
     RC_ID_REJECTED, RC_NOT_AUTHORIZED,
 };
 use rust_nats_server::opts::UserCred;
+use rust_nats_server::route::{accept_routes, dial_loop, normalize_url};
 use rust_nats_server::server::Server;
 use rust_nats_server::Options;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -356,6 +358,41 @@ impl Raw {
                 let mut crlf = [0u8; 2];
                 self.r.read_exact(&mut crlf).await.unwrap();
                 return (subject.to_string(), payload);
+            }
+        }
+    }
+
+    /// Request/reply against the JS API; returns the parsed JSON reply.
+    async fn request(&mut self, subject: &str, payload: &[u8]) -> serde_json::Value {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let inbox = format!("_INBOX.mq.{}", n);
+        self.send(&format!("SUB {} rq{}\r\n", inbox, n)).await;
+        let head = format!("PUB {} {} {}\r\n", subject, inbox, payload.len());
+        self.w.write_all(head.as_bytes()).await.unwrap();
+        self.w.write_all(payload).await.unwrap();
+        self.w.write_all(b"\r\n").await.unwrap();
+        self.w.flush().await.unwrap();
+        loop {
+            let mut line = String::new();
+            tokio::time::timeout(Duration::from_secs(10), self.r.read_line(&mut line))
+                .await
+                .expect("request timed out")
+                .unwrap();
+            if line.is_empty() {
+                panic!("nats connection closed during request");
+            }
+            if let Some(rest) = line.strip_prefix("MSG ") {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                let len = parts.last().unwrap();
+                let n: usize = len.parse().unwrap();
+                let mut body = vec![0u8; n];
+                self.r.read_exact(&mut body).await.unwrap();
+                let mut crlf = [0u8; 2];
+                self.r.read_exact(&mut crlf).await.unwrap();
+                return serde_json::from_slice(&body).unwrap_or(serde_json::Value::String(
+                    String::from_utf8_lossy(&body).into_owned(),
+                ));
             }
         }
     }
@@ -837,4 +874,218 @@ async fn qos2_subscription_downgraded_to_qos1() {
     let m = sub.expect_publish().await;
     assert_eq!(m.qos, 1);
     assert!(m.pid > 0);
+}
+
+// ---------------------------------------------------------------------------
+// B6: retained persistence via JetStream ($MQTT_rmsgs, Go parity)
+// ---------------------------------------------------------------------------
+
+fn mqtt_tmpdir(tag: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "rns-mqttjs-{}-{}-{}",
+        tag,
+        std::process::id(),
+        nanos
+    ))
+}
+
+struct JsMqttNode {
+    server: Arc<Server>,
+    nats_port: u16,
+    mqtt_port: u16,
+}
+
+/// JS + MQTT node with a pre-bound cluster listener (route mesh wiring).
+async fn spawn_js_mqtt_node(
+    cluster_listener: TcpListener,
+    routes: Vec<String>,
+    dir: PathBuf,
+) -> JsMqttNode {
+    let cl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let nats_port = cl.local_addr().unwrap().port();
+    let ml = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mqtt_port = ml.local_addr().unwrap().port();
+    let cport = cluster_listener.local_addr().unwrap().port();
+    let opts = Options {
+        jetstream: true,
+        store_dir: dir.to_string_lossy().to_string(),
+        mqtt_listen: Some(mqtt_port),
+        cluster_port: Some(cport),
+        cluster_name: "mqtt-js-cluster".to_string(),
+        routes,
+        ..Default::default()
+    };
+    let server = Server::new(opts); // provisions $MQTT_rmsgs + rebuild
+    let s = Arc::clone(&server);
+    tokio::spawn(async move {
+        let _ = s.serve(cl).await;
+    });
+    let s = Arc::clone(&server);
+    tokio::spawn(async move {
+        rust_nats_server::mqtt::accept_mqtt(s, ml).await;
+    });
+    let s = Arc::clone(&server);
+    tokio::spawn(async move {
+        let _ = accept_routes(s, cluster_listener).await;
+    });
+    for url in &server.opts.routes {
+        let addr = normalize_url(url).unwrap();
+        let s = Arc::clone(&server);
+        tokio::spawn(async move {
+            dial_loop(s, addr).await;
+        });
+    }
+    JsMqttNode {
+        server,
+        nats_port,
+        mqtt_port,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retained_persists_via_jetstream_and_propagates() {
+    let la = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let lb = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let aa = format!("127.0.0.1:{}", la.local_addr().unwrap().port());
+    let ba = format!("127.0.0.1:{}", lb.local_addr().unwrap().port());
+    let dira = mqtt_tmpdir("a");
+    let dirb = mqtt_tmpdir("b");
+    let a = spawn_js_mqtt_node(la, vec![ba], dira.clone()).await;
+    let b = spawn_js_mqtt_node(lb, vec![aa], dirb.clone()).await;
+    for _ in 0..200 {
+        if a.server.num_routes() == 1 && b.server.num_routes() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        a.server.num_routes() == 1 && b.server.num_routes() == 1,
+        "mesh not formed"
+    );
+    // Let the cluster metadata sync settle ($MQTT_rmsgs + interests).
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    // The internal stream is invisible to the client API (Go parity).
+    let mut nb = Raw::connect(b.nats_port).await;
+    let v = nb.request("$JS.API.STREAM.NAMES", b"").await;
+    let names: Vec<String> = v["streams"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|n| n.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert!(
+        !names.iter().any(|n| n.starts_with('$')),
+        "leaked: {:?}",
+        names
+    );
+    let v = nb.request("$JS.API.STREAM.CREATE.$MQTT_evil", b"{}").await;
+    assert_eq!(v["error"]["err_code"].as_u64(), Some(10027), "{:?}", v);
+    let v = nb.request("$JS.API.STREAM.INFO.$MQTT_rmsgs", b"").await;
+    assert_eq!(v["error"]["err_code"].as_u64(), Some(10059), "{:?}", v);
+
+    // Retained publish on node A ...
+    let mut pa = MqttC::connect(a.mqtt_port, "reta").await;
+    pa.send(&publish_pkt("js/retained", b"JP", 0, true, 0))
+        .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    // ... is served by node B's own retained map (routed capture sync).
+    let mut sb = MqttC::connect(b.mqtt_port, "retb").await;
+    let codes = sb.subscribe(1, &[("js/retained", 1)]).await;
+    assert_eq!(codes, vec![1]);
+    let m = sb.expect_publish().await;
+    assert_eq!(m.topic, "js/retained");
+    assert_eq!(m.payload, b"JP");
+    assert!(m.retain);
+
+    // The record actually lives in A's stream store.
+    {
+        let js = a.server.js.as_ref().unwrap();
+        let s = js
+            .streams
+            .read()
+            .unwrap()
+            .get("$MQTT_rmsgs")
+            .cloned()
+            .unwrap();
+        let st = s.store.lock().unwrap();
+        assert_eq!(st.last_seq(), 1, "retained record not stored");
+    }
+
+    // Deletion propagates too (tombstone record).
+    pa.send(&publish_pkt("js/retained", b"", 0, true, 0)).await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let mut sb2 = MqttC::connect(b.mqtt_port, "retb2").await;
+    sb2.subscribe(2, &[("js/retained", 0)]).await;
+    assert!(sb2.try_next_pkt(Duration::from_millis(500)).await.is_none());
+
+    std::fs::remove_dir_all(&dira).ok();
+    std::fs::remove_dir_all(&dirb).ok();
+}
+
+fn free_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+/// Real-process restart: retained messages must survive a kill because
+/// they live in the $MQTT_rmsgs stream, and tombstones must survive too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retained_survives_process_restart() {
+    use std::process::{Command, Stdio};
+    let dir = mqtt_tmpdir("restart");
+    let nats_port = free_port();
+    let mqtt_port = free_port();
+    let spawn = || -> std::process::Child {
+        let log = std::fs::File::create(dir.join("server.log")).unwrap();
+        let err = log.try_clone().unwrap();
+        Command::new(env!("CARGO_BIN_EXE_rust-nats-server"))
+            .arg("--port")
+            .arg(nats_port.to_string())
+            .arg("--mqtt-listen")
+            .arg(mqtt_port.to_string())
+            .arg("-J")
+            .arg("--store-dir")
+            .arg(dir.to_str().unwrap())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(err))
+            .spawn()
+            .expect("spawn server")
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut p = spawn();
+    let mut c = MqttC::connect(mqtt_port, "rs1").await;
+    c.send(&publish_pkt("p/ersist", b"R", 0, true, 0)).await;
+    c.send(&publish_pkt("p/gone", b"G", 0, true, 0)).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // Delete one of them before the crash.
+    c.send(&publish_pkt("p/gone", b"", 0, true, 0)).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let _ = c; // dropped: abrupt close (no will involved)
+    p.kill().unwrap();
+    p.wait().unwrap();
+
+    // Restart on the same store dir: retained state is rebuilt from the
+    // $MQTT_rmsgs stream during Server::new.
+    let mut p2 = spawn();
+    let mut s = MqttC::connect(mqtt_port, "rs2").await;
+    s.subscribe(1, &[("p/ersist", 0), ("p/gone", 0)]).await;
+    let m = s.expect_publish().await;
+    assert_eq!(m.topic, "p/ersist");
+    assert_eq!(m.payload, b"R");
+    assert!(m.retain);
+    // The tombstoned one must stay gone.
+    assert!(s.try_next_pkt(Duration::from_millis(500)).await.is_none());
+
+    p2.kill().unwrap();
+    p2.wait().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
 }

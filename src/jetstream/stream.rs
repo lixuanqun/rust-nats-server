@@ -152,11 +152,17 @@ impl Stream {
         is_new: bool,
     ) -> Result<(serde_json::Value, u64), JsError> {
         // No dots allowed: stream names appear as single tokens in $JS.API
-        // subjects.
-        if !name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            || name.is_empty()
+        // No dots: stream names appear as single tokens in $JS.API
+        // subjects. Internal system streams ($MQTT_rmsgs — MQTT retained
+        // messages, Go parity) are server-created; the client API rejects
+        // '$'-prefixed names at the door (stream_api), so allowing the
+        // prefix here only lets create_synced/load round-trip them.
+        let system = name.starts_with("$MQTT_");
+        if !system
+            && (!name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                || name.is_empty())
         {
             return Err(JsError::bad_request(10027, "invalid stream name"));
         }

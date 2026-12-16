@@ -91,7 +91,7 @@ with environment — treat these as a baseline, not a verdict.
 | JetStream: durable raft log + crash/restart recovery (CRC journal, fsynced votes, idempotent apply, process-kill tested) | ✅ |
 | JetStream: replicated consumers for R>1 streams (create/delete via raft, visible + pullable on every member, survives restarts) | ✅ |
 | JetStream: replicated consumer acks for R>1 (settled acks clear in-flight state cluster-wide — ack on any member, no redelivery from any member) | ✅ |
-| MQTT 3.1.1 adapter (`--mqtt-listen`, QoS 0/1/2, retained, wills, takeover, `+`/`#` level-up; paho-verified identical to Go) | ✅ |
+| MQTT 3.1.1 adapter (`--mqtt-listen`, QoS 0/1/2, retained — JS-persisted in `$MQTT_rmsgs` with `-J`, wills, takeover, `+`/`#` level-up; paho-verified identical to Go) | ✅ |
 
 ## Quickstart
 
@@ -631,16 +631,24 @@ DISCONNECT and on takeover), same-client-id session takeover, and
 keepalive enforcement (1.5×, [MQTT-3.1.2-22]).
 
 Verified with **paho-mqtt** running the identical check battery against
-this server and the real Go nats-server (CI `go-compat` job,
+this server (plain and with `-J`) and the real Go nats-server (CI
+`go-compat` job,
 [`tests/compat/mqtt_compat.py`](tests/compat/mqtt_compat.py)): pub/sub,
 wildcard level-up, both cross-protocol directions incl. escape
-round-trips, retained, wills, takeover — 18/18 identical.
+round-trips, retained, wills, takeover — 27/27 identical.
 
-Current v0 limits (Go persists these in JetStream streams): retained
-messages and sessions are **in-memory, server-local** — no JS-backed
-persistence, no persistent sessions (clean_session semantics only, session
-present always 0), no outbound QoS 2, no shared subscriptions, MQTT 5 is
-rejected with CONNACK code 1.
+With JetStream enabled (`-J`), **retained messages persist** in the
+internal `$MQTT_rmsgs` stream (Go parity — one record per topic via
+`max_msgs_per_subject: 1`, tombstones for deletions): they survive
+restarts (rebuilt at startup) and propagate across a cluster through
+the normal capture routing. The stream is invisible to the client API
+(`STREAM.LIST`/`NAMES`/`INFO` answer as for any unknown `$`-stream) and
+MQTT clients cannot subscribe or publish into `$MQTT.` topics.
+
+Current v0 limits: sessions are in-memory (clean_session semantics only,
+session present always 0 — Go persists sessions in JetStream); without
+`-J` retained messages are in-memory, server-local; no outbound QoS 2,
+no shared subscriptions, MQTT 5 is rejected with CONNACK code 1.
 
 ## Development
 
@@ -688,9 +696,8 @@ Design notes:
 
 1. **Phase 2**: NKey/JWT accounts, route TLS, route pooling.
 2. **Phase 3**: JetStream (WAL-based storage + Raft replicas via `openraft`), KV, object store.
-3. **Later**: replicated consumer ack state for R>1 streams, MQTT
-   session / retained persistence via JetStream, leafnode compression,
-   multi-account gateways.
+3. **Later**: MQTT session persistence (clean_session=0), leafnode
+   compression, multi-account gateways.
 
 ## License
 
