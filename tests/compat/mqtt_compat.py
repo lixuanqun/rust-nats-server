@@ -16,6 +16,9 @@ the Rust adapter must behave identically to the Go implementation:
      clean DISCONNECT
   7. Session takeover: a second CONNECT with the same client-id closes
      the first connection
+  8. Persistent session (JetStream flavors only): clean_session=0 keeps
+     the subscription set — reconnect reports session_present and
+     messages flow without re-subscribing
 
 The Go server requires JetStream + an explicit server_name for MQTT
 (errMQTTStandaloneNeedsJetStream); the script configures both.
@@ -88,7 +91,7 @@ def connect_loop(c, port):
 # ---------------------------------------------------------------------------
 
 
-async def run_checks(flavor: str, nats_port: int, mqtt_port: int):
+async def run_checks(flavor: str, nats_port: int, mqtt_port: int, js: bool):
     # --- 1. QoS 0/1 pub/sub ------------------------------------------------
     got = []
     sub = new_client(f"{flavor}-s1")
@@ -236,6 +239,51 @@ async def run_checks(flavor: str, nats_port: int, mqtt_port: int):
     c1.loop_stop()
     c2.loop_stop()
 
+    # --- 8. Persistent session (needs JetStream on both servers) -------------
+    if not js:
+        print(f"skip [{flavor}] persistent session (no JetStream)")
+        return
+
+    def sess_client():
+        c = mqtt.Client(
+            mqtt.CallbackAPIVersion.VERSION2,
+            client_id=f"{flavor}-sess",
+            protocol=mqtt.MQTTv311,
+            clean_session=False,
+        )
+        c.keepalive = 30
+        return c
+
+    sp1 = []
+    sc = sess_client()
+    # VERSION2 on_connect takes 5 args for MQTTv311 (properties last).
+    sc.on_connect = lambda *a: sp1.append(a[2].session_present)
+    connect_loop(sc, mqtt_port)
+    sc.subscribe("sess/ion", qos=1)
+    time.sleep(0.3)
+    sc.disconnect()  # clean close: the session must be kept
+    sc.loop_stop()
+    time.sleep(0.5)
+
+    got = []
+    sp2 = []
+    sc2 = sess_client()
+    sc2.on_connect = lambda *a: sp2.append(a[2].session_present)
+    sc2.on_message = lambda c, u, m: got.append(m)
+    connect_loop(sc2, mqtt_port)
+    time.sleep(0.3)
+    pub = new_client(f"{flavor}-p8")
+    connect_loop(pub, mqtt_port)
+    pub.publish("sess/ion", b"persisted", qos=0)
+    ok = wait_msgs(got, 1, 5.0)
+    check(
+        flavor,
+        "persistent session (session_present + restored sub)",
+        ok and got[0].payload == b"persisted" and sp2 == [True],
+    )
+    sc2.loop_stop()
+    pub.loop_stop()
+
 
 # ---------------------------------------------------------------------------
 # Server orchestration
@@ -302,24 +350,24 @@ async def main():
     flavors = []
 
     rust_proc = start_rust(args.rust, 14360, 14361)
-    flavors.append(("rust", 14360, 14361, rust_proc))
+    flavors.append(("rust", 14360, 14361, False, rust_proc))
 
     # Rust with JetStream: retained messages go through the persistent
-    # $MQTT_rmsgs stream (the same machinery Go uses).
+    # $MQTT_rmsgs stream and sessions persist (the same machinery Go uses).
     rustjs_tmp = tempfile.mkdtemp(prefix="rust-mqtt-js-")
     rustjs_proc = start_rust(args.rust, 14364, 14365, js_dir=rustjs_tmp)
-    flavors.append(("rust-js", 14364, 14365, rustjs_proc))
+    flavors.append(("rust-js", 14364, 14365, True, rustjs_proc))
 
     gotmp = tempfile.mkdtemp(prefix="go-mqtt-")
     go_proc = start_go(args.go, 14362, 14363, gotmp)
-    flavors.append(("go", 14362, 14363, go_proc))
+    flavors.append(("go", 14362, 14363, True, go_proc))
 
     try:
-        for name, nats_port, mqtt_port, _ in flavors:
+        for name, nats_port, mqtt_port, js, _ in flavors:
             print(f"--- checks against {name} server ---")
-            await run_checks(name, nats_port, mqtt_port)
+            await run_checks(name, nats_port, mqtt_port, js)
     finally:
-        for _, _, _, proc in flavors:
+        for _, _, _, _, proc in flavors:
             proc.kill()
 
     failed = [r for r in RESULTS if not r[2]]

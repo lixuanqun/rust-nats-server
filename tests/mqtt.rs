@@ -62,6 +62,8 @@ struct ConnOpts<'a> {
     name: &'a [u8],
     level: u8,
     keepalive: u16,
+    /// clean_session flag (true = discard any stored session).
+    clean: bool,
 }
 
 impl<'a> Default for ConnOpts<'a> {
@@ -74,12 +76,13 @@ impl<'a> Default for ConnOpts<'a> {
             name: b"MQTT",
             level: 4,
             keepalive: 30,
+            clean: true,
         }
     }
 }
 
 fn connect_pkt(o: &ConnOpts) -> Vec<u8> {
-    let mut flags = 0x02u8; // clean session
+    let mut flags = if o.clean { 0x02u8 } else { 0 };
     if let Some((_, _, retain, qos)) = o.will {
         flags |= 0x04 | ((qos & 3) << 3);
         if retain {
@@ -212,6 +215,13 @@ impl MqttC {
 
     /// Full control over the CONNECT; returns the CONNACK return code.
     async fn connect_opts(port: u16, o: ConnOpts<'_>) -> (Self, u8) {
+        let (c, rc, _sp) = Self::connect_full(port, o).await;
+        (c, rc)
+    }
+
+    /// Like `connect_opts` but also surfaces the session-present flag
+    /// (persistent-session tests).
+    async fn connect_full(port: u16, o: ConnOpts<'_>) -> (Self, u8, bool) {
         let (r, mut w) = dial(port).await.into_split();
         w.write_all(&connect_pkt(&o)).await.unwrap();
         w.flush().await.unwrap();
@@ -222,11 +232,8 @@ impl MqttC {
         };
         let pkt = c.next_pkt(Duration::from_secs(5)).await.expect("CONNACK");
         assert_eq!(pkt.ptype, PKT_CONNACK, "expected CONNACK first");
-        let rc = pkt.body[1];
-        if rc == RC_ACCEPTED {
-            // Successful CONNECT registered the session.
-        }
-        (c, rc)
+        let sp = pkt.body[0] & 0x01 == 1;
+        (c, pkt.body[1], sp)
     }
 
     async fn send(&mut self, data: &[u8]) {
@@ -1084,6 +1091,116 @@ async fn retained_survives_process_restart() {
     assert!(m.retain);
     // The tombstoned one must stay gone.
     assert!(s.try_next_pkt(Duration::from_millis(500)).await.is_none());
+
+    p2.kill().unwrap();
+    p2.wait().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// B7: persistent sessions (clean_session=0) survive a restart: the
+/// subscription set is restored (session_present=1) and messages flow
+/// without re-subscribing; a clean_session=1 connect discards the record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistent_session_survives_restart() {
+    use std::process::{Command, Stdio};
+    let dir = mqtt_tmpdir("sess");
+    let nats_port = free_port();
+    let mqtt_port = free_port();
+    let spawn = || -> std::process::Child {
+        let log = std::fs::File::create(dir.join("server.log")).unwrap();
+        let err = log.try_clone().unwrap();
+        Command::new(env!("CARGO_BIN_EXE_rust-nats-server"))
+            .arg("--port")
+            .arg(nats_port.to_string())
+            .arg("--mqtt-listen")
+            .arg(mqtt_port.to_string())
+            .arg("-J")
+            .arg("--store-dir")
+            .arg(dir.to_str().unwrap())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(err))
+            .spawn()
+            .expect("spawn server")
+    };
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Session established, subscription added, clean DISCONNECT.
+    let mut p1 = spawn();
+    {
+        let (mut c, rc, sp) = MqttC::connect_full(
+            mqtt_port,
+            ConnOpts {
+                cid: "pers",
+                clean: false,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert_eq!(rc, RC_ACCEPTED);
+        assert!(!sp, "first connect must report session_present=0");
+        let codes = c.subscribe(1, &[("sess/ion", 1)]).await;
+        assert_eq!(codes, vec![1]);
+        c.send(&frame(PKT_DISCONNECT << 4, &[])).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    p1.kill().unwrap();
+    p1.wait().unwrap();
+
+    // Restart: the session (and its subscription) must come back.
+    let mut p2 = spawn();
+    let (mut c2, rc, sp) = MqttC::connect_full(
+        mqtt_port,
+        ConnOpts {
+            cid: "pers",
+            clean: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(rc, RC_ACCEPTED);
+    assert!(sp, "session_present must be 1 after restart");
+
+    // The restored subscription receives without a new SUBSCRIBE.
+    let mut pubr = MqttC::connect(mqtt_port, "pub-sess").await;
+    pubr.send(&publish_pkt("sess/ion", b"restored", 1, false, 9))
+        .await;
+    let pkt = pubr.next_pkt(Duration::from_secs(5)).await.unwrap();
+    assert_eq!(pkt.ptype, PKT_PUBACK);
+    let m = c2.expect_publish().await;
+    assert_eq!(m.topic, "sess/ion");
+    assert_eq!(m.payload, b"restored");
+    assert_eq!(m.qos, 1);
+    drop(c2);
+
+    // clean_session=1 discards the stored session [MQTT-3.1.2-4].
+    let (mut c3, rc, sp) = MqttC::connect_full(
+        mqtt_port,
+        ConnOpts {
+            cid: "pers",
+            clean: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(rc, RC_ACCEPTED);
+    assert!(!sp, "clean connect must report session_present=0");
+    pubr.send(&publish_pkt("sess/ion", b"nope", 0, false, 0))
+        .await;
+    assert!(c3.try_next_pkt(Duration::from_millis(400)).await.is_none());
+
+    // And the discard is durable: a later persistent connect finds nothing.
+    drop(c3);
+    let (_c4, rc, sp) = MqttC::connect_full(
+        mqtt_port,
+        ConnOpts {
+            cid: "pers",
+            clean: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(rc, RC_ACCEPTED);
+    assert!(!sp, "discarded session must not come back");
 
     p2.kill().unwrap();
     p2.wait().unwrap();

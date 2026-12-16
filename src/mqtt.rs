@@ -350,6 +350,9 @@ struct Will {
 struct ConnectInfo {
     client_id: String,
     keepalive: u16,
+    /// clean_session flag: false = persistent session (subscriptions are
+    /// saved and restored across reconnects, session_present in CONNACK).
+    clean_session: bool,
     will: Option<Will>,
     username: Option<String>,
     password: Option<Vec<u8>>,
@@ -403,6 +406,7 @@ fn parse_connect(body: &[u8]) -> Result<ConnectInfo, Option<u8>> {
     Ok(ConnectInfo {
         client_id,
         keepalive,
+        clean_session: flags & 0x02 != 0,
         will,
         username,
         password,
@@ -461,6 +465,14 @@ pub struct MqttSession {
     /// sid -> (converted subject, granted QoS), for sublist cleanup and
     /// QoS-aware fanout.
     subs: RwLock<HashMap<String, (String, u8)>>,
+    /// clean_session=0: the session (its filter set) is saved to disk and
+    /// restored on reconnect (Go persists sessions via JetStream; here a
+    /// per-client JSON file under the store dir — documented v1 scope:
+    /// subscriptions only, no in-flight QoS redelivery across restarts).
+    pub persistent: bool,
+    /// Original MQTT filters with requested QoS, in subscribe order —
+    /// the persisted form of a session.
+    filters: RwLock<Vec<(String, u8)>>,
 }
 
 impl MqttSession {
@@ -508,6 +520,78 @@ impl MqttSession {
             .map(|(k, (s, _))| (k.clone(), s.clone()))
             .collect()
     }
+    /// Record the original filter for persistent-session storage
+    /// (re-subscribe replaces the requested QoS).
+    fn record_filter(&self, filter: &str, qos: u8) {
+        let mut fs = self.filters.write().unwrap();
+        if let Some(slot) = fs.iter_mut().find(|(f, _)| f == filter) {
+            slot.1 = qos;
+        } else {
+            fs.push((filter.to_string(), qos));
+        }
+    }
+    fn forget_filter(&self, filter: &str) {
+        self.filters.write().unwrap().retain(|(f, _)| f != filter);
+    }
+    pub fn filter_snapshot(&self) -> Vec<(String, u8)> {
+        self.filters.read().unwrap().clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent sessions (clean_session=0): <store_dir>/mqtt-sessions/<hash>.json
+// ---------------------------------------------------------------------------
+
+/// Session storage directory — only when JetStream is enabled (Go parity:
+/// Go's MQTT requires JetStream for session/retained persistence).
+fn session_dir(server: &Server) -> Option<std::path::PathBuf> {
+    server.js.as_ref()?;
+    Some(std::path::Path::new(&server.opts.store_dir).join("mqtt-sessions"))
+}
+
+/// File name = first 16 bytes of sha256(client_id), hex — client ids may
+/// contain path-hostile characters; the record itself stores the id for
+/// verification.
+fn session_file(dir: &std::path::Path, client_id: &str) -> std::path::PathBuf {
+    let digest = ring::digest::digest(&ring::digest::SHA256, client_id.as_bytes());
+    let hex: String = digest.as_ref()[..16]
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect();
+    dir.join(format!("{}.json", hex))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SessionRecord {
+    client_id: String,
+    /// Original MQTT filters with requested QoS.
+    subs: Vec<(String, u8)>,
+}
+
+fn load_session(dir: &std::path::Path, client_id: &str) -> Option<Vec<(String, u8)>> {
+    let raw = std::fs::read(session_file(dir, client_id)).ok()?;
+    let rec: SessionRecord = serde_json::from_slice(&raw).ok()?;
+    if rec.client_id != client_id {
+        return None; // hash collision guard (paranoid)
+    }
+    Some(rec.subs)
+}
+
+fn save_session(dir: &std::path::Path, client_id: &str, subs: &[(String, u8)]) {
+    if std::fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let rec = SessionRecord {
+        client_id: client_id.to_string(),
+        subs: subs.to_vec(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&rec) {
+        let _ = std::fs::write(session_file(dir, client_id), bytes);
+    }
+}
+
+fn delete_session(dir: &std::path::Path, client_id: &str) {
+    let _ = std::fs::remove_file(session_file(dir, client_id));
 }
 
 /// Register a SUBSCRIBE filter for the session: main subject plus the
@@ -685,6 +769,27 @@ async fn handle_conn(server: Arc<Server>, stream: TcpStream) -> Result<(), Strin
     }
 
     let id = server.next_mqtt_id();
+    let persistent = !info.clean_session;
+    // Persistent-session bookkeeping (Go parity: sessions live in JS; here
+    // a JSON file per client under the store dir, enabled with -J). A
+    // session exists from the moment a clean_session=0 CONNECT is
+    // accepted, so session_present follows the record's existence.
+    let sess_dir = if persistent {
+        session_dir(&server)
+    } else {
+        None
+    };
+    let saved = sess_dir
+        .as_ref()
+        .and_then(|dir| load_session(dir, &info.client_id));
+    let session_present = saved.is_some();
+    let saved_subs = saved.unwrap_or_default();
+    if !persistent {
+        // clean_session=1 discards any stored session [MQTT-3.1.2-4].
+        if let Some(dir) = session_dir(&server) {
+            delete_session(&dir, &info.client_id);
+        }
+    }
     let sess = Arc::new(MqttSession {
         id,
         client_id: info.client_id.clone(),
@@ -693,6 +798,8 @@ async fn handle_conn(server: Arc<Server>, stream: TcpStream) -> Result<(), Strin
         taken_over: AtomicBool::new(false),
         next_pid: AtomicU16::new(1),
         subs: RwLock::new(HashMap::new()),
+        persistent,
+        filters: RwLock::new(saved_subs.clone()),
     });
     // Register BEFORE the CONNACK so the session (and its takeover of any
     // previous same-id connection) is fully visible once the client
@@ -700,7 +807,18 @@ async fn handle_conn(server: Arc<Server>, stream: TcpStream) -> Result<(), Strin
     if let Some(old) = server.register_mqtt_session(sess.clone()) {
         old.shutdown_session();
     }
-    send(connack(false, RC_ACCEPTED));
+    send(connack(session_present, RC_ACCEPTED));
+    // A persistent session exists from the moment it is accepted (even
+    // with zero subscriptions yet), and restored subscriptions are
+    // silently re-established — retained messages redeliver per filter.
+    if let Some(dir) = &sess_dir {
+        save_session(dir, &info.client_id, &saved_subs);
+    }
+    for (filter, qos) in &saved_subs {
+        if let Ok((subject, granted)) = session_subscribe(&server, &sess, filter, *qos) {
+            deliver_retained_for(&server, &sess, &subject, granted);
+        }
+    }
 
     // --- Steady state ------------------------------------------------------
     let ka = if info.keepalive > 0 {
@@ -755,12 +873,16 @@ async fn handle_conn(server: Arc<Server>, stream: TcpStream) -> Result<(), Strin
                         Ok((subject, granted)) => {
                             codes.push(granted);
                             granted_subs.push((subject, granted));
+                            sess.record_filter(filter, qos);
                         }
                         Err(()) => codes.push(0x80),
                     }
                 }
                 if !ok {
                     break;
+                }
+                if let Some(dir) = &sess_dir {
+                    save_session(dir, &sess.client_id, &sess.filter_snapshot());
                 }
                 send(simple_ack(PKT_SUBACK, pid, &codes));
                 // Retained delivery follows the SUBACK (Go ordering).
@@ -781,9 +903,13 @@ async fn handle_conn(server: Arc<Server>, stream: TcpStream) -> Result<(), Strin
                         break;
                     };
                     session_unsubscribe(&server, &sess, filter);
+                    sess.forget_filter(filter);
                 }
                 if !ok {
                     break;
+                }
+                if let Some(dir) = &sess_dir {
+                    save_session(dir, &sess.client_id, &sess.filter_snapshot());
                 }
                 send(simple_ack(PKT_UNSUBACK, pid, &[]));
             }

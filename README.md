@@ -91,7 +91,7 @@ with environment — treat these as a baseline, not a verdict.
 | JetStream: durable raft log + crash/restart recovery (CRC journal, fsynced votes, idempotent apply, process-kill tested) | ✅ |
 | JetStream: replicated consumers for R>1 streams (create/delete via raft, visible + pullable on every member, survives restarts) | ✅ |
 | JetStream: replicated consumer acks for R>1 (settled acks clear in-flight state cluster-wide — ack on any member, no redelivery from any member) | ✅ |
-| MQTT 3.1.1 adapter (`--mqtt-listen`, QoS 0/1/2, retained — JS-persisted in `$MQTT_rmsgs` with `-J`, wills, takeover, `+`/`#` level-up; paho-verified identical to Go) | ✅ |
+| MQTT 3.1.1 adapter (`--mqtt-listen`, QoS 0/1/2, wills, takeover, `+`/`#` level-up; retained + persistent sessions via JetStream with `-J`; paho-verified identical to Go) | ✅ |
 
 ## Quickstart
 
@@ -635,7 +635,8 @@ this server (plain and with `-J`) and the real Go nats-server (CI
 `go-compat` job,
 [`tests/compat/mqtt_compat.py`](tests/compat/mqtt_compat.py)): pub/sub,
 wildcard level-up, both cross-protocol directions incl. escape
-round-trips, retained, wills, takeover — 27/27 identical.
+round-trips, retained, wills, takeover — plus persistent sessions on
+the JetStream-backed flavors: 29/29 identical.
 
 With JetStream enabled (`-J`), **retained messages persist** in the
 internal `$MQTT_rmsgs` stream (Go parity — one record per topic via
@@ -645,9 +646,19 @@ the normal capture routing. The stream is invisible to the client API
 (`STREAM.LIST`/`NAMES`/`INFO` answer as for any unknown `$`-stream) and
 MQTT clients cannot subscribe or publish into `$MQTT.` topics.
 
-Current v0 limits: sessions are in-memory (clean_session semantics only,
-session present always 0 — Go persists sessions in JetStream); without
-`-J` retained messages are in-memory, server-local; no outbound QoS 2,
+**Persistent sessions** (`clean_session=0`, with `-J`): the subscription
+set is saved per client (`<store_dir>/mqtt-sessions/`, sha256-named JSON
+records) on every SUBSCRIBE/UNSUBSCRIBE, restored on reconnect with
+`session_present=1` (retained messages redeliver for restored filters),
+and discarded by a `clean_session=1` connect [MQTT-3.1.2-4]. paho
+verifies both against the Go server (27 checks each for the JS flavors,
+29/29 total across all three).
+
+Current v0 limits: session persistence covers subscriptions only — no
+in-flight QoS 1/2 redelivery across reconnects, and sessions are
+per-node files (Go's live in JetStream and are cluster-wide: reconnect
+to the same node, or use sticky routing); without `-J` retained
+messages and sessions are in-memory, server-local; no outbound QoS 2,
 no shared subscriptions, MQTT 5 is rejected with CONNACK code 1.
 
 ## Development
