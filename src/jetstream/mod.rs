@@ -1257,7 +1257,19 @@ impl JetStream {
         if stream.num_replicas <= 1 {
             return None; // R1: local (node-scoped) path unchanged
         }
-        if !self.groups.read().unwrap().contains_key(stream_name) {
+        // A node outside the member set (cluster larger than num_replicas)
+        // cannot answer from local state, but it can still FORWARD: the
+        // CAPI publish interest-routes to the members and the leader's
+        // reply routes home by reply interest. Members whose group is
+        // still starting answer a retryable 503 instead.
+        let my_id = server.raft_node_id;
+        let i_am_member = stream
+            .config
+            .get("raft_members")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().any(|m| m.as_u64() == Some(my_id)))
+            .unwrap_or(false);
+        if i_am_member && !self.groups.read().unwrap().contains_key(stream_name) {
             // Group still starting up: retryable, like a lost PubAck.
             return Some(Some(
                 JsError {
@@ -1271,13 +1283,17 @@ impl JetStream {
         let env = match create {
             Some(ct) => {
                 let name = self.effective_consumer_name(&ct, payload);
-                // Idempotent create: every replica holds the full consumer
-                // set, so a local hit is the authoritative answer.
-                if let Some(existing) = stream.consumers.read().unwrap().get(&name) {
-                    let mut resp = existing.info_json(&stream);
-                    resp["type"] =
-                        serde_json::json!("io.nats.jetstream.api.v1.consumer_create_response");
-                    return Some(Some(resp));
+                // Idempotent create: every MEMBER replica holds the full
+                // consumer set, so a local hit is the authoritative
+                // answer. Non-members forward and let the leader's
+                // idempotent apply answer instead.
+                if i_am_member {
+                    if let Some(existing) = stream.consumers.read().unwrap().get(&name) {
+                        let mut resp = existing.info_json(&stream);
+                        resp["type"] =
+                            serde_json::json!("io.nats.jetstream.api.v1.consumer_create_response");
+                        return Some(Some(resp));
+                    }
                 }
                 serde_json::json!({
                     "op": "create",
@@ -1290,7 +1306,9 @@ impl JetStream {
             }
             None => {
                 let name = delete_name?;
-                if !stream.consumers.read().unwrap().contains_key(name) {
+                // Members answer a missing delete locally; non-members
+                // forward (their local set is empty by definition).
+                if i_am_member && !stream.consumers.read().unwrap().contains_key(name) {
                     return Some(Some(JsError::not_found(10014, "consumer not found").json()));
                 }
                 serde_json::json!({ "op": "delete", "reply": reply, "name": name })

@@ -652,3 +652,117 @@ async fn r3_consumer_replicates_via_raft() {
     std::fs::remove_dir_all(&d2).ok();
     std::fs::remove_dir_all(&d3).ok();
 }
+
+/// A cluster LARGER than num_replicas leaves some JS nodes outside the
+/// group. CONSUMER.CREATE issued on such a non-member node must still
+/// succeed: the op interest-routes to the members, the leader proposes
+/// it, and the reply routes home to the non-member's client.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r3_consumer_create_via_non_member_node() {
+    // Four-node full mesh; the R3 stream's members are 3 of the 4.
+    let listeners: Vec<TcpListener> = bind_listeners(4).await;
+    let addrs: Vec<String> = listeners
+        .iter()
+        .map(|l| format!("127.0.0.1:{}", l.local_addr().unwrap().port()))
+        .collect();
+    let dirs: Vec<PathBuf> = (1..=4).map(|i| js_tmpdir(&format!("nm{}", i))).collect();
+
+    let mut nodes = Vec::new();
+    for (i, l) in listeners.into_iter().enumerate() {
+        let routes: Vec<String> = addrs
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| *j != i)
+            .map(|(_, a)| a.clone())
+            .collect();
+        nodes.push(spawn_js_node_with(CLUSTER, Some(l), routes, dirs[i].clone()).await);
+    }
+    for _ in 0..200 {
+        if nodes.iter().all(|n| n.server.num_routes() == 3) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        nodes.iter().all(|n| n.server.num_routes() == 3),
+        "4-node mesh not formed"
+    );
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    let mut c1 = Raw::connect(nodes[0].client_port).await;
+    let v = c1
+        .request(
+            "$JS.API.STREAM.CREATE.r3n",
+            br#"{"name":"r3n","subjects":["r3n.>"],"num_replicas":3}"#,
+        )
+        .await;
+    assert_eq!(v["config"]["num_replicas"].as_u64(), Some(3), "{:?}", v);
+    let members: Vec<u64> = v["config"]["raft_members"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|m| m.as_u64()).collect())
+        .unwrap_or_default();
+    assert_eq!(members.len(), 3, "members: {:?}", v);
+
+    // Find the node OUTSIDE the member set.
+    let outsider = nodes
+        .iter()
+        .find(|n| !members.contains(&n.server.raft_node_id))
+        .expect("expected one non-member node");
+    let mut co = Raw::connect(outsider.client_port).await;
+
+    for _ in 0..100 {
+        if !c1.request("$JS.API.STREAM.INFO.r3n", b"").await["cluster"]["leader"].is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    // Create through the non-member: forwarded, committed, answered.
+    let v = co
+        .request(
+            "$JS.API.CONSUMER.CREATE.r3n.dc",
+            br#"{"config":{"durable_name":"dc","ack_policy":"explicit"}}"#,
+        )
+        .await;
+    assert_eq!(
+        v["type"].as_str(),
+        Some("io.nats.jetstream.api.v1.consumer_create_response"),
+        "create via non-member: {:?}",
+        v
+    );
+
+    // Every MEMBER replica has it.
+    for n in nodes
+        .iter()
+        .filter(|n| members.contains(&n.server.raft_node_id))
+    {
+        let mut c = Raw::connect(n.client_port).await;
+        let mut ok = false;
+        for _ in 0..50 {
+            let v = c.request("$JS.API.CONSUMER.INFO.r3n.dc", b"").await;
+            if v["name"].as_str() == Some("dc") {
+                ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        assert!(ok, "consumer never appeared on member {:?}", n.dir);
+    }
+
+    // Delete through the non-member too.
+    let v = co.request("$JS.API.CONSUMER.DELETE.r3n.dc", b"").await;
+    assert_eq!(v["success"].as_bool(), Some(true), "delete: {:?}", v);
+
+    for d in &dirs {
+        std::fs::remove_dir_all(d).ok();
+    }
+}
+
+/// Bind `n` ephemeral listeners (helper keeps the test readable).
+async fn bind_listeners(n: usize) -> Vec<TcpListener> {
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        v.push(TcpListener::bind("127.0.0.1:0").await.unwrap());
+    }
+    v
+}
