@@ -22,16 +22,19 @@
 //! * `PING`/`PONG` like clients and routes.
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Notify};
 
 use crate::opts::GLOBAL_ACCOUNT;
 use crate::route::RouteInterest;
+use crate::s2frame::{Level, S2Reader, S2Writer};
 use crate::server::{Server, OUT_QUEUE};
 use crate::sublist::{subject_is_valid, Sublist, Subscription};
 
@@ -47,6 +50,126 @@ const MAX_LEAF_LINE: usize = 32 * 1024;
 const MAX_QUEUE_WEIGHT: u64 = 999_999_999;
 /// Go's leafNodeLoopDetectionSubjectPrefix.
 const LDS_PREFIX: &str = "$LDS.";
+
+// ---------------------------------------------------------------------------
+// Compression negotiation (Go parity: server.go selectCompressionMode &
+// leafnode.go negotiateLeafCompression). Modes are asymmetric: each side
+// picks the level for its SEND direction; the s2/snappy decoder is
+// level-agnostic, so mismatched levels interoperate.
+// ---------------------------------------------------------------------------
+
+/// Go: needsCompression — the mode asks for negotiation.
+fn needs_compression(m: &str) -> bool {
+    !m.is_empty() && m != "off" && m != "not supported"
+}
+
+/// Go: selectCompressionMode. `scm` is our configured mode (not off /
+/// not-supported), `rcm` what the peer announced in its INFO. None =
+/// no compression; Err = unknown remote mode (Go closes the connection).
+fn select_compression_mode(scm: &str, rcm: &str) -> Result<Option<String>, String> {
+    if rcm.is_empty() || rcm == "not supported" {
+        return Ok(None);
+    }
+    match rcm {
+        "off" => Ok(None),
+        "accept" => {
+            if scm == "accept" {
+                Ok(None)
+            } else {
+                Ok(Some(scm.to_string()))
+            }
+        }
+        "s2_auto" | "s2_uncompressed" | "s2_fast" | "s2_better" | "s2_best" => {
+            if scm == "accept" {
+                // Adopt their mode; auto peers fall back to fast (Go parity).
+                Ok(Some(if rcm == "s2_auto" {
+                    "s2_fast".to_string()
+                } else {
+                    rcm.to_string()
+                }))
+            } else {
+                Ok(Some(scm.to_string()))
+            }
+        }
+        other => Err(format!("unsupported leaf compression mode {:?}", other)),
+    }
+}
+
+/// Go: selectS2AutoModeBasedOnRTT with the default thresholds, where RTT
+/// is computeRTT(connStart) — the time elapsed since the connection was
+/// established (Go uses exactly that as its RTT estimate).
+fn resolve_auto(mode: &str, rtt: Duration) -> String {
+    if mode != "s2_auto" {
+        return mode.to_string();
+    }
+    if rtt <= Duration::from_millis(10) {
+        "s2_uncompressed".to_string()
+    } else if rtt <= Duration::from_millis(50) {
+        "s2_fast".to_string()
+    } else if rtt <= Duration::from_millis(100) {
+        "s2_better".to_string()
+    } else {
+        "s2_best".to_string()
+    }
+}
+
+/// Go: compressionModeForInfoProtocol — an auto-configured server keeps
+/// announcing "s2_auto"; otherwise the concrete selected mode.
+fn announce_mode(configured: &str, selected: &str) -> String {
+    if configured == "s2_auto" {
+        "s2_auto".to_string()
+    } else {
+        selected.to_string()
+    }
+}
+
+/// s2 writer level for a resolved mode. v1 simplification: better/best
+/// emit snap (fast-class) blocks — decode is level-agnostic, so this only
+/// affects our compression ratio, never interop.
+fn level_for(mode: &str) -> Level {
+    if mode == "s2_uncompressed" {
+        Level::Uncompressed
+    } else {
+        Level::Fast
+    }
+}
+
+/// An s2-compressed leaf stream: the base stream is split and each half
+/// gets its framing codec. Constructed once the INFO#2 exchange decided
+/// on compression; steady_leaf sees it as an ordinary stream.
+struct CompressedStream<S> {
+    rd: S2Reader<tokio::io::ReadHalf<S>>,
+    wr: S2Writer<tokio::io::WriteHalf<S>>,
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for CompressedStream<S> {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().rd).poll_read(cx, buf)
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for CompressedStream<S> {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<Result<usize, std::io::Error>> {
+        Pin::new(&mut self.get_mut().wr).poll_write(cx, buf)
+    }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), std::io::Error>> {
+        Pin::new(&mut self.get_mut().wr).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<(), std::io::Error>> {
+        Pin::new(&mut self.get_mut().wr).poll_shutdown(cx)
+    }
+}
 
 /// One established leafnode connection.
 pub struct Leaf {
@@ -385,6 +508,7 @@ async fn handle_leaf_accept(
     mut stream: TcpStream,
     advertise_url: String,
 ) -> Result<(), String> {
+    let start = Instant::now();
     let leaf_id = server.next_leaf_id();
     // Fresh per-connection nonce whenever any leaf credential check could
     // apply (token/user-pass, nkey list, or JWT operators), Go parity.
@@ -395,7 +519,13 @@ async fn handle_leaf_accept(
     };
     let info_line = format!(
         "INFO {}\r\n",
-        leaf_info_json(&server, leaf_id, &advertise_url, nonce.as_deref())
+        leaf_info_json(
+            &server,
+            leaf_id,
+            &advertise_url,
+            nonce.as_deref(),
+            server.opts.leaf_compression.as_deref()
+        )
     );
     stream
         .write_all(info_line.as_bytes())
@@ -407,33 +537,125 @@ async fn handle_leaf_accept(
         .map_err(|e| format!("cannot flush leafnode INFO: {}", e))?;
     match &server.leaf_tls_acceptor {
         Some(acc) => match acc.accept(stream).await {
-            Ok(tls) => {
-                steady_leaf(
-                    &server,
-                    tls,
-                    leaf_id,
-                    None,
-                    Vec::new(),
-                    SpokeAuth::None,
-                    nonce,
-                )
-                .await
-            }
+            Ok(tls) => hub_handshake(&server, tls, leaf_id, &advertise_url, nonce, start).await,
             Err(e) => Err(format!("leafnode TLS handshake failed: {}", e)),
         },
-        None => {
-            steady_leaf(
-                &server,
-                stream,
-                leaf_id,
-                None,
-                Vec::new(),
-                SpokeAuth::None,
-                nonce,
-            )
-            .await
-        }
+        None => hub_handshake(&server, stream, leaf_id, &advertise_url, nonce, start).await,
     }
+}
+
+/// Hub side after INFO#1: the spoke either sends CONNECT (no compression)
+/// or — when both sides asked for compression — a plaintext INFO#2 with
+/// its announced mode. The hub then sends its OWN INFO#2 through the s2
+/// writer (Go parity: the accept side creates the compression writer
+/// before queueing INFO, so its INFO#2 travels compressed) and everything
+/// afterwards is framed.
+async fn hub_handshake<S>(
+    server: &Server,
+    mut stream: S,
+    leaf_id: u64,
+    advertise_url: &str,
+    nonce: Option<String>,
+    start: Instant,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    // Peek the first line with a SCOPED BufReader (&mut stream) so the
+    // plain no-compression path can hand the intact stream to steady_leaf.
+    let (line, buf_leftover) = {
+        let mut br = tokio::io::BufReader::new(&mut stream);
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(10), br.read_line(&mut line))
+            .await
+            .map_err(|_| "timed out waiting for leaf CONNECT".to_string())?
+            .map_err(|e| format!("cannot read leaf CONNECT: {}", e))?;
+        let leftover = br.buffer().to_vec();
+        (line, leftover)
+    };
+    if line.is_empty() {
+        return Err("leafnode closed before CONNECT".into());
+    }
+    if !line.starts_with("INFO ") {
+        // Normal path: put the line back into the leftover so the steady
+        // state parser sees the CONNECT.
+        let mut leftover = line.into_bytes();
+        leftover.extend_from_slice(&buf_leftover);
+        return steady_leaf(
+            server,
+            stream,
+            leaf_id,
+            None,
+            leftover,
+            SpokeAuth::None,
+            nonce,
+            None,
+        )
+        .await;
+    }
+    // Spoke proposed compression with its INFO#2.
+    let Some(mode) = server.opts.leaf_compression.as_deref() else {
+        return Err("spoke sent INFO but leaf compression is not configured".into());
+    };
+    let info: serde_json::Value = serde_json::from_str(line["INFO ".len()..].trim())
+        .map_err(|_| "bad spoke INFO json".to_string())?;
+    let rcm = info
+        .get("compression")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let selected = select_compression_mode(mode, rcm)?;
+    let Some(sel) = selected.filter(|_| needs_compression(mode)) else {
+        // Negotiated off: the accept side ignores the INFO (Go parity) and
+        // keeps waiting for CONNECT on the plain stream.
+        return steady_leaf(
+            server,
+            stream,
+            leaf_id,
+            None,
+            buf_leftover,
+            SpokeAuth::None,
+            nonce,
+            None,
+        )
+        .await;
+    };
+    let resolved = resolve_auto(&sel, start.elapsed());
+    let (rd, wr) = tokio::io::split(stream);
+    // The hub's INFO#2 travels COMPRESSED (Go parity: the accept side
+    // creates the s2 writer before queueing the INFO).
+    let mut cw = S2Writer::new(wr, level_for(&resolved));
+    let info2 = format!(
+        "INFO {}\r\n",
+        leaf_info_json(
+            server,
+            leaf_id,
+            advertise_url,
+            nonce.as_deref(),
+            Some(&announce_mode(mode, &resolved))
+        )
+    );
+    cw.write_all(info2.as_bytes())
+        .await
+        .map_err(|e| format!("cannot send compressed INFO: {}", e))?;
+    cw.flush()
+        .await
+        .map_err(|e| format!("cannot flush compressed INFO: {}", e))?;
+    let cs = CompressedStream {
+        rd: S2Reader::with_leftover(rd, buf_leftover),
+        wr: cw,
+    };
+    tracing::info!(mode = %resolved, "leafnode compression enabled (hub)");
+    steady_leaf(
+        server,
+        cs,
+        leaf_id,
+        None,
+        Vec::new(),
+        SpokeAuth::None,
+        nonce,
+        Some(resolved),
+    )
+    .await
 }
 
 /// Spoke side: read the hub's plaintext INFO, upgrade to TLS when it says
@@ -444,6 +666,7 @@ async fn handle_leaf_dial(
     addr: &str,
     auth: SpokeAuth,
 ) -> Result<(), String> {
+    let start = Instant::now();
     let leaf_id = server.next_leaf_id();
     let (rd, wr) = stream.into_split();
     let mut br = tokio::io::BufReader::new(rd);
@@ -472,12 +695,106 @@ async fn handle_leaf_dial(
             .or_else(|_| rustls::pki_types::ServerName::try_from("localhost".to_string()))
             .expect("localhost is a valid server name");
         match conn.connect(name, plain).await {
-            Ok(tls) => steady_leaf(&server, tls, leaf_id, Some(info), leftover, auth, None).await,
+            Ok(tls) => {
+                spoke_handshake(&server, tls, leaf_id, info, leftover, auth, addr, start).await
+            }
             Err(e) => Err(format!("leafnode TLS handshake failed: {}", e)),
         }
     } else {
-        steady_leaf(&server, plain, leaf_id, Some(info), leftover, auth, None).await
+        spoke_handshake(&server, plain, leaf_id, info, leftover, auth, addr, start).await
     }
+}
+
+/// Spoke side after the hub's INFO#1: when both sides want compression,
+/// send our plaintext INFO#2 first (Go parity: the soliciting side
+/// enqueues INFO BEFORE switching its writer), flush it, then switch both
+/// directions to s2 framing and wait for the hub's compressed INFO#2 —
+/// which becomes the hub_info the steady state uses (it re-carries the
+/// auth nonce, exactly like Go's second INFO).
+#[allow(clippy::too_many_arguments)]
+async fn spoke_handshake<S>(
+    server: &Server,
+    stream: S,
+    leaf_id: u64,
+    info: serde_json::Value,
+    leftover: Vec<u8>,
+    auth: SpokeAuth,
+    addr: &str,
+    start: Instant,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let mode = server.opts.leaf_compression.as_deref().unwrap_or("");
+    let rcm = info
+        .get("compression")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let selected = if needs_compression(mode) {
+        select_compression_mode(mode, rcm)?
+    } else {
+        None
+    };
+    let Some(sel) = selected else {
+        return steady_leaf(
+            server,
+            stream,
+            leaf_id,
+            Some(info),
+            leftover,
+            auth,
+            None,
+            None,
+        )
+        .await;
+    };
+    let resolved = resolve_auto(&sel, start.elapsed());
+    let (rd, mut wr) = tokio::io::split(stream);
+    let info2 = format!(
+        "INFO {}\r\n",
+        leaf_info_json(
+            server,
+            leaf_id,
+            addr,
+            None,
+            Some(&announce_mode(mode, &resolved))
+        )
+    );
+    wr.write_all(info2.as_bytes())
+        .await
+        .map_err(|e| format!("cannot send INFO#2: {}", e))?;
+    wr.flush()
+        .await
+        .map_err(|e| format!("cannot flush INFO#2: {}", e))?;
+    let cw = S2Writer::new(wr, level_for(&resolved));
+    let mut br = tokio::io::BufReader::new(S2Reader::with_leftover(rd, leftover));
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(10), br.read_line(&mut line))
+        .await
+        .map_err(|_| "timed out waiting for hub INFO#2".to_string())?
+        .map_err(|e| format!("cannot read hub INFO#2: {}", e))?;
+    if !line.starts_with("INFO ") {
+        return Err(format!(
+            "expected compressed hub INFO, got: {}",
+            line.trim()
+        ));
+    }
+    let hub2: serde_json::Value = serde_json::from_str(line["INFO ".len()..].trim())
+        .map_err(|_| "bad hub INFO#2 json".to_string())?;
+    let leftover2 = br.buffer().to_vec();
+    let cr = br.into_inner();
+    tracing::info!(mode = %resolved, "leafnode compression enabled (spoke)");
+    steady_leaf(
+        server,
+        CompressedStream { rd: cr, wr: cw },
+        leaf_id,
+        Some(hub2),
+        leftover2,
+        auth,
+        None,
+        Some(resolved),
+    )
+    .await
 }
 
 /// Steady state of one leafnode connection. `hub_info` is Some on the
@@ -494,6 +811,10 @@ async fn steady_leaf<S>(
     leftover: Vec<u8>,
     spoke_auth: SpokeAuth,
     hub_nonce: Option<String>,
+    // Negotiated compression mode (Go's CONNECT `compress_mode`): Some
+    // when this link runs inside s2 framing — the spoke echoes it in
+    // CONNECT and the hub cross-checks the peer's claim against it.
+    compress_mode: Option<String>,
 ) -> Result<(), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -520,7 +841,7 @@ where
         let hub_nonce = v.get("nonce").and_then(|n| n.as_str());
         let connect = format!(
             "CONNECT {}\r\n",
-            leaf_connect_json(server, &spoke_auth, hub_nonce)?
+            leaf_connect_json(server, &spoke_auth, hub_nonce, compress_mode.as_deref())?
         );
         if tx.send(Bytes::from(connect)).await.is_err() {
             return Err("leafnode closed during handshake".into());
@@ -598,12 +919,20 @@ where
                                 return Err("leafnode has same cluster name".into());
                             }
                         }
-                        if v.get("compress_mode")
+                        // Go carries the negotiated mode in CONNECT's
+                        // `compress_mode` (informational there). Cross-check
+                        // it against this link's actual framing: a peer
+                        // claiming compression on a plain link (or silence
+                        // on a compressed one) is protocol confusion.
+                        let peer_cm = v
+                            .get("compress_mode")
                             .and_then(|c| c.as_str())
-                            .is_some_and(|c| !c.is_empty() && c != "off" && c != "not supported")
-                        {
+                            .unwrap_or("");
+                        let peer_wants =
+                            !peer_cm.is_empty() && peer_cm != "off" && peer_cm != "not supported";
+                        if peer_wants != compress_mode.is_some() {
                             send_err(&tx, "Leafnode compression not supported");
-                            return Err("leafnode compression not supported".into());
+                            return Err("leafnode compress_mode mismatch".into());
                         }
                         // Credential checks (token / user-pass / nkey+sig /
                         // jwt+sig over this connection's nonce), Go parity.
@@ -827,6 +1156,11 @@ where
         if wr.write_all(&buf).await.is_err() {
             break;
         }
+        // Flush matters when the write half is an S2Writer (compression
+        // buffers plaintext until flush); it is a no-op on plain streams.
+        if wr.flush().await.is_err() {
+            break;
+        }
         buf.clear();
     }
     let _ = wr.shutdown().await;
@@ -906,6 +1240,7 @@ fn leaf_info_json(
     leaf_id: u64,
     advertise_url: &str,
     nonce: Option<&str>,
+    compression: Option<&str>,
 ) -> String {
     let mut v = serde_json::json!({
         "server_id": server.server_id,
@@ -926,6 +1261,11 @@ fn leaf_info_json(
     if let Some(n) = nonce {
         v["nonce"] = serde_json::Value::String(n.to_string());
     }
+    // Go announces the configured mode as-is in INFO#1 (including "off"),
+    // and the announced/selected mode in the compression INFO#2.
+    if let Some(c) = compression {
+        v["compression"] = serde_json::Value::String(c.to_string());
+    }
     v.to_string()
 }
 
@@ -938,6 +1278,7 @@ fn leaf_connect_json(
     server: &Server,
     auth: &SpokeAuth,
     hub_nonce: Option<&str>,
+    compress_mode: Option<&str>,
 ) -> Result<String, String> {
     let mut v = serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
@@ -949,6 +1290,11 @@ fn leaf_connect_json(
         "jetstream": server.js.is_some(),
         "protocol": 1,
     });
+    // Go's leafConnectInfo: `compress_mode,omitempty` carries the negotiated
+    // mode when the link runs compressed.
+    if let Some(cm) = compress_mode {
+        v["compress_mode"] = serde_json::Value::String(cm.to_string());
+    }
     match auth {
         SpokeAuth::None => {}
         SpokeAuth::UserPass(user, pass) => {
@@ -1592,12 +1938,17 @@ mod tests {
     #[test]
     fn connect_json_has_no_lang() {
         let server = Server::new(crate::opts::Options::default());
-        let j = leaf_connect_json(&server, &SpokeAuth::None, None).unwrap();
+        let j = leaf_connect_json(&server, &SpokeAuth::None, None, None).unwrap();
         assert!(!j.contains("lang"), "{}", j);
         assert!(j.contains("\"headers\":true"));
         assert!(j.contains("\"remote_account\":\"$G\""));
         let v: serde_json::Value = serde_json::from_str(&j).unwrap();
         assert!(v.get("lang").is_none());
+        assert!(v.get("compress_mode").is_none());
+        // Negotiated compression rides along as compress_mode (Go parity).
+        let j = leaf_connect_json(&server, &SpokeAuth::None, None, Some("s2_fast")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&j).unwrap();
+        assert_eq!(v["compress_mode"].as_str(), Some("s2_fast"));
     }
 
     #[test]
@@ -1605,7 +1956,7 @@ mod tests {
         let server = Server::new(crate::opts::Options::default());
         let auth = SpokeAuth::UserPass("leafu".into(), "leafp".into());
         let v: serde_json::Value =
-            serde_json::from_str(&leaf_connect_json(&server, &auth, None).unwrap()).unwrap();
+            serde_json::from_str(&leaf_connect_json(&server, &auth, None, None).unwrap()).unwrap();
         assert_eq!(v["user"].as_str(), Some("leafu"));
         assert_eq!(v["pass"].as_str(), Some("leafp"));
     }
@@ -1625,14 +1976,14 @@ mod tests {
         };
         let nonce = crate::nkeys::generate_nonce();
         let v: serde_json::Value =
-            serde_json::from_str(&leaf_connect_json(&server, &auth, Some(&nonce)).unwrap())
+            serde_json::from_str(&leaf_connect_json(&server, &auth, Some(&nonce), None).unwrap())
                 .unwrap();
         assert_eq!(v["nkey"].as_str(), Some(pubkey.as_str()));
         let sig = crate::nkeys::decode_sig(v["sig"].as_str().unwrap()).unwrap();
         let pk = crate::nkeys::decode_user_pubkey(&pubkey).unwrap();
         assert!(crate::nkeys::verify_sig(&pk, nonce.as_bytes(), &sig));
         // Missing nonce with signed auth is an error, not a silent skip.
-        assert!(leaf_connect_json(&server, &auth, None).is_err());
+        assert!(leaf_connect_json(&server, &auth, None, None).is_err());
     }
 
     #[test]
@@ -1641,18 +1992,26 @@ mod tests {
             leaf_listen: Some(7422),
             ..Default::default()
         });
-        let j = leaf_info_json(&server, 9, "nats-leaf://127.0.0.1:7422", None);
+        let j = leaf_info_json(&server, 9, "nats-leaf://127.0.0.1:7422", None, None);
         let v: serde_json::Value = serde_json::from_str(&j).unwrap();
         // Go: info.CID != 0 && (LeafNodeURLs != nil || InfoOnConnect)
         assert_ne!(v["client_id"].as_u64(), Some(0));
         assert!(v["leafnode_urls"].is_array());
         assert_eq!(v["headers"].as_bool(), Some(true));
         assert_eq!(v["auth_required"].as_bool(), Some(false));
+        assert!(v.get("compression").is_none(), "off by default");
         // With a nonce, auth_required flips and the challenge rides along.
-        let j = leaf_info_json(&server, 9, "nats-leaf://127.0.0.1:7422", Some("abc123"));
+        let j = leaf_info_json(
+            &server,
+            9,
+            "nats-leaf://127.0.0.1:7422",
+            Some("abc123"),
+            Some("s2_auto"),
+        );
         let v: serde_json::Value = serde_json::from_str(&j).unwrap();
         assert_eq!(v["auth_required"].as_bool(), Some(true));
         assert_eq!(v["nonce"].as_str(), Some("abc123"));
+        assert_eq!(v["compression"].as_str(), Some("s2_auto"));
     }
 
     #[test]
@@ -1684,5 +2043,105 @@ mod tests {
         assert!(creds.is_none());
         assert!(split_leaf_url("nats-leaf://user@h:7422").is_none());
         assert!(split_leaf_url("nats-leaf://h").is_none());
+    }
+
+    /// Go selectCompressionMode semantics, case by case.
+    #[test]
+    fn compression_negotiation_matrix() {
+        // Remote silent / unsupported / off -> no compression.
+        assert_eq!(select_compression_mode("s2_auto", "").unwrap(), None);
+        assert_eq!(
+            select_compression_mode("s2_auto", "not supported").unwrap(),
+            None
+        );
+        assert_eq!(select_compression_mode("s2_fast", "off").unwrap(), None);
+        // accept+accept -> off (nobody initiates).
+        assert_eq!(select_compression_mode("accept", "accept").unwrap(), None);
+        // accept defers to the other side's concrete mode.
+        assert_eq!(
+            select_compression_mode("s2_fast", "accept")
+                .unwrap()
+                .as_deref(),
+            Some("s2_fast")
+        );
+        assert_eq!(
+            select_compression_mode("accept", "s2_fast")
+                .unwrap()
+                .as_deref(),
+            Some("s2_fast")
+        );
+        // accept vs auto -> fast (Go's documented fallback).
+        assert_eq!(
+            select_compression_mode("accept", "s2_auto")
+                .unwrap()
+                .as_deref(),
+            Some("s2_fast")
+        );
+        // Otherwise OUR mode wins (levels are per-direction).
+        assert_eq!(
+            select_compression_mode("s2_auto", "s2_fast")
+                .unwrap()
+                .as_deref(),
+            Some("s2_auto")
+        );
+        assert_eq!(
+            select_compression_mode("s2_best", "s2_fast")
+                .unwrap()
+                .as_deref(),
+            Some("s2_best")
+        );
+        // Unknown remote mode is an error (Go closes the connection).
+        assert!(select_compression_mode("s2_fast", "zstd").is_err());
+    }
+
+    /// Go selectS2AutoModeBasedOnRTT default thresholds + computeRTT
+    /// (connection age) behavior.
+    #[test]
+    fn auto_mode_rtt_thresholds() {
+        assert_eq!(
+            resolve_auto("s2_auto", Duration::from_millis(5)),
+            "s2_uncompressed"
+        );
+        assert_eq!(
+            resolve_auto("s2_auto", Duration::from_millis(10)),
+            "s2_uncompressed"
+        );
+        assert_eq!(
+            resolve_auto("s2_auto", Duration::from_millis(30)),
+            "s2_fast"
+        );
+        assert_eq!(
+            resolve_auto("s2_auto", Duration::from_millis(80)),
+            "s2_better"
+        );
+        assert_eq!(
+            resolve_auto("s2_auto", Duration::from_millis(300)),
+            "s2_best"
+        );
+        // Non-auto modes pass through.
+        assert_eq!(resolve_auto("s2_best", Duration::from_millis(1)), "s2_best");
+    }
+
+    #[test]
+    fn announce_mode_rules() {
+        assert_eq!(announce_mode("s2_auto", "s2_fast"), "s2_auto");
+        assert_eq!(announce_mode("s2_best", "s2_best"), "s2_best");
+        assert_eq!(announce_mode("accept", "s2_fast"), "s2_fast");
+    }
+
+    #[test]
+    fn level_mapping() {
+        assert_eq!(level_for("s2_uncompressed"), Level::Uncompressed);
+        assert_eq!(level_for("s2_fast"), Level::Fast);
+        assert_eq!(level_for("s2_best"), Level::Fast);
+    }
+
+    #[test]
+    fn needs_compression_modes() {
+        assert!(!needs_compression(""));
+        assert!(!needs_compression("off"));
+        assert!(!needs_compression("not supported"));
+        assert!(needs_compression("accept"));
+        assert!(needs_compression("s2_auto"));
     }
 }

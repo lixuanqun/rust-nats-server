@@ -78,6 +78,7 @@ with environment — treat these as a baseline, not a verdict.
 | Leaf nodes (`--leaf-listen` hub / `--leaf-remote` spoke, Go-interop both directions) | ✅ |
 | TLS for leafnodes (`--leaf-tls-cert/--leaf-tls-key/--leaf-tls-ca`, Go-interop verified) | ✅ |
 | Leafnode auth (user/pass, token, nkey+nonce, JWT chain; URL creds/.creds/seed on spokes) | ✅ |
+| Leafnode compression (`--leaf-compression`, Go's s2/snappy framing + negotiation incl. asymmetric levels, Go-interop both directions) | ✅ |
 | Auth: JWT accounts (operator-signed users, permissions, nsc/nats-py creds) | ✅ |
 | TLS for client connections (`--tls-cert/--tls-key`, rustls/ring) | ✅ |
 | TLS for routes (`--cluster-tls-cert/--cluster-tls-key`, Go-interop verified) | ✅ |
@@ -534,13 +535,30 @@ Violation'` and a close. Spokes present credentials from the remote URL
 (`nats-leaf://user:pass@host:port`), a `.creds` file (`--leaf-creds`, signs
 the hub nonce with the seed), or a bare NKey seed (`--leaf-nkey-seed`).
 
-Interop is verified against the real Go nats-server in **both directions,
-plaintext, TLS, and user/pass auth** (CI `go-compat` job,
-[`tests/compat/go_leaf_compat.py`](tests/compat/go_leaf_compat.py)):
-6 scenarios × 8 checks — wildcard pubsub both ways, queue groups across
-the link, request/reply, headers — 48/48 locally.
+**Leafnode compression** (`--leaf-compression off|accept|s2_auto|
+s2_uncompressed|s2_fast|s2_better|s2_best`) implements Go's s2/snappy
+framing negotiation byte-for-byte: the mode is announced in the hub's
+INFO (`compression` field), the spoke replies with a plaintext INFO#2
+carrying its selected mode, the hub answers with a COMPRESSED INFO#2
+(its s2 writer is created first — Go's exact ordering), and everything
+afterwards runs framed (stream identifier, CRC-32C-masked chunks).
+`selectCompressionMode` semantics match Go (`accept` defers to the peer,
+`accept`+`accept` stays off, `s2_auto` resolves by connection-age RTT
+thresholds 10/50/100ms → uncompressed/fast/better/best), levels are
+per-direction so asymmetric configurations interoperate. The bundled s2
+block decoder handles the s2-only REPEAT extension that plain snappy
+decoders reject; the write direction emits standard snappy blocks that
+s2 reads natively. Compression layers under TLS when both are enabled.
 
-Current v0 limits: single-account binding (`$G`), no compression.
+Interop is verified against the real Go nats-server in **both directions,
+plaintext, TLS, user/pass auth, and s2 compression (incl. asymmetric
+levels)** (CI `go-compat` job,
+[`tests/compat/go_leaf_compat.py`](tests/compat/go_leaf_compat.py)):
+8 scenarios × 8 checks — wildcard pubsub both ways, queue groups across
+the link, request/reply, headers — 64/64 locally.
+
+Current v0 limits: single-account binding (`$G`); s2_better/s2_best
+locally emit fast-class blocks (ratios, never interop, are affected).
 
 ## Gateways (Super Cluster)
 
@@ -681,7 +699,9 @@ src/
 ├── server.rs       routing core: registry, publish fan-out, stats
 ├── client.rs       per-connection read loop + writer task (tokio, TLS)
 ├── route.rs        clustering: Go route protocol, HMSG, route TLS
-├── leaf.rs         leafnodes: LS±/LMSG/HMSG protocol, hub + spoke roles
+├── leaf.rs         leafnodes: LS±/LMSG/HMSG protocol, hub + spoke roles,
+│                   s2 compression negotiation
+├── s2frame.rs      s2/snappy stream framing codec (CRC-32C, REPEAT decode)
 ├── gateway.rs      super-cluster gateways: InterestOnly, _GR_ reply mapping
 ├── mqtt.rs         MQTT 3.1.1 adapter: codec, sessions, retained, wills
 ├── monitor.rs      hand-rolled HTTP server for /varz /connz /subsz /healthz
@@ -707,8 +727,8 @@ Design notes:
 
 1. **Phase 2**: NKey/JWT accounts, route TLS, route pooling.
 2. **Phase 3**: JetStream (WAL-based storage + Raft replicas via `openraft`), KV, object store.
-3. **Later**: MQTT session persistence (clean_session=0), leafnode
-   compression, multi-account gateways.
+3. **Later**: MQTT session persistence (clean_session=0), multi-account
+   gateways, route compression (reuses the s2 framing codec).
 
 ## License
 

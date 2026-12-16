@@ -1356,3 +1356,80 @@ async fn jetstream_captures_leaf_origin_publishes() {
 
     std::fs::remove_dir_all(&store).ok();
 }
+
+/// B8: both sides configured with s2_fast — the link negotiates
+/// compression (plaintext INFO#2 from the spoke, compressed INFO#2 from
+/// the hub) and carries normal traffic in both directions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compression_s2_fast_both_directions() {
+    let hub = spawn_leaf_node_full(CLUSTER, true, vec![], None, |o| {
+        o.leaf_compression = Some("s2_fast".to_string());
+    })
+    .await;
+    let hub_leaf = hub.leaf_port.unwrap();
+    let spoke = spawn_leaf_node_full(
+        "leaf-comp-spoke",
+        false,
+        vec![format!("nats-leaf://127.0.0.1:{}", hub_leaf)],
+        None,
+        |o| o.leaf_compression = Some("s2_fast".to_string()),
+    )
+    .await;
+    wait_leaves(&hub.server, 1).await;
+    // Let the LS+ interest snapshots cross the compressed link.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // Spoke -> hub through the compressed stream.
+    let mut hsub = Raw::connect(hub.client_port).await;
+    hsub.send("SUB comp.a 1\r\n").await;
+    hsub.flush().await;
+    let mut spub = Raw::connect(spoke.client_port).await;
+    // Interest for comp.a must propagate hub -> spoke first.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    spub.send_pub("comp.a", b"upstream").await;
+    let m = hsub.next_msg().await;
+    assert_eq!(m.subject, "comp.a");
+    assert_eq!(m.payload, b"upstream");
+
+    // Hub -> spoke.
+    let mut ssub = Raw::connect(spoke.client_port).await;
+    ssub.send("SUB comp.b 2\r\n").await;
+    ssub.flush().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    hsub.send_pub("comp.b", b"downstream").await;
+    let m = ssub.next_msg().await;
+    assert_eq!(m.subject, "comp.b");
+    assert_eq!(m.payload, b"downstream");
+}
+
+/// Mixed configuration: the hub announces s2_auto but the spoke is not
+/// configured — the spoke never sends INFO#2 and the link stays plain,
+/// exactly like an old server talking to a compression-ready hub.
+#[tokio::test]
+async fn compression_mixed_off_stays_plain() {
+    let hub = spawn_leaf_node_full(CLUSTER, true, vec![], None, |o| {
+        o.leaf_compression = Some("s2_auto".to_string());
+    })
+    .await;
+    let hub_leaf = hub.leaf_port.unwrap();
+    let spoke = spawn_leaf_node_full(
+        "leaf-plain-spoke",
+        false,
+        vec![format!("nats-leaf://127.0.0.1:{}", hub_leaf)],
+        None,
+        |_| {},
+    )
+    .await;
+    wait_leaves(&hub.server, 1).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let mut hsub = Raw::connect(hub.client_port).await;
+    hsub.send("SUB plain.x 1\r\n").await;
+    hsub.flush().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let mut spub = Raw::connect(spoke.client_port).await;
+    spub.send_pub("plain.x", b"still-works").await;
+    let m = hsub.next_msg().await;
+    assert_eq!(m.subject, "plain.x");
+    assert_eq!(m.payload, b"still-works");
+}

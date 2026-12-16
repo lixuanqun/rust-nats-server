@@ -210,13 +210,17 @@ def make_leaf_certs(workdir: str):
         return None
 
 
-def run_scenario(label: str, go_bin: str, rust_bin: str, base: int, tls=None):
+def run_scenario(label: str, go_bin: str, rust_bin: str, base: int, tls=None,
+                 compression=None):
     go_port, go_leaf, go_mon = base, base + 3000, base + 5000
     rust_port, rust_leaf, rust_mon = base + 1, base + 3001, base + 5001
-    go_dials = label in ("A", "C", "E")  # A/C/E: go is the leaf, rust is the hub
+    go_dials = label in ("A", "C", "E", "G")  # go is the leaf, rust is the hub
     auth = label in ("E", "F")
     # user/pass both sides must agree on when auth scenarios run.
     creds = "leafu:leafp@" if auth else ""
+    # (go_mode, rust_mode) for compression scenarios; None = plain.
+    go_cmpr = compression[0] if compression else None
+    rust_cmpr = compression[1] if compression else None
 
     conf = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)
     if tls:
@@ -230,15 +234,17 @@ def run_scenario(label: str, go_bin: str, rust_bin: str, base: int, tls=None):
     }}"""
     else:
         tls_conf = ""
+    go_cmpr_conf = f"\n      compression: {go_cmpr}" if go_cmpr else ""
     if go_dials:
         # Go solicits the Rust hub (remote-level tls block when TLS;
-        # credentials ride in the remote URL when auth).
+        # credentials ride in the remote URL when auth; remote-level
+        # compression when negotiated).
         conf.write(
             f"""
 port: {go_port}
 leafnodes {{
   remotes [
-    {{ url: "nats-leaf://{creds}127.0.0.1:{rust_leaf}"{tls_conf} }}
+    {{ url: "nats-leaf://{creds}127.0.0.1:{rust_leaf}"{go_cmpr_conf}{tls_conf} }}
   ]
 }}
 """
@@ -266,11 +272,12 @@ leafnodes {{
                 "    timeout: 5\n"
                 "  }"
             )
+        hub_cmpr = f"\n  compression: {go_cmpr}" if go_cmpr else ""
         conf.write(
             f"""
 port: {go_port}
 leafnodes {{
-  listen: 127.0.0.1:{go_leaf}{hub_tls}{hub_auth}
+  listen: 127.0.0.1:{go_leaf}{hub_cmpr}{hub_tls}{hub_auth}
 }}
 """
         )
@@ -287,6 +294,8 @@ leafnodes {{
             rust_cmd += ["--leaf-auth-user", "leafu", "--leaf-auth-pass", "leafp"]
     else:
         rust_cmd += ["--leaf-remote", f"nats-leaf://{creds}127.0.0.1:{go_leaf}"]
+    if rust_cmpr:
+        rust_cmd += ["--leaf-compression", rust_cmpr]
     if tls:
         leaf_c, leaf_k, ca_c = tls
         rust_cmd += ["--leaf-tls-cert", leaf_c, "--leaf-tls-key", leaf_k,
@@ -324,14 +333,21 @@ def main() -> int:
 
     total, failed = 0, 0
     scenarios = {
-        "A": ("go dials rust hub", None),
-        "B": ("rust dials go hub", None),
-        "C": ("go dials rust hub + TLS", tls),
-        "D": ("rust dials go hub + TLS", tls),
-        "E": ("go dials rust hub + user/pass auth", None),
-        "F": ("rust dials go hub + user/pass auth", None),
+        "A": ("go dials rust hub", None, None),
+        "B": ("rust dials go hub", None, None),
+        "C": ("go dials rust hub + TLS", tls, None),
+        "D": ("rust dials go hub + TLS", tls, None),
+        "E": ("go dials rust hub + user/pass auth", None, None),
+        "F": ("rust dials go hub + user/pass auth", None, None),
+        # s2 compression both dial directions; H uses asymmetric levels
+        # (Go sends s2_best, rust sends s2_fast) to prove the per-direction
+        # level independence the protocol promises.
+        "G": ("go dials rust hub + s2_fast compression", None,
+              ("s2_fast", "s2_fast")),
+        "H": ("rust dials go hub + asymmetric s2 compression", None,
+              ("s2_best", "s2_fast")),
     }
-    for i, (label, (desc, stls)) in enumerate(scenarios.items()):
+    for i, (label, (desc, stls, cmpr)) in enumerate(scenarios.items()):
         if stls is None and label in ("C", "D"):
             continue
         if label in ("C", "D") and not tls:
@@ -341,7 +357,7 @@ def main() -> int:
         base = 15400 + i * 100
         print(f"--- scenario {label}: {desc} (ports {base}+) ---", flush=True)
         try:
-            checks = run_scenario(label, args.go, args.rust, base, stls)
+            checks = run_scenario(label, args.go, args.rust, base, stls, cmpr)
         except Exception as e:  # noqa: BLE001 - report and continue
             print(f"FAIL  scenario {label}: {e}", flush=True)
             failed += 1

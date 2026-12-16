@@ -9,6 +9,7 @@ pub mod nkeys;
 pub mod opts;
 pub mod proto;
 pub mod route;
+pub mod s2frame;
 pub mod server;
 pub mod sublist;
 

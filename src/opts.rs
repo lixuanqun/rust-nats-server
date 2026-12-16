@@ -120,6 +120,11 @@ pub struct Options {
     /// Spoke side: inline NKey seed ("S...") or path to a file holding
     /// one; the CONNECT carries `nkey` + a `sig` over the hub's nonce.
     pub leaf_nkey_seed: Option<String>,
+    /// Leafnode compression mode (Go parity: `off`, `accept`, `s2_auto`,
+    /// `s2_uncompressed`, `s2_fast`, `s2_better`, `s2_best`). None = not
+    /// advertised (behaves like an old server). Applies to both hub and
+    /// spoke sides.
+    pub leaf_compression: Option<String>,
     /// Gateway (super-cluster) name. When set, the gateway subsystem is
     /// enabled; remote clusters are reached by name.
     pub gateway_name: Option<String>,
@@ -173,6 +178,7 @@ impl Default for Options {
             leaf_auth_pass: None,
             leaf_creds: None,
             leaf_nkey_seed: None,
+            leaf_compression: None,
             gateway_name: None,
             gateway_listen: None,
             gateway_remotes: Vec::new(),

@@ -52,6 +52,9 @@ OPTIONS:
                                 carries jwt + sig over the hub nonce
         --leaf-nkey-seed <S|F>  Spoke: NKey seed (S... inline or file);
                                 CONNECT carries nkey + sig
+        --leaf-compression <M>  Leafnode compression mode (both roles):
+                                off | accept | s2_auto | s2_uncompressed |
+                                s2_fast | s2_better | s2_best (Go parity)
         --gateway-name <NAME>   This cluster's gateway name (enables the
                                 super-cluster gateway subsystem)
         --gateway-listen <PORT> Accept inbound gateway connections on PORT
@@ -289,6 +292,22 @@ fn parse_args() -> Result<Options> {
             }
             "--leaf-nkey-seed" => {
                 o.leaf_nkey_seed = Some(args.next().context("--leaf-nkey-seed requires a value")?);
+            }
+            "--leaf-compression" => {
+                let v = args.next().context("--leaf-compression requires a value")?;
+                if !matches!(
+                    v.as_str(),
+                    "off"
+                        | "accept"
+                        | "s2_auto"
+                        | "s2_uncompressed"
+                        | "s2_fast"
+                        | "s2_better"
+                        | "s2_best"
+                ) {
+                    bail!("--leaf-compression wants off|accept|s2_auto|s2_uncompressed|s2_fast|s2_better|s2_best");
+                }
+                o.leaf_compression = Some(v);
             }
             "--gateway-name" => {
                 o.gateway_name = Some(args.next().context("--gateway-name requires a value")?);
