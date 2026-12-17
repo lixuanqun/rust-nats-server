@@ -963,7 +963,7 @@ async fn retained_persists_via_jetstream_and_propagates() {
     let dirb = mqtt_tmpdir("b");
     let a = spawn_js_mqtt_node(la, vec![ba], dira.clone()).await;
     let b = spawn_js_mqtt_node(lb, vec![aa], dirb.clone()).await;
-    for _ in 0..200 {
+    for _ in 0..400 {
         if a.server.num_routes() == 1 && b.server.num_routes() == 1 {
             break;
         }
@@ -1221,7 +1221,7 @@ async fn persistent_session_propagates_across_cluster() {
     let dirb = mqtt_tmpdir("sessb");
     let a = spawn_js_mqtt_node(la, vec![ba], dira.clone()).await;
     let b = spawn_js_mqtt_node(lb, vec![aa], dirb.clone()).await;
-    for _ in 0..200 {
+    for _ in 0..400 {
         if a.server.num_routes() == 1 && b.server.num_routes() == 1 {
             break;
         }

@@ -40,7 +40,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -65,6 +65,10 @@ const MAX_ROUTE_WRITE_BATCH: usize = 4 * 1024 * 1024;
 pub struct Route {
     pub id: u64,
     pub remote_server_id: String,
+    /// True on the connection WE dialed (Go: c.route.didSolicit) — the
+    /// duplicate-route tie-break yields solicited conns on the smaller
+    /// server id.
+    pub did_solicit: bool,
     /// Peer advertised `headers: true` in its route INFO — it accepts HMSG
     /// frames, so we forward header-bearing messages with headers intact.
     pub peer_headers: bool,
@@ -88,9 +92,11 @@ pub struct Route {
 }
 
 impl Route {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         id: u64,
         remote_server_id: String,
+        did_solicit: bool,
         peer_headers: bool,
         pool_idx: u16,
         no_pool: bool,
@@ -100,6 +106,7 @@ impl Route {
         Self {
             id,
             remote_server_id,
+            did_solicit,
             peer_headers,
             pool_idx,
             no_pool,
@@ -375,7 +382,16 @@ pub async fn dial_loop(server: Arc<Server>, addr: String) {
                 tracing::debug!(%addr, error = %e, "route dial failed, retrying");
             }
         }
-        tokio::time::sleep(REDIAL_DELAY).await;
+        // Jittered redial (Go randomizes its route reconnect delays for
+        // the same reason): when both nodes dial each other, duplicate
+        // dedup can transiently drop BOTH directions, and identical retry
+        // phases would just re-collide — the jitter breaks the symmetry
+        // so the next round lands in the peer's empty-map window.
+        let jitter = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.subsec_millis() as u64 % 1500)
+            .unwrap_or(0);
+        tokio::time::sleep(REDIAL_DELAY + Duration::from_millis(jitter)).await;
     }
 }
 
@@ -868,6 +884,7 @@ where
                                 route_id,
                                 &pending_info,
                                 my_idx,
+                                did_solicit,
                                 &tx,
                                 &heartbeat_tx,
                                 Arc::clone(&shutdown),
@@ -902,6 +919,7 @@ where
                                     route_id,
                                     &Some(info.clone()),
                                     my_idx,
+                                    did_solicit,
                                     &tx,
                                     &heartbeat_tx,
                                     Arc::clone(&shutdown),
@@ -1061,6 +1079,7 @@ fn register_route(
     route_id: u64,
     info: &Option<serde_json::Value>,
     my_idx: Option<u16>,
+    did_solicit: bool,
     tx: &mpsc::Sender<Bytes>,
     heartbeat_tx: &mpsc::Sender<Bytes>,
     shutdown: Arc<Notify>,
@@ -1109,6 +1128,7 @@ fn register_route(
     let r = Arc::new(Route::new(
         route_id,
         remote_id.clone(),
+        did_solicit,
         v["headers"].as_bool().unwrap_or(false),
         pool_idx,
         no_pool,
@@ -2265,7 +2285,7 @@ mod tests {
     #[test]
     fn route_interest_roundtrip() {
         let (tx, _rx) = mpsc::channel(16);
-        let r = Route::new(1, "peer".into(), true, 0, true, None, tx);
+        let r = Route::new(1, "peer".into(), false, true, 0, true, None, tx);
         assert!(!r.has_interest("$G", "foo.bar"));
         r.apply_rs_plus("$G".into(), "foo.*".to_string(), None, 1);
         assert!(r.has_interest("$G", "foo.bar"));
