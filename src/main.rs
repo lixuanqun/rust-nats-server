@@ -31,6 +31,9 @@ OPTIONS:
                                 (repeatable)
     -c, --cluster-port <PORT>   Accept route connections on PORT
         --cluster-name <NAME>   Cluster name (default: rust-nats-cluster)
+        --cluster-pool-size <N> Route connections per server pair (Go's
+                                cluster.pool_size; default 1, -1 disables
+                                pooling; pairs use max of both sides)
         --route <URL>           Remote route to dial, e.g. nats://host:6222
                                 (repeatable)
         --cluster-tls-cert <F>  PEM cert chain for route TLS (encrypts all
@@ -245,6 +248,12 @@ fn parse_args() -> Result<Options> {
             }
             "--cluster-name" => {
                 o.cluster_name = args.next().context("--cluster-name requires a value")?;
+            }
+            "--cluster-pool-size" => {
+                let v = args
+                    .next()
+                    .context("--cluster-pool-size requires a value")?;
+                o.cluster_pool_size = v.parse().context("invalid cluster pool size")?;
             }
             "--route" => {
                 let v = args.next().context("--route requires a value")?;

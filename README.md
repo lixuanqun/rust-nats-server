@@ -75,6 +75,7 @@ with environment — treat these as a baseline, not a verdict.
 | Clustering (full-mesh routes, interest propagation, resync on reconnect) | ✅ |
 | Route wire-compat with Go `nats-server` (mixed clusters, HMSG headers, CI-verified) | ✅ |
 | Route compression (`--cluster-compression`, Go's s2 framing + delayed-INFO handshake, asymmetric levels Go-interop both directions) | ✅ |
+| Route pooling (`--cluster-pool-size`, Go 2.10+: FNV per-account conn split, chained dials, mixed-size rolling upgrades, dedicated `route_account` conns accepted) | ✅ |
 | Gateways / Super Cluster (`--gateway-name/--gateway-listen/--gateway-remote`, multi-account, gossip mesh discovery, user/pass auth + reject-unknown, Go-interop both directions) | ✅ |
 | Leaf nodes (`--leaf-listen` hub / `--leaf-remote` spoke, Go-interop both directions) | ✅ |
 | TLS for leafnodes (`--leaf-tls-cert/--leaf-tls-key/--leaf-tls-ca`, Go-interop verified) | ✅ |
@@ -454,12 +455,35 @@ Go acceptor completes route registration only on that second INFO
 (`addRoute`'s `sendDelayedInfo` path). Compression layers inside route TLS
 when both are enabled.
 
+**Route pooling** (`--cluster-pool-size`, Go's `cluster.pool_size`) spreads
+a server pair's traffic over several route connections: each account's
+interest and messages ride the connection at `FNV32a(account) % pool_size`
+(the exact hash Go uses — verified against golden vectors), so hot accounts
+stop head-of-line-blocking the others. The wire protocol matches Go 2.10+
+frame for frame: the route INFO advertises `route_pool_size` (and the
+solicitor's delayed INFO carries its assigned `route_pool_idx`, omitted at
+0 like Go's omitempty); pool connections are chained by the solicitor —
+register, immediate `PING`, dial the next free slot on the `PONG` — up to
+`effective = max(our size, peer size)` (Go's rolling-upgrade rule); a peer
+that advertises no size pins the pair to one legacy no-pool connection
+carrying every account (`--cluster-pool-size -1` disables pooling on our
+side entirely). Go's pinned-account dedicated connections
+(`route_account`, e.g. its default `$SYS` route) are accepted, registered
+outside the pool's index space, and speak Go's account-omitted RS±/RMSG
+form (the receiver injects the connection's account, exactly like Go's
+`c.route.accName` prepend). Gateway-config floods and JetStream metadata
+sync run once per remote on the idx-0 connection (Go's `doOnce`). Our
+default size is 1 (Go's is 3); mixed rust/Go clusters still pool up to
+Go's size because the effective size is the max.
+
 ### Mixed clusters with the real Go nats-server
 
-The route protocol is **wire-compatible** with the official Go server
-(classic no-pool mode: our INFO omits `route_pool_size`, so modern Go
-servers accept us as a route peer). A rust-nats-server can join a Go
-cluster in either direction — Go dials us, or we dial Go:
+The route protocol is **wire-compatible** with the official Go server —
+including Go's default route pooling: our INFO advertises
+`route_pool_size`, so a modern Go server pools routes with us
+(`effective = max` of both sides) instead of falling back to the legacy
+single connection. A rust-nats-server can join a Go cluster in either
+direction — Go dials us, or we dial Go:
 
 ```bash
 # Go server (go.conf: cluster { name: "c1"  listen: 127.0.0.1:6222 })
@@ -470,9 +494,11 @@ cargo run -- --port 4223 --cluster-name c1 --route nats://127.0.0.1:6222
 
 This is verified end-to-end in CI (`go-compat` job) and locally via
 [`tests/compat/go_cluster_compat.py`](tests/compat/go_cluster_compat.py),
-which drives both dial directions — plaintext, TLS, and s2 compression
-(including asymmetric levels: Go `s2_best` ↔ Rust `s2_fast`) — with the
-official `nats-py` client (6 scenarios × 8 checks):
+which drives both dial directions — plaintext, TLS, s2 compression
+(including asymmetric levels: Go `s2_best` ↔ Rust `s2_fast`) — and both
+pooling directions (rust chaining Go's default pool of 3; Go chaining 3
+pool conns PLUS its dedicated `$SYS` route into rust), with the official
+`nats-py` client (8 scenarios, 66 checks):
 
 ```
 PASS  A(rust-dials-go): rust -> go  wildcard '>' pubsub
@@ -788,9 +814,9 @@ Design notes:
 1. **Phase 2**: NKey/JWT accounts, route TLS, route pooling.
 2. **Phase 3**: JetStream (WAL-based storage + Raft replicas via `openraft`), KV, object store.
 3. **Later**: MQTT session persistence (clean_session=0), multi-account
-   gateways, gossip-driven gateway discovery and gateway auth — all
-   delivered; remaining candidates are route pooling and gateway TLS
-   pinned certs.
+   gateways, gossip-driven gateway discovery, gateway auth and route
+   pooling — all delivered; the remaining candidate is gateway TLS
+   pinned certs / cert-subject auth (TLSMap).
 
 ## License
 

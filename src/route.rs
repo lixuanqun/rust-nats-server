@@ -39,6 +39,7 @@
 //! so dial retries after an outage converge without client involvement.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -68,6 +69,20 @@ pub struct Route {
     /// Peer advertised `headers: true` in its route INFO — it accepts HMSG
     /// frames, so we forward header-bearing messages with headers intact.
     pub peer_headers: bool,
+    /// Position in the per-remote pool (Go's route_pool_idx): account
+    /// interest and frames for account A ride the conn at
+    /// `FNV32a(A) % pool_size`. Always 0 for legacy/no-pool conns.
+    pub pool_idx: u16,
+    /// The peer advertised no `route_pool_size` (pre-2.10 server or
+    /// pooling disabled): this conn carries ALL accounts (Go's noPool).
+    pub no_pool: bool,
+    /// Go's per-account dedicated route (`route_account` in the peer's
+    /// INFO, e.g. its pinned $SYS): carries only that account's traffic
+    /// and never counts toward the pool.
+    pub dedicated_account: Option<String>,
+    /// Set when this solicited conn should trigger the next chained pool
+    /// dial upon its first PONG (Go: c.route.startNewRoute).
+    chain_armed: AtomicBool,
     tx: mpsc::Sender<Bytes>,
     /// Interest advertised by the peer, per account.
     interest: RwLock<HashMap<String, Sublist>>,
@@ -77,15 +92,38 @@ pub struct Route {
 }
 
 impl Route {
-    fn new(id: u64, remote_server_id: String, peer_headers: bool, tx: mpsc::Sender<Bytes>) -> Self {
+    fn new(
+        id: u64,
+        remote_server_id: String,
+        peer_headers: bool,
+        pool_idx: u16,
+        no_pool: bool,
+        dedicated_account: Option<String>,
+        tx: mpsc::Sender<Bytes>,
+    ) -> Self {
         Self {
             id,
             remote_server_id,
             peer_headers,
+            pool_idx,
+            no_pool,
+            dedicated_account,
+            chain_armed: AtomicBool::new(false),
             tx,
             interest: RwLock::new(HashMap::new()),
             remote_subs: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Arm the chained pool dial (Go: addRoute sets startNewRoute and
+    /// pings; the PONG handler dials the next pool connection).
+    pub fn arm_chain(&self) {
+        self.chain_armed.store(true, Ordering::SeqCst);
+    }
+
+    /// Consume the chain arming; true once per registration.
+    pub fn take_chain(&self) -> bool {
+        self.chain_armed.swap(false, Ordering::SeqCst)
     }
 
     /// Does the peer have any subscription matching this concrete subject
@@ -288,7 +326,20 @@ pub fn normalize_url(url: &str) -> Option<String> {
     Some(u.to_string())
 }
 
+/// Spawn a route dial loop. A plain (non-async) wrapper so the Send
+/// inference of steady_route's future does not recurse through
+/// dial_loop → handle_route → steady_route (the chained pool dial is
+/// spawned from inside the steady loop's PONG arm).
+fn spawn_route_dial(server: Arc<Server>, addr: String) {
+    tokio::spawn(async move {
+        dial_loop(server, addr).await;
+    });
+}
+
 /// Outbound route: connect, serve until the connection drops, retry forever.
+/// Also drives route pooling: a registered solicited conn chains the next
+/// pool dial from its first PONG (Go's startNewRoute), spawning this same
+/// loop; when the remote's pool is already full, the loop exits cleanly.
 pub async fn dial_loop(server: Arc<Server>, addr: String) {
     loop {
         match TcpStream::connect(&addr).await {
@@ -306,14 +357,24 @@ pub async fn dial_loop(server: Arc<Server>, addr: String) {
                             })
                             .expect("localhost is a valid server name");
                         match conn.connect(name, stream).await {
-                            Ok(tls) => handle_route(Arc::clone(&server), tls, true).await,
+                            Ok(tls) => {
+                                handle_route(Arc::clone(&server), tls, true, Some(addr.clone()))
+                                    .await
+                            }
                             Err(e) => Err(format!("route TLS handshake failed: {}", e)),
                         }
                     }
-                    None => handle_route(Arc::clone(&server), stream, true).await,
+                    None => {
+                        handle_route(Arc::clone(&server), stream, true, Some(addr.clone())).await
+                    }
                 };
-                if let Err(e) = result {
-                    tracing::warn!(%addr, error = %e, "route closed");
+                match result {
+                    // The remote's pool is full — this dialer is surplus
+                    // (a racing chained dial or an inbound conn already
+                    // occupies every slot). Exit without retrying.
+                    Ok(false) => break,
+                    Ok(true) => {}
+                    Err(e) => tracing::warn!(%addr, error = %e, "route closed"),
                 }
             }
             Err(e) => {
@@ -336,10 +397,10 @@ pub async fn accept_routes(server: Arc<Server>, listener: TcpListener) -> std::i
             // Cluster TLS: handshake first, route protocol inside the tunnel.
             let result = match &srv.route_tls_acceptor {
                 Some(acc) => match acc.accept(stream).await {
-                    Ok(tls) => handle_route(srv, tls, false).await,
+                    Ok(tls) => handle_route(srv, tls, false, None).await,
                     Err(e) => Err(format!("route TLS handshake failed: {}", e)),
                 },
-                None => handle_route(srv, stream, false).await,
+                None => handle_route(srv, stream, false, None).await,
             };
             if let Err(e) = result {
                 tracing::debug!(%peer, error = %e, "route closed");
@@ -350,7 +411,16 @@ pub async fn accept_routes(server: Arc<Server>, listener: TcpListener) -> std::i
 
 /// Drive one route connection through handshake and steady state. The
 /// stream is plain TCP or an established TLS tunnel (cluster TLS).
-async fn handle_route<S>(server: Arc<Server>, stream: S, did_solicit: bool) -> Result<(), String>
+/// `chain_addr`: solicitor redial address — the next pool connection is
+/// spawned from the first PONG (Go's startNewRoute chaining).
+/// Returns Ok(false) when the remote's pool is already full and the
+/// dialer must NOT retry; Ok(true)/Err follow the normal redial rules.
+async fn handle_route<S>(
+    server: Arc<Server>,
+    stream: S,
+    did_solicit: bool,
+    chain_addr: Option<String>,
+) -> Result<bool, String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -358,15 +428,18 @@ where
     let route_id = server.next_route_id();
     let cfg_mode = server.opts.cluster_compression.as_deref().unwrap_or("");
     let want = needs_compression(cfg_mode);
+    // Go's solicitor sends its plaintext CONNECT the instant the
+    // connection is up (createRoute, before any negotiation), and Go's
+    // parser rejects INFO-before-CONNECT on ROUTER connections with an
+    // Authorization Violation. With pooling enabled (PoolSize >= 1 — Go's
+    // routeShouldDelayInfo) the solicitor's own INFO is DELAYED until the
+    // peer's INFO#1 has been read, so it can carry the assigned
+    // route_pool_idx and the peer's size can shape the effective pool.
+    let pool_on = server.opts.cluster_pool_size >= 1;
     let (rd, mut wr) = tokio::io::split(stream);
 
     if did_solicit {
-        // Go's solicitor sends its plaintext CONNECT the instant the
-        // connection is up (createRoute, before any negotiation), and Go's
-        // parser rejects INFO-before-CONNECT on ROUTER connections with an
-        // Authorization Violation — CONNECT always travels plaintext and
-        // first when we are compression-aware too.
-        if want {
+        if want || pool_on {
             let connect = format!("CONNECT {}\r\n", route_connect_json(&server));
             wr.write_all(connect.as_bytes())
                 .await
@@ -374,64 +447,116 @@ where
             wr.flush()
                 .await
                 .map_err(|e| format!("cannot flush route CONNECT: {}", e))?;
-            // Then negotiate on the acceptor's INFO#1: send our plaintext
-            // INFO#2, flush, switch to s2 framing, and read the acceptor's
-            // COMPRESSED INFO#2 (Go parity: negotiateRouteCompression).
             let (rd, line1, lo0) = peek_line(rd, "route INFO").await?;
-            let rcm = info_compression(&line1)
-                .ok_or_else(|| format!("expected route INFO, got: {}", line1.trim()))?;
-            if let Some(sel) = select_compression_mode(cfg_mode, &rcm)? {
-                let resolved = resolve_auto(&sel, start.elapsed());
-                let info2 = format!(
-                    "INFO {}\r\n",
-                    route_info_json(&server, Some(&announce_mode(cfg_mode, &resolved)))
-                );
-                wr.write_all(info2.as_bytes())
-                    .await
-                    .map_err(|e| format!("cannot send route INFO#2: {}", e))?;
-                wr.flush()
-                    .await
-                    .map_err(|e| format!("cannot flush route INFO#2: {}", e))?;
-                let cw = S2Writer::new(wr, level_for(&resolved));
-                let cr = S2Reader::with_leftover(rd, lo0);
-                let (cr, line2, lo1) = peek_line(cr, "compressed route INFO").await?;
-                if !line2.starts_with("INFO ") {
-                    return Err(format!(
-                        "expected compressed route INFO, got: {}",
-                        line2.trim()
-                    ));
+            // Pool bookkeeping from the peer's INFO#1: bail when the pool
+            // is already full (racing chained dials), else claim the
+            // lowest free index for our delayed INFO.
+            let mut my_idx: Option<u16> = None;
+            if pool_on {
+                if let Some((remote_id, peer_size)) = parse_route_info_id_size(&line1) {
+                    let eff = effective_pool(server.opts.cluster_pool_size, peer_size);
+                    if server.route_count_for(&remote_id) >= eff as usize {
+                        return Ok(false);
+                    }
+                    match server.route_free_idx(&remote_id, eff) {
+                        Some(i) => my_idx = Some(i),
+                        None => return Ok(false),
+                    }
                 }
-                // Feed both INFOs back to the steady-state parser (the
-                // first registers the route; the second is ignored).
+            }
+            if want {
+                // Negotiate on the acceptor's INFO#1: send our plaintext
+                // INFO#2, flush, switch to s2 framing, and read the
+                // acceptor's COMPRESSED INFO#2 (Go parity:
+                // negotiateRouteCompression).
+                let rcm = info_compression(&line1)
+                    .ok_or_else(|| format!("expected route INFO, got: {}", line1.trim()))?;
+                if let Some(sel) = select_compression_mode(cfg_mode, &rcm)? {
+                    let resolved = resolve_auto(&sel, start.elapsed());
+                    let info2 = format!(
+                        "INFO {}\r\n",
+                        route_info_json(&server, Some(&announce_mode(cfg_mode, &resolved)), my_idx)
+                    );
+                    wr.write_all(info2.as_bytes())
+                        .await
+                        .map_err(|e| format!("cannot send route INFO#2: {}", e))?;
+                    wr.flush()
+                        .await
+                        .map_err(|e| format!("cannot flush route INFO#2: {}", e))?;
+                    let cw = S2Writer::new(wr, level_for(&resolved));
+                    let cr = S2Reader::with_leftover(rd, lo0);
+                    let (cr, line2, lo1) = peek_line(cr, "compressed route INFO").await?;
+                    if !line2.starts_with("INFO ") {
+                        return Err(format!(
+                            "expected compressed route INFO, got: {}",
+                            line2.trim()
+                        ));
+                    }
+                    // Feed both INFOs back to the steady-state parser (the
+                    // first registers the route; the second is ignored).
+                    let mut initial = line1.into_bytes();
+                    initial.extend_from_slice(line2.as_bytes());
+                    initial.extend_from_slice(&lo1);
+                    tracing::info!(mode = %resolved, "route compression enabled (solicit)");
+                    // Go parity (addRoute's sendDelayedInfo): after
+                    // consuming the acceptor's compressed INFO#2, the
+                    // solicitor sends its delayed initial INFO AGAIN — now
+                    // through the s2 writer, carrying route_pool_idx. The
+                    // Go acceptor only completes route registration when
+                    // this second INFO arrives.
+                    let handshake = format!(
+                        "INFO {}\r\n",
+                        route_info_json(&server, Some(&announce_mode(cfg_mode, &resolved)), my_idx)
+                    );
+                    return steady_route(
+                        Arc::clone(&server),
+                        route_id,
+                        true,
+                        cr,
+                        cw,
+                        initial,
+                        handshake,
+                        my_idx,
+                        chain_addr,
+                    )
+                    .await
+                    .map(|_| true);
+                }
+                // Negotiated off (peer silent/off/accept-vs-accept): plain
+                // flow; CONNECT is already out, so only our delayed INFO
+                // remains.
                 let mut initial = line1.into_bytes();
-                initial.extend_from_slice(line2.as_bytes());
-                initial.extend_from_slice(&lo1);
-                tracing::info!(mode = %resolved, "route compression enabled (solicit)");
-                // Go parity (addRoute's sendDelayedInfo): after consuming
-                // the acceptor's compressed INFO#2, the solicitor sends
-                // its delayed initial INFO AGAIN — now through the s2
-                // writer. The Go acceptor only completes route
-                // registration when this second INFO arrives.
+                initial.extend_from_slice(&lo0);
                 let handshake = format!(
                     "INFO {}\r\n",
-                    route_info_json(&server, Some(&announce_mode(cfg_mode, &resolved)))
+                    route_info_json(&server, Some(cfg_mode), my_idx)
                 );
                 return steady_route(
                     Arc::clone(&server),
                     route_id,
                     true,
-                    cr,
-                    cw,
+                    rd,
+                    wr,
                     initial,
                     handshake,
+                    my_idx,
+                    chain_addr,
                 )
-                .await;
+                .await
+                .map(|_| true);
             }
-            // Negotiated off (peer silent/off/accept-vs-accept): plain
-            // flow; CONNECT is already out, so only our INFO remains.
+            // Plain pool mode: our delayed INFO (carrying the assigned
+            // route_pool_idx) goes out now that the peer's INFO#1 has been
+            // read — Go's exact non-compressed pooled-solicitor shape.
+            let info = format!("INFO {}\r\n", route_info_json(&server, None, my_idx));
+            wr.write_all(info.as_bytes())
+                .await
+                .map_err(|e| format!("cannot send route INFO: {}", e))?;
+            wr.flush()
+                .await
+                .map_err(|e| format!("cannot flush route INFO: {}", e))?;
             let mut initial = line1.into_bytes();
             initial.extend_from_slice(&lo0);
-            let handshake = format!("INFO {}\r\n", route_info_json(&server, Some(cfg_mode)));
             return steady_route(
                 Arc::clone(&server),
                 route_id,
@@ -439,15 +564,19 @@ where
                 rd,
                 wr,
                 initial,
-                handshake,
+                String::new(),
+                my_idx,
+                chain_addr,
             )
-            .await;
+            .await
+            .map(|_| true);
         }
-        // Not configured: speak immediately (CONNECT then INFO, Go order).
+        // Legacy (pooling disabled, no compression): speak immediately
+        // (CONNECT then INFO, Go order).
         let handshake = format!(
             "CONNECT {}\r\nINFO {}\r\n",
             route_connect_json(&server),
-            route_info_json(&server, None)
+            route_info_json(&server, None, None)
         );
         return steady_route(
             Arc::clone(&server),
@@ -457,16 +586,21 @@ where
             wr,
             Vec::new(),
             handshake,
+            None,
+            chain_addr,
         )
-        .await;
+        .await
+        .map(|_| true);
     }
 
     // Acceptor: INFO#1 goes out first, always plaintext. The compression
     // field announces our configured mode (Go announces it whenever the
-    // mode is not "not supported", including "off").
+    // mode is not "not supported", including "off"); route_pool_size is
+    // advertised when pooling is enabled — but never a route_pool_idx
+    // (Go: the acceptor's initial INFO must not carry one).
     let info1 = format!(
         "INFO {}\r\n",
-        route_info_json(&server, server.opts.cluster_compression.as_deref())
+        route_info_json(&server, server.opts.cluster_compression.as_deref(), None)
     );
     wr.write_all(info1.as_bytes())
         .await
@@ -481,6 +615,11 @@ where
     // previous buffer's bytes outside the returned reader.
     let mut br = tokio::io::BufReader::new(rd);
     let mut prefix: Vec<u8> = Vec::new();
+    // The negotiated-compression branch registers from the peer's DELAYED
+    // INFO#3 (Go parity: its INFO#2 only feeds the negotiation, while the
+    // pool idx rides INFO#3) — so it must not see the INFO lines in its
+    // initial parse; keep a CONNECT-only prefix variant for it.
+    let mut prefix_no_info: Vec<u8> = Vec::new();
     let mut line1 = String::new();
     tokio::time::timeout(Duration::from_secs(10), br.read_line(&mut line1))
         .await
@@ -493,19 +632,24 @@ where
     let mut info_line: Option<String> = None;
     if line1.starts_with("INFO ") {
         info_line = Some(line1);
-    } else if want && line1.starts_with("CONNECT ") {
-        // The solicitor's plaintext INFO#2 follows its CONNECT.
-        let mut line2 = String::new();
-        tokio::time::timeout(Duration::from_secs(10), br.read_line(&mut line2))
-            .await
-            .map_err(|_| "timed out waiting for route INFO#2".to_string())?
-            .map_err(|e| format!("route read error: {}", e))?;
-        if line2.is_empty() {
-            return Err("route closed before INFO#2".into());
-        }
-        prefix.extend_from_slice(line2.as_bytes());
-        if line2.starts_with("INFO ") {
-            info_line = Some(line2);
+    } else {
+        prefix_no_info.extend_from_slice(prefix.as_slice());
+        if want && line1.starts_with("CONNECT ") {
+            // The solicitor's plaintext INFO#2 follows its CONNECT.
+            let mut line2 = String::new();
+            tokio::time::timeout(Duration::from_secs(10), br.read_line(&mut line2))
+                .await
+                .map_err(|_| "timed out waiting for route INFO#2".to_string())?
+                .map_err(|e| format!("route read error: {}", e))?;
+            if line2.is_empty() {
+                return Err("route closed before INFO#2".into());
+            }
+            prefix.extend_from_slice(line2.as_bytes());
+            if line2.starts_with("INFO ") {
+                info_line = Some(line2);
+            } else {
+                prefix_no_info.extend_from_slice(line2.as_bytes());
+            }
         }
     }
     let leftover = br.buffer().to_vec();
@@ -521,7 +665,7 @@ where
                 let mut cw = S2Writer::new(wr, level_for(&resolved));
                 let info2 = format!(
                     "INFO {}\r\n",
-                    route_info_json(&server, Some(&announce_mode(cfg_mode, &resolved)))
+                    route_info_json(&server, Some(&announce_mode(cfg_mode, &resolved)), None)
                 );
                 cw.write_all(info2.as_bytes())
                     .await
@@ -531,20 +675,27 @@ where
                     .map_err(|e| format!("cannot flush compressed route INFO: {}", e))?;
                 let cr = S2Reader::with_leftover(rd, leftover);
                 tracing::info!(mode = %resolved, "route compression enabled (accept)");
+                // Registration waits for the peer's delayed INFO#3 on the
+                // compressed stream (it carries route_pool_idx).
                 return steady_route(
                     Arc::clone(&server),
                     route_id,
                     false,
                     cr,
                     cw,
-                    prefix,
+                    prefix_no_info,
                     String::new(),
+                    None,
+                    None,
                 )
-                .await;
+                .await
+                .map(|_| true);
             }
         }
     }
-    // Plain acceptor: the consumed lines go back through the parser.
+    // Plain acceptor: the consumed lines go back through the parser (the
+    // peer's INFO here is its delayed pool INFO or the legacy immediate
+    // one — either way it carries the registration data).
     prefix.extend_from_slice(&leftover);
     steady_route(
         Arc::clone(&server),
@@ -554,8 +705,11 @@ where
         wr,
         prefix,
         String::new(),
+        None,
+        None,
     )
     .await
+    .map(|_| true)
 }
 
 /// Read one line (with timeout) and return the reader, the line, and any
@@ -602,6 +756,8 @@ async fn steady_route<R, W>(
     wr: W,
     initial: Vec<u8>,
     handshake: String,
+    my_idx: Option<u16>,
+    chain: Option<String>,
 ) -> Result<(), String>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -675,14 +831,23 @@ where
                         }
                         pending_info = Some(v);
                         if got_connect {
-                            route = Some(register_route(
+                            let r = register_route(
                                 &server,
                                 route_id,
                                 &pending_info,
+                                my_idx,
                                 &tx,
                                 &heartbeat_tx,
                                 Arc::clone(&shutdown),
-                            )?);
+                            )?;
+                            if let Some(acc) = &r.dedicated_account {
+                                // Go: frames on a dedicated conn omit the
+                                // account token; the parser injects the
+                                // conn's account (c.route.accName).
+                                parser.set_dedicated(Some(acc.clone()));
+                            }
+                            arm_pool_chain(&server, &r, did_solicit, &heartbeat_tx);
+                            route = Some(r);
                         }
                     }
                     RouteCommand::Connect(json) => {
@@ -700,14 +865,20 @@ where
                         }
                         if let Some(info) = &pending_info {
                             if route.is_none() {
-                                route = Some(register_route(
+                                let r = register_route(
                                     &server,
                                     route_id,
                                     &Some(info.clone()),
+                                    my_idx,
                                     &tx,
                                     &heartbeat_tx,
                                     Arc::clone(&shutdown),
-                                )?);
+                                )?;
+                                if let Some(acc) = &r.dedicated_account {
+                                    parser.set_dedicated(Some(acc.clone()));
+                                }
+                                arm_pool_chain(&server, &r, did_solicit, &heartbeat_tx);
+                                route = Some(r);
                             }
                         }
                     }
@@ -801,7 +972,17 @@ where
                     RouteCommand::Ping => {
                         let _ = tx.try_send(Bytes::from_static(b"PONG\r\n"));
                     }
-                    RouteCommand::Pong | RouteCommand::Ok => {}
+                    RouteCommand::Pong | RouteCommand::Ok => {
+                        // Pool chaining (Go: processPong → startNewRoute):
+                        // the first PONG on a freshly registered solicited
+                        // pool conn proves the peer accepted us, and the
+                        // next pool slot gets dialed.
+                        if let (Some(r), Some(addr)) = (route.as_ref(), chain.as_ref()) {
+                            if r.take_chain() {
+                                spawn_route_dial(Arc::clone(&server), addr.clone());
+                            }
+                        }
+                    }
                     RouteCommand::Err(msg) => {
                         return Err(format!("peer sent -ERR {}", msg));
                     }
@@ -827,12 +1008,36 @@ where
     result
 }
 
+/// Go: addRoute arms startNewRoute and sends an immediate PING on a fresh
+/// solicited pool conn; the PONG handler then dials the next pool slot
+/// (`if pool && didSolicit && sz != effectivePoolSize`).
+fn arm_pool_chain(
+    server: &Server,
+    r: &Route,
+    did_solicit: bool,
+    heartbeat_tx: &mpsc::Sender<Bytes>,
+) {
+    if did_solicit
+        && !r.no_pool
+        && r.dedicated_account.is_none()
+        && server.route_pool_wants_more(&r.remote_server_id)
+    {
+        r.arm_chain();
+        let _ = heartbeat_tx.try_send(Bytes::from_static(b"PING\r\n"));
+    }
+}
+
 /// Validate the peer INFO and register + resynchronize the route.
+/// `my_idx`: the solicitor's own pool index for this conn (assigned in
+/// handle_route before our delayed INFO went out); the acceptor passes
+/// None and takes the idx from the peer's INFO (Go: addRoute places
+/// non-solicited conns at info.RoutePoolIdx).
 #[allow(clippy::too_many_arguments)]
 fn register_route(
     server: &Server,
     route_id: u64,
     info: &Option<serde_json::Value>,
+    my_idx: Option<u16>,
     tx: &mpsc::Sender<Bytes>,
     heartbeat_tx: &mpsc::Sender<Bytes>,
     shutdown: Arc<Notify>,
@@ -856,33 +1061,65 @@ fn register_route(
     // announcement, not a claim about the live framing (Go negotiates via
     // the double-INFO exchange and never rejects on this field), so it is
     // intentionally not validated here.
+    // Pool identity (Go: route_account marks a dedicated per-account conn;
+    // a missing route_pool_size marks a legacy/no-pool peer; the idx comes
+    // from our own assignment when soliciting, else from the peer's INFO).
+    let dedicated = v
+        .get("route_account")
+        .and_then(|a| a.as_str())
+        .filter(|a| !a.is_empty())
+        .map(String::from);
+    let peer_size = v
+        .get("route_pool_size")
+        .and_then(|s| s.as_i64())
+        .unwrap_or(0)
+        .max(0) as u16;
+    let no_pool = peer_size == 0;
+    let pool_idx = match (&my_idx, &dedicated) {
+        (_, Some(_)) => 0, // dedicated conns sit outside the pool
+        (Some(i), None) => *i,
+        (None, None) => v
+            .get("route_pool_idx")
+            .and_then(|i| i.as_u64())
+            .unwrap_or(0) as u16,
+    };
     let r = Arc::new(Route::new(
         route_id,
-        remote_id,
+        remote_id.clone(),
         v["headers"].as_bool().unwrap_or(false),
+        pool_idx,
+        no_pool,
+        dedicated.clone(),
         tx.clone(),
     ));
     server
         .register_route(Arc::clone(&r))
         .map_err(|e| format!("duplicate route: {}", e))?;
+    server.set_remote_pool_size(&remote_id, peer_size);
     resync_interest(server, &r);
-    // Go: sendGatewayConfigsToRoute — a freshly joined cluster peer must
-    // learn every gateway we have an actual outbound connection to, so it
-    // can dial them itself (the super-cluster mesh spans the whole local
-    // cluster).
-    for (name, urls) in server.gw_urls_snapshot() {
-        if server.has_outbound_gateway(&name) {
-            r.send(Bytes::from(crate::gateway::gossip_info_frame(
-                server, &name, &urls, true,
-            )));
+    // Cluster-wide side effects run ONCE per remote on its first pool
+    // conn (Go's addRoute doOnce block): gateway configs and JetStream
+    // metadata sync ride the idx-0 (or no-pool) connection only.
+    if dedicated.is_none() && pool_idx == 0 {
+        // Go: sendGatewayConfigsToRoute — a freshly joined cluster peer
+        // must learn every gateway we have an actual outbound connection
+        // to, so it can dial them itself (the super-cluster mesh spans
+        // the whole local cluster).
+        for (name, urls) in server.gw_urls_snapshot() {
+            if server.has_outbound_gateway(&name) {
+                r.send(Bytes::from(crate::gateway::gossip_info_frame(
+                    server, &name, &urls, true,
+                )));
+            }
         }
-    }
-    // Full JetStream metadata sync, sent directly on the fresh route (not
-    // interest-matched: the peer's CTL advertisement may not have arrived
-    // yet). Both ends do this on registration; application is idempotent.
-    if let Some(js) = &server.js {
-        for frame in js.cluster_sync_frames(server) {
-            r.send(frame);
+        // Full JetStream metadata sync, sent directly on the fresh route
+        // (not interest-matched: the peer's CTL advertisement may not have
+        // arrived yet). Both ends do this on registration; application is
+        // idempotent.
+        if let Some(js) = &server.js {
+            for frame in js.cluster_sync_frames(server) {
+                r.send(frame);
+            }
         }
     }
     // Periodic heartbeat; exits on teardown signal or when the writer
@@ -943,22 +1180,39 @@ where
 
 /// Advertise all aggregated local interest (plus interest received from
 /// remote gateways) to a freshly registered route.
+/// Resync aggregated interest onto a freshly registered route, filtered
+/// by the conn's pool role (Go: sendSubsToRoute(c, idx) sends only the
+/// accounts whose routePoolIdx matches; a dedicated conn gets only its
+/// account; a no-pool conn gets everything).
 fn resync_interest(server: &Server, route: &Route) {
+    let size = server.opts.cluster_pool_size;
+    let wanted = |account: &str| -> bool {
+        if route.dedicated_account.is_some() {
+            // Dedicated conns speak the account-omitted wire form; we
+            // never pin accounts, so there is nothing to resync there.
+            return false;
+        }
+        route.no_pool || route_pool_idx(account, size) == route.pool_idx
+    };
     for (account, subject, queue, weight) in server.route_interest_snapshot() {
-        route.send(Bytes::from(rs_plus_frame(
-            &account,
-            &subject,
-            queue.as_deref(),
-            weight,
-        )));
+        if wanted(&account) {
+            route.send(Bytes::from(rs_plus_frame(
+                &account,
+                &subject,
+                queue.as_deref(),
+                weight,
+            )));
+        }
     }
     for (account, subject, queue, weight) in server.gw_interest_snapshot() {
-        route.send(Bytes::from(rs_plus_frame(
-            &account,
-            &subject,
-            queue.as_deref(),
-            weight,
-        )));
+        if wanted(&account) {
+            route.send(Bytes::from(rs_plus_frame(
+                &account,
+                &subject,
+                queue.as_deref(),
+                weight,
+            )));
+        }
     }
 }
 
@@ -1053,7 +1307,58 @@ pub fn hmsg_frame(
     Bytes::from(frame)
 }
 
-fn route_info_json(server: &Server, compression: Option<&str>) -> String {
+/// FNV-32a (Go's computeRoutePoolIdx hash): identical results on both
+/// implementations keep account→pool-index mapping consistent in mixed
+/// clusters.
+pub(crate) fn fnv32a(data: &[u8]) -> u32 {
+    let mut h: u32 = 2166136261;
+    for b in data {
+        h ^= *b as u32;
+        h = h.wrapping_mul(16777619);
+    }
+    h
+}
+
+/// Go's computeRoutePoolIdx: the pool connection index that carries an
+/// account's interest and messages. Always 0 when pooling is off/one.
+pub(crate) fn route_pool_idx(account: &str, pool_size: i32) -> u16 {
+    if pool_size <= 1 {
+        return 0;
+    }
+    (fnv32a(account.as_bytes()) % pool_size as u32) as u16
+}
+
+/// Go's effectivePoolSize: `max(ours, theirs)` — but pooling only engages
+/// when BOTH sides advertise it (own size >= 1 and the peer's INFO
+/// carried route_pool_size > 0); otherwise the pair stays on one legacy
+/// connection.
+pub(crate) fn effective_pool(own: i32, peer: u16) -> u16 {
+    if own < 1 || peer == 0 {
+        1
+    } else {
+        (own as u16).max(peer)
+    }
+}
+
+/// The peer's (server_id, advertised route_pool_size) from an INFO line;
+/// size 0 when the field is absent (legacy peer).
+fn parse_route_info_id_size(line: &str) -> Option<(String, u16)> {
+    let json = line.strip_prefix("INFO ")?;
+    let v: serde_json::Value = serde_json::from_str(json.trim()).ok()?;
+    let id = v.get("server_id")?.as_str()?.to_string();
+    let size = v
+        .get("route_pool_size")
+        .and_then(|s| s.as_i64())
+        .unwrap_or(0)
+        .max(0) as u16;
+    Some((id, size))
+}
+
+/// `pool_idx`: the sender's assigned pool index for this INFO (dialer's
+/// delayed INFO); `None` omits the field (Go: route_pool_idx omitempty —
+/// idx 0 travels absent). `route_pool_size` is advertised whenever
+/// pooling is enabled (Go: `if ps := opts.Cluster.PoolSize; ps > 0`).
+fn route_info_json(server: &Server, compression: Option<&str>, pool_idx: Option<u16>) -> String {
     let mut v = serde_json::json!({
         "server_id": server.server_id,
         "server_name": server.opts.server_name,
@@ -1072,6 +1377,12 @@ fn route_info_json(server: &Server, compression: Option<&str>) -> String {
     // announced/selected mode instead.
     if let Some(c) = compression {
         v["compression"] = serde_json::Value::String(c.to_string());
+    }
+    if server.opts.cluster_pool_size >= 1 {
+        v["route_pool_size"] = serde_json::json!(server.opts.cluster_pool_size);
+    }
+    if let Some(idx) = pool_idx.filter(|i| *i > 0) {
+        v["route_pool_idx"] = serde_json::json!(idx);
     }
     v.to_string()
 }
@@ -1186,6 +1497,12 @@ pub struct RouteParser {
     /// route connections must reject them (Go parser: 'A' is a parse error
     /// for ROUTER kind). Set true for gateway parsing.
     pub allow_a: bool,
+    /// Dedicated per-account route conn (Go's route_account, e.g. the
+    /// pinned $SYS conn): on such conns Go OMITS the account token from
+    /// RS±/RMSG frames and the receiver injects the conn's account before
+    /// parsing (c.route.accName prepend). Set once the peer's INFO
+    /// registers the conn as dedicated.
+    dedicated: Option<String>,
 }
 
 impl RouteParser {
@@ -1196,6 +1513,12 @@ impl RouteParser {
             allow_a: true,
             ..Default::default()
         }
+    }
+
+    /// Bind the parser to a dedicated per-account conn: account tokens
+    /// are implicit on those frames from now on.
+    pub fn set_dedicated(&mut self, account: Option<String>) {
+        self.dedicated = account;
     }
 
     pub fn parse(&mut self, data: &[u8]) -> Result<Vec<RouteCommand>, String> {
@@ -1249,7 +1572,7 @@ impl RouteParser {
                         self.line.extend_from_slice(&data[i..i + pos]);
                         i += pos + 1;
                         let raw = std::mem::take(&mut self.line);
-                        match process_line(&raw, self.allow_a)? {
+                        match process_line(&raw, self.allow_a, self.dedicated.as_deref())? {
                             RLineAction::None => RState::Op,
                             RLineAction::Cmd(c) => {
                                 out.push(c);
@@ -1324,7 +1647,7 @@ impl RouteParser {
     }
 }
 
-fn process_line(raw: &[u8], allow_a: bool) -> Result<RLineAction, String> {
+fn process_line(raw: &[u8], allow_a: bool, dedicated: Option<&str>) -> Result<RLineAction, String> {
     let text = String::from_utf8_lossy(raw);
     let text = text.trim_end_matches('\r').trim();
     if text.is_empty() {
@@ -1364,7 +1687,13 @@ fn process_line(raw: &[u8], allow_a: bool) -> Result<RLineAction, String> {
             }
         }
         "RS+" => {
-            let args: Vec<&str> = it.collect();
+            let mut args: Vec<&str> = it.collect();
+            if let Some(acc) = dedicated {
+                // Dedicated per-account conn: the account token is
+                // implicit in every frame (Go prepends c.route.accName
+                // before parsing the args).
+                args.insert(0, acc);
+            }
             match args.len() {
                 2 => RLineAction::Cmd(RouteCommand::RsPlus {
                     account: args[0].to_string(),
@@ -1382,7 +1711,10 @@ fn process_line(raw: &[u8], allow_a: bool) -> Result<RLineAction, String> {
             }
         }
         "RS-" => {
-            let args: Vec<&str> = it.collect();
+            let mut args: Vec<&str> = it.collect();
+            if let Some(acc) = dedicated {
+                args.insert(0, acc);
+            }
             match args.len() {
                 2 => RLineAction::Cmd(RouteCommand::RsMinus {
                     account: args[0].to_string(),
@@ -1398,7 +1730,10 @@ fn process_line(raw: &[u8], allow_a: bool) -> Result<RLineAction, String> {
             }
         }
         "RMSG" => {
-            let args: Vec<&str> = it.collect();
+            let mut args: Vec<&str> = it.collect();
+            if let Some(acc) = dedicated {
+                args.insert(0, acc);
+            }
             if args.len() < 3 {
                 return Err("RMSG takes account subject [reply] bytes".into());
             }
@@ -1449,7 +1784,10 @@ fn process_line(raw: &[u8], allow_a: bool) -> Result<RLineAction, String> {
         // HMSG mirrors RMSG with two trailing sizes: <hdr_len> <total_len>.
         // Go: processRoutedHeaderMsgArgs (server/route.go).
         "HMSG" => {
-            let args: Vec<&str> = it.collect();
+            let mut args: Vec<&str> = it.collect();
+            if let Some(acc) = dedicated {
+                args.insert(0, acc);
+            }
             if args.len() < 4 {
                 return Err("HMSG takes account subject [reply] hdr total".into());
             }
@@ -1511,6 +1849,104 @@ fn process_line(raw: &[u8], allow_a: bool) -> Result<RLineAction, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fnv32a_known_vectors() {
+        // Standard FNV-1a 32-bit test vectors — Go's computeRoutePoolIdx
+        // hashes account names with exactly this.
+        assert_eq!(fnv32a(b""), 0x811c9dc5);
+        assert_eq!(fnv32a(b"a"), 0xe40c292c);
+        assert_eq!(fnv32a(b"foobar"), 0xbf9cf968);
+    }
+
+    #[test]
+    fn pool_idx_semantics() {
+        // Pooling off / size 1: everything on conn 0.
+        assert_eq!(route_pool_idx("$G", -1), 0);
+        assert_eq!(route_pool_idx("ACC1", 1), 0);
+        // Size N: in range, deterministic, and Go-identical (FNV % N).
+        for size in [2i32, 3, 5, 8] {
+            for acc in ["$G", "ACC1", "ACC2", "$SYS", "some.long.account.name"] {
+                let idx = route_pool_idx(acc, size);
+                assert!((idx as i32) < size);
+                assert_eq!(idx, (fnv32a(acc.as_bytes()) % size as u32) as u16);
+            }
+        }
+        // Golden vectors from the REAL Go computeRoutePoolIdx (fnv.New32a
+        // over the account name, mod pool size):
+        //   $G: 3→2 5→3 | ACC1: 3→2 5→2 | ACC2: 3→2 5→0
+        //   $SYS: 3→0 5→0 | some.long.account.name: 3→0 5→2
+        assert_eq!(route_pool_idx("$G", 3), 2);
+        assert_eq!(route_pool_idx("$G", 5), 3);
+        assert_eq!(route_pool_idx("ACC1", 3), 2);
+        assert_eq!(route_pool_idx("ACC1", 5), 2);
+        assert_eq!(route_pool_idx("ACC2", 3), 2);
+        assert_eq!(route_pool_idx("ACC2", 5), 0);
+        assert_eq!(route_pool_idx("$SYS", 3), 0);
+        assert_eq!(route_pool_idx("$SYS", 5), 0);
+        assert_eq!(route_pool_idx("some.long.account.name", 3), 0);
+        assert_eq!(route_pool_idx("some.long.account.name", 5), 2);
+    }
+
+    #[test]
+    fn effective_pool_rules() {
+        // Either side not pooling → single legacy conn.
+        assert_eq!(effective_pool(-1, 3), 1);
+        assert_eq!(effective_pool(3, 0), 1);
+        // Both pooling → max (Go's rolling-upgrade semantics).
+        assert_eq!(effective_pool(1, 3), 3);
+        assert_eq!(effective_pool(3, 1), 3);
+        assert_eq!(effective_pool(3, 3), 3);
+    }
+
+    #[test]
+    fn dedicated_conn_injects_account() {
+        // Go: on a route_account conn every RS±/RMSG frame omits the
+        // account token; the receiver prepends the conn's account
+        // (c.route.accName) before parsing.
+        let mut p = RouteParser::default();
+        p.set_dedicated(Some("$SYS".to_string()));
+        let cmds = p.parse(b"RS+ $SYS.REQ.ACCOUNT.*.LEAFZ\r\n").unwrap();
+        assert!(
+            matches!(&cmds[0], RouteCommand::RsPlus { account, subject, .. }
+                if account == "$SYS" && subject == "$SYS.REQ.ACCOUNT.*.LEAFZ"),
+            "{:?}",
+            cmds
+        );
+        let cmds = p.parse(b"RS- $SYS.REQ.X\r\n").unwrap();
+        assert!(
+            matches!(&cmds[0], RouteCommand::RsMinus { account, subject, queue }
+                if account == "$SYS" && subject == "$SYS.REQ.X" && queue.is_none()),
+            "{:?}",
+            cmds
+        );
+        // The omitted-form RS- 2-token case that is ambiguous by count
+        // alone: on a dedicated conn it is (subject queue)...
+        let cmds = p.parse(b"RS- $SYS.REQ.Y qq\r\n").unwrap();
+        assert!(
+            matches!(&cmds[0], RouteCommand::RsMinus { account, subject, queue }
+                if account == "$SYS" && subject == "$SYS.REQ.Y" && queue.as_deref() == Some("qq")),
+            "{:?}",
+            cmds
+        );
+        // ...while on a normal conn the same line is (account subject).
+        let mut n = RouteParser::default();
+        let cmds = n.parse(b"RS- $SYS.REQ.Y qq\r\n").unwrap();
+        assert!(
+            matches!(&cmds[0], RouteCommand::RsMinus { account, subject, queue }
+                if account == "$SYS.REQ.Y" && subject == "qq" && queue.is_none()),
+            "{:?}",
+            cmds
+        );
+        // RMSG on a dedicated conn: account omitted, payload intact.
+        let cmds = p.parse(b"RMSG $SYS.REQ.SERVER.PING 2\r\nhi").unwrap();
+        assert!(
+            matches!(&cmds[0], RouteCommand::Rmsg { account, subject, payload, .. }
+                if account == "$SYS" && subject == "$SYS.REQ.SERVER.PING" && payload == b"hi"),
+            "{:?}",
+            cmds
+        );
+    }
 
     #[test]
     fn normalize_urls() {
@@ -1795,7 +2231,7 @@ mod tests {
     #[test]
     fn route_interest_roundtrip() {
         let (tx, _rx) = mpsc::channel(16);
-        let r = Route::new(1, "peer".into(), true, tx);
+        let r = Route::new(1, "peer".into(), true, 0, true, None, tx);
         assert!(!r.has_interest("$G", "foo.bar"));
         r.apply_rs_plus("$G".into(), "foo.*".to_string(), None, 1);
         assert!(r.has_interest("$G", "foo.bar"));

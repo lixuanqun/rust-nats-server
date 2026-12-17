@@ -871,7 +871,7 @@ fn register_outbound(
     let urls = info_urls(info);
     server.gw_merge_urls(gw_name, &urls);
     if !urls.is_empty() {
-        server.broadcast_route_frame(gossip_info_frame(server, gw_name, &urls, true));
+        server.broadcast_route_frame(None, gossip_info_frame(server, gw_name, &urls, true));
     }
     spawn_gw_heartbeat(heartbeat_tx, shutdown);
     tracing::info!(gateway = %gw_name, id = gw_id, remote_server = %g.remote_server_id, "outbound gateway registered");

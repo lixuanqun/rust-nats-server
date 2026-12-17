@@ -1,14 +1,25 @@
 """Mixed-cluster compatibility test: real Go nats-server <-> rust-nats-server.
 
-Four scenarios are run:
+Eight scenarios are run:
   A: rust-nats-server dials the Go server   (rust --route)
   B: Go server dials rust-nats-server       (go routes + rust --cluster-port)
   C: like A, with cluster TLS on both sides (requires openssl)
   D: like B, with cluster TLS on both sides (requires openssl)
+  E: like A with s2 route compression (asymmetric levels go=s2_best,
+     rust=s2_fast)
+  F: like B with s2 route compression (both s2_fast)
+  G: route POOLING, rust dials Go — the pair must form Go's default pool
+     of 3 connections (effective size = max of both sides) and split
+     per-account interest across them
+  H: route POOLING, Go dials rust — Go chains 3 pool conns PLUS its
+     dedicated $SYS route (configured remotes get pinned-account conns);
+     rust must register all 4 and keep the dedicated conn out of the pool
 
 Each scenario verifies: wildcard pub/sub in both directions, a cross-route
 queue group (members on each side), request/reply across the route, and
-header-bearing messages across the route (HMSG).
+header-bearing messages across the route (HMSG). Since B14 every scenario
+additionally runs over pooled route connections (Go's default pool_size
+is 3; rust advertises its own size and chains to the effective max).
 
 Usage:
     cargo build                                   # once
@@ -57,6 +68,36 @@ def wait_route(rust_monitor_port: int, timeout: float = 25.0) -> bool:
             with urllib.request.urlopen(url, timeout=2) as r:
                 v = json.load(r)
                 if v.get("routes", 0) >= 1:
+                    return True
+        except Exception:
+            pass
+        time.sleep(0.25)
+    return False
+
+
+def wait_routes_at_least(rust_monitor_port: int, n: int,
+                         timeout: float = 25.0) -> bool:
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            url = f"http://127.0.0.1:{rust_monitor_port}/varz"
+            with urllib.request.urlopen(url, timeout=2) as r:
+                if json.load(r).get("routes", 0) >= n:
+                    return True
+        except Exception:
+            pass
+        time.sleep(0.25)
+    return False
+
+
+def wait_go_routes_at_least(go_monitor_port: int, n: int,
+                            timeout: float = 25.0) -> bool:
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            url = f"http://127.0.0.1:{go_monitor_port}/routez"
+            with urllib.request.urlopen(url, timeout=2) as r:
+                if json.load(r).get("num_routes", 0) >= n:
                     return True
         except Exception:
             pass
@@ -280,6 +321,64 @@ cluster {{
         os.unlink(conf.name)
 
 
+def run_pool_scenario(label: str, go_bin: str, rust_bin: str, base: int,
+                      go_dials: bool, expect_rust: int, expect_go: int):
+    """Explicit route-pooling checks (B14). Go defaults to pool_size 3 and
+    pins $SYS to a dedicated conn; rust defaults to size 1, so the pair's
+    effective pool is max(1, 3) = 3 (Go's rolling-upgrade rule).
+
+    G (rust dials go): rust must chain its pool up to 3 conns; Go
+      registers 3 (no dedicated conn — rust advertised pooling, and Go
+      only dials dedicated routes for CONFIGURED remotes).
+    H (go dials rust): Go chains 3 pool conns PLUS the dedicated $SYS
+      conn (rust is a configured remote) — rust must register all 4,
+      keeping the dedicated conn out of the pool's idx space.
+    """
+    go_port, go_cluster, go_mon = base, base + 2000, base + 6000
+    rust_port, rust_cluster, rust_mon = base + 1, base + 2001, base + 4001
+
+    conf = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)
+    routes = f'\n  routes: ["nats://127.0.0.1:{rust_cluster}"]' if go_dials else ""
+    conf.write(
+        f"""
+port: {go_port}
+cluster {{
+  name: "{CLUSTER_NAME}"
+  listen: 127.0.0.1:{go_cluster}{routes}
+}}
+"""
+    )
+    conf.close()
+
+    go = subprocess.Popen([go_bin, "-c", conf.name, "-m", str(go_mon)],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    rust_cmd = [rust_bin, "--port", str(rust_port),
+                "--cluster-name", CLUSTER_NAME, "-m", str(rust_mon),
+                "--cluster-port", str(rust_cluster)]
+    if not go_dials:
+        rust_cmd += ["--route", f"nats://127.0.0.1:{go_cluster}"]
+    rust = subprocess.Popen(rust_cmd,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    try:
+        assert wait_port(go_port), "go nats-server did not start"
+        assert wait_port(rust_port), "rust-nats-server did not start"
+        assert wait_routes_at_least(rust_mon, expect_rust), (
+            f"rust /varz never reached {expect_rust} pooled route conns")
+        assert wait_go_routes_at_least(go_mon, expect_go), (
+            f"go /routez never reached {expect_go} routes")
+        time.sleep(SETTLE)
+        checks = asyncio.run(scenario_tests(go_port, rust_port, label))
+        checks.append(
+            f"{label}: route pool formed (rust>={expect_rust}, go>={expect_go} conns)")
+        return checks
+    finally:
+        go.terminate()
+        rust.terminate()
+        go.wait(timeout=10)
+        rust.wait(timeout=10)
+        os.unlink(conf.name)
+
+
 def main() -> int:
     here = os.path.dirname(os.path.abspath(__file__))
     default_rust = os.path.join(
@@ -318,6 +417,21 @@ def main() -> int:
         print(f"--- Scenario {label} ---", flush=True)
         try:
             all_ok += run_scenario(label, args.go, args.rust, base, stls, cmpr)
+        except Exception as e:  # noqa: BLE001 - report and continue
+            failures += 1
+            print(f"FAIL  {label}: {type(e).__name__}: {e}", flush=True)
+
+    # B14: explicit route-pooling scenarios. Go's default pool_size is 3
+    # (+ a dedicated $SYS conn for configured remotes); rust defaults to
+    # 1, effective pool = max of both sides.
+    for label, base, go_dials, exp_rust, exp_go in (
+        ("G(rust-dials-go+pool)", 25550, False, 3, 3),
+        ("H(go-dials-rust+pool)", 25770, True, 4, 4),
+    ):
+        print(f"--- Scenario {label} ---", flush=True)
+        try:
+            all_ok += run_pool_scenario(label, args.go, args.rust, base,
+                                        go_dials, exp_rust, exp_go)
         except Exception as e:  # noqa: BLE001 - report and continue
             failures += 1
             print(f"FAIL  {label}: {type(e).__name__}: {e}", flush=True)

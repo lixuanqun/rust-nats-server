@@ -23,6 +23,11 @@ pub const OUT_QUEUE: usize = 64 * 1024;
 /// Aggregated route interest key: (account, subject, queue group).
 type InterestKey = (String, String, Option<String>);
 
+/// One row of [`Server::route_debug_snapshot`]: (remote server id, pool
+/// index, no-pool flag, dedicated account, advertised (account, subject)
+/// pairs).
+pub type RouteDebugRow = (String, u16, bool, Option<String>, Vec<(String, String)>);
+
 /// Per-connection state and counters, shared between the client task,
 /// the routing core and the HTTP monitor.
 pub struct ClientState {
@@ -92,6 +97,10 @@ pub struct Server {
     route_gw_interest: RwLock<HashMap<InterestKey, u64>>,
     /// Established routes by route id.
     routes: RwLock<HashMap<u64, Arc<Route>>>,
+    /// Route peers' advertised pool sizes by server id (Go's
+    /// remoteRoutePoolSize): drives the effective pool size (max of both
+    /// sides) and the chained-dial decisions. 0/absent = legacy peer.
+    remote_pool_sizes: RwLock<HashMap<String, u16>>,
     /// Established leafnode connections by leaf id.
     leaves: RwLock<HashMap<u64, Arc<Leaf>>>,
     /// Outbound gateway connections by remote gateway name: WE send
@@ -265,6 +274,7 @@ impl Server {
             gw_interest: RwLock::new(HashMap::new()),
             route_gw_interest: RwLock::new(HashMap::new()),
             routes: RwLock::new(HashMap::new()),
+            remote_pool_sizes: RwLock::new(HashMap::new()),
             leaves: RwLock::new(HashMap::new()),
             gateways_out: RwLock::new(HashMap::new()),
             gateways_in: RwLock::new(HashMap::new()),
@@ -392,6 +402,29 @@ impl Server {
 
     pub fn num_routes(&self) -> usize {
         self.routes.read().unwrap().len()
+    }
+
+    /// Debug view of established routes (see [`RouteDebugRow`]) — used by
+    /// the pooling tests to verify that each account's interest rides
+    /// exactly the conn Go's hash assigns it to.
+    pub fn route_debug_snapshot(&self) -> Vec<RouteDebugRow> {
+        self.routes
+            .read()
+            .unwrap()
+            .values()
+            .map(|r| {
+                (
+                    r.remote_server_id.clone(),
+                    r.pool_idx,
+                    r.no_pool,
+                    r.dedicated_account.clone(),
+                    r.advertised()
+                        .into_iter()
+                        .map(|(a, s, _, _)| (a, s))
+                        .collect(),
+                )
+            })
+            .collect()
     }
 
     pub fn num_leaves(&self) -> usize {
@@ -647,14 +680,19 @@ impl Server {
 
     // ---- routes ----
 
-    /// Register a route, rejecting duplicates by remote server id.
+    /// Register a route. Go dedups per remote AND pool slot: a second
+    /// connection for the same (server id, pool index) — or the same
+    /// dedicated account — loses (pooling puts several conns per remote
+    /// in play, keyed by their route_pool_idx).
     pub fn register_route(&self, route: Arc<Route>) -> Result<(), String> {
         let mut routes = self.routes.write().unwrap();
-        if routes
-            .values()
-            .any(|r| r.remote_server_id == route.remote_server_id)
-        {
-            return Err(route.remote_server_id.clone());
+        for r in routes.values() {
+            if r.remote_server_id == route.remote_server_id
+                && r.dedicated_account == route.dedicated_account
+                && (route.dedicated_account.is_some() || r.pool_idx == route.pool_idx)
+            {
+                return Err(route.remote_server_id.clone());
+            }
         }
         routes.insert(route.id, route);
         Ok(())
@@ -673,7 +711,69 @@ impl Server {
                     -(weight as i64),
                 );
             }
+            // Forget the remote's pool size once its last conn is gone.
+            if self.route_count_for(&r.remote_server_id) == 0 {
+                self.remote_pool_sizes
+                    .write()
+                    .unwrap()
+                    .remove(&r.remote_server_id);
+            }
         }
+    }
+
+    /// Record the pool size a route peer advertised in its INFO
+    /// (Go: s.remoteRoutePoolSize).
+    pub fn set_remote_pool_size(&self, remote_id: &str, size: u16) {
+        self.remote_pool_sizes
+            .write()
+            .unwrap()
+            .insert(remote_id.to_string(), size);
+    }
+
+    /// Non-dedicated route connections currently held for a remote
+    /// (dedicated per-account conns never count toward the pool, Go's
+    /// accRoutes live outside s.routes).
+    pub fn route_count_for(&self, remote_id: &str) -> usize {
+        self.routes
+            .read()
+            .unwrap()
+            .values()
+            .filter(|r| r.remote_server_id == remote_id && r.dedicated_account.is_none())
+            .count()
+    }
+
+    /// Effective pool size toward a remote from its recorded INFO size
+    /// (Go: max(ours, theirs); a peer that advertised none pins the pair
+    /// to a single legacy connection).
+    pub fn route_effective_pool(&self, remote_id: &str) -> u16 {
+        let peer = self
+            .remote_pool_sizes
+            .read()
+            .unwrap()
+            .get(remote_id)
+            .copied()
+            .unwrap_or(0);
+        crate::route::effective_pool(self.opts.cluster_pool_size, peer)
+    }
+
+    /// Lowest pool index not yet occupied for a remote (Go's free-slot
+    /// scan in addRoute); None when the pool is full.
+    pub fn route_free_idx(&self, remote_id: &str, effective: u16) -> Option<u16> {
+        let routes = self.routes.read().unwrap();
+        let mut used: HashSet<u16> = HashSet::new();
+        for r in routes.values() {
+            if r.remote_server_id == remote_id && r.dedicated_account.is_none() {
+                used.insert(r.pool_idx);
+            }
+        }
+        (0..effective).find(|i| !used.contains(i))
+    }
+
+    /// True while the remote's pool still has free slots (Go chains the
+    /// next dial while sz != effectivePoolSize).
+    pub fn route_pool_wants_more(&self, remote_id: &str) -> bool {
+        let eff = self.route_effective_pool(remote_id);
+        eff > 1 && self.route_count_for(remote_id) < eff as usize
     }
 
     /// Snapshot of aggregated route interest: (account, subject, queue, weight).
@@ -686,13 +786,66 @@ impl Server {
             .collect()
     }
 
-    pub(crate) fn broadcast_route_frame(&self, frame: String) {
+    /// Send a route frame. `Some(account)`: the frame belongs to that
+    /// account and goes to the ONE conn per remote carrying it — the pool
+    /// conn at `FNV32a(account) % own_pool_size`, else the remote's
+    /// no-pool conn (Go's updateRouteSubscriptionMap selection incl. the
+    /// noPool fallback). Dedicated per-account conns are never send
+    /// targets (see below). `None`: remote-level INFO floods (gateway
+    /// gossip) go once per remote (Go's forEachRemote), preferring the
+    /// no-pool/idx-0 conn. A pool conn still missing (chained dial in
+    /// flight) simply misses the update — registration resync restores
+    /// the full state, exactly like Go.
+    pub(crate) fn broadcast_route_frame(&self, account: Option<&str>, frame: String) {
         let routes = self.routes.read().unwrap();
         if routes.is_empty() {
             return;
         }
         let b = Bytes::from(frame);
+        let idx = account.map(|a| crate::route::route_pool_idx(a, self.opts.cluster_pool_size));
+        let mut best: HashMap<&str, (u8, &Arc<Route>)> = HashMap::new();
         for r in routes.values() {
+            // Dedicated per-account conns are RECEIVE-ONLY for us: frames
+            // on them omit the account token (Go's c.route.accName
+            // prepend), and since we never pin accounts we have no
+            // legitimate traffic to send there — the peer's dedicated
+            // conn (e.g. Go's pinned $SYS) only ever carries the peer's
+            // own interest toward us.
+            if r.dedicated_account.is_some() {
+                continue;
+            }
+            let prio: u8 = match (account, idx) {
+                (Some(_), Some(i)) => {
+                    if !r.no_pool && r.pool_idx == i {
+                        2
+                    } else if r.no_pool {
+                        1
+                    } else {
+                        0
+                    }
+                }
+                (None, _) => {
+                    if r.no_pool {
+                        3
+                    } else if r.pool_idx == 0 {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                _ => 0,
+            };
+            if prio == 0 {
+                continue;
+            }
+            match best.get(r.remote_server_id.as_str()) {
+                Some((p, _)) if *p >= prio => {}
+                _ => {
+                    best.insert(r.remote_server_id.as_str(), (prio, r));
+                }
+            }
+        }
+        for (_, r) in best.into_values() {
             r.send(b.clone());
         }
     }
@@ -770,7 +923,7 @@ impl Server {
             // and is sent for EVERY account. Sent on INBOUND connections —
             // the remote's outbound matches its sends against them.
             self.broadcast_gw_interest(account, &frame);
-            self.broadcast_route_frame(frame);
+            self.broadcast_route_frame(Some(account), frame);
         }
         if let Some(frame) = leaf_frame {
             self.broadcast_leaf_frame(account, frame, origin_leaf);
@@ -865,7 +1018,7 @@ impl Server {
             (rf, lf)
         };
         if let Some(frame) = route_frame {
-            self.broadcast_route_frame(frame);
+            self.broadcast_route_frame(Some(account), frame);
         }
         if let Some(frame) = leaf_frame {
             self.broadcast_leaf_frame(account, frame, None);

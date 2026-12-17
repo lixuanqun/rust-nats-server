@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use rust_nats_server::opts::UserCred;
 use rust_nats_server::route::{accept_routes, dial_loop, normalize_url};
 use rust_nats_server::server::Server;
 use rust_nats_server::Options;
@@ -774,4 +775,371 @@ async fn compression_mixed_route_stays_plain() {
     let m = sub_a.next_msg().await;
     assert_eq!(m.subject, "plain.route");
     assert_eq!(m.payload, b"still-works");
+}
+
+// ---------------------------------------------------------------------------
+// B14: route pooling
+// ---------------------------------------------------------------------------
+
+/// Poll until the server holds at least `n` route connections.
+async fn wait_routes_n(s: &Server, n: usize) {
+    for _ in 0..200 {
+        if s.num_routes() >= n {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("expected {} routes, got {}", n, s.num_routes());
+}
+
+type RouteSnap = Vec<(String, u16, bool, Option<String>, Vec<(String, String)>)>;
+
+/// Poll until `probe` accepts the route debug snapshot.
+async fn wait_route_pred(s: &Server, what: &str, probe: impl Fn(&RouteSnap) -> bool) {
+    for _ in 0..100 {
+        let snap = s.route_debug_snapshot();
+        if probe(&snap) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!(
+        "route predicate never satisfied: {} ({:?})",
+        what,
+        s.route_debug_snapshot()
+    );
+}
+
+impl Raw {
+    async fn connect_auth(port: u16, user: &str, pass: &str) -> Self {
+        let mut s = None;
+        for _ in 0..50 {
+            if let Ok(st) = TcpStream::connect(("127.0.0.1", port)).await {
+                s = Some(st);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let st = s.expect("server did not come up");
+        st.set_nodelay(true).unwrap();
+        let (r, mut w) = st.into_split();
+        let mut r = BufReader::new(r);
+        let mut info = String::new();
+        r.read_line(&mut info).await.unwrap();
+        assert!(info.starts_with("INFO "), "expected INFO, got {}", info);
+        let connect = format!(
+            "CONNECT {{\"verbose\":false,\"user\":\"{}\",\"pass\":\"{}\"}}\r\n",
+            user, pass
+        );
+        w.write_all(connect.as_bytes()).await.unwrap();
+        w.flush().await.unwrap();
+        Self { r, w }
+    }
+}
+
+fn pool_users(o: &mut Options) {
+    // Go golden vectors at pool size 3: $G -> idx 2,
+    // "some.long.account.name" -> idx 0.
+    o.cluster_pool_size = 3;
+    o.users = vec![
+        UserCred::global("gu", "gp"),
+        UserCred {
+            account: "some.long.account.name".to_string(),
+            user: "lu".to_string(),
+            pass: "lp".to_string(),
+        },
+    ];
+}
+
+/// B14: both sides pool_size 3 -> the pair forms EXACTLY 3 connections
+/// (chained dials gated on PING/PONG), each account's interest rides the
+/// conn at FNV32a(account) % 3, and cross-server data flows on every
+/// account in both directions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pool_forms_three_conns_and_splits_interest() {
+    let a = spawn_node_full(CLUSTER, true, vec![], None, pool_users).await;
+    let b = spawn_node_full(
+        CLUSTER,
+        true,
+        vec![format!("nats://127.0.0.1:{}", a.cluster_port.unwrap())],
+        None,
+        pool_users,
+    )
+    .await;
+    wait_routes_n(&a.server, 3).await;
+    wait_routes_n(&b.server, 3).await;
+    // Settle: no surplus connections may appear (chaining stops at 3).
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(a.server.num_routes(), 3, "A conn count");
+    assert_eq!(b.server.num_routes(), 3, "B conn count");
+    for s in [&a.server, &b.server] {
+        let mut idxs: Vec<u16> = s
+            .route_debug_snapshot()
+            .iter()
+            .map(|(_, i, _, _, _)| *i)
+            .collect();
+        idxs.sort_unstable();
+        assert_eq!(idxs, vec![0, 1, 2], "pool slots");
+    }
+
+    // A-side subs: $G client + long-name-account client (users are
+    // configured, so every client authenticates).
+    let mut a_g = Raw::connect_auth(a.client_port, "gu", "gp").await;
+    a_g.send("SUB pool.g 1\r\n").await;
+    a_g.flush().await;
+    let mut a_l = Raw::connect_auth(a.client_port, "lu", "lp").await;
+    a_l.send("SUB pool.l 2\r\n").await;
+    a_l.flush().await;
+    // B sees $G interest on its idx-2 conn and the long-name account's
+    // on idx-0 (Go golden vectors), never mixed.
+    wait_route_pred(&b.server, "$G interest on idx2", |snap| {
+        snap.iter().any(|(_, i, _, d, ads)| {
+            *i == 2 && d.is_none() && ads.iter().any(|(acc, s)| acc == "$G" && s == "pool.g")
+        })
+    })
+    .await;
+    wait_route_pred(&b.server, "long-name interest on idx0", |snap| {
+        snap.iter().any(|(_, i, _, d, ads)| {
+            *i == 0
+                && d.is_none()
+                && ads
+                    .iter()
+                    .any(|(acc, s)| acc == "some.long.account.name" && s == "pool.l")
+        })
+    })
+    .await;
+    let snap = b.server.route_debug_snapshot();
+    assert!(
+        !snap.iter().any(|(_, i, _, d, ads)| *i == 0
+            && d.is_none()
+            && ads.iter().any(|(acc, _)| acc == "$G")),
+        "$G interest must not ride idx0: {:?}",
+        snap
+    );
+
+    // Data both ways on both accounts.
+    let mut b_g = Raw::connect_auth(b.client_port, "gu", "gp").await;
+    let mut b_l = Raw::connect_auth(b.client_port, "lu", "lp").await;
+    b_g.send_pub("pool.g", b"g-b2a").await;
+    let m = a_g.next_msg().await;
+    assert_eq!(m.payload, b"g-b2a");
+    b_l.send_pub("pool.l", b"l-b2a").await;
+    let m = a_l.next_msg().await;
+    assert_eq!(m.subject, "pool.l");
+    assert_eq!(m.payload, b"l-b2a");
+    let mut bg_sub = Raw::connect_auth(b.client_port, "gu", "gp").await;
+    bg_sub.send("SUB pool.g 3\r\n").await;
+    bg_sub.flush().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    a_g.send_pub("pool.g", b"g-a2b").await;
+    let m = bg_sub.next_msg().await;
+    assert_eq!(m.payload, b"g-a2b");
+}
+
+/// B14: mixed pool sizes (rust-1 vs rust-3): the effective size is the
+/// MAX (Go's rolling-upgrade rule) — 3 conns form; the size-1 side keeps
+/// ALL of its interest on its idx-0 conn (FNV % 1 == 0) while the size-3
+/// side splits per account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pool_mixed_sizes_use_max_and_split_asymmetrically() {
+    let a = spawn_node_full(CLUSTER, true, vec![], None, |o: &mut Options| {
+        o.cluster_pool_size = 1
+    })
+    .await;
+    let b = spawn_node_full(
+        CLUSTER,
+        true,
+        vec![format!("nats://127.0.0.1:{}", a.cluster_port.unwrap())],
+        None,
+        |o: &mut Options| o.cluster_pool_size = 3,
+    )
+    .await;
+    wait_routes_n(&a.server, 3).await;
+    wait_routes_n(&b.server, 3).await;
+
+    // A's $G interest must sit on B's idx-0 conn ONLY (A sends FNV%1=0).
+    let mut a_g = Raw::connect(a.client_port).await;
+    a_g.send("SUB mixed.g 1\r\n").await;
+    a_g.flush().await;
+    wait_route_pred(&b.server, "A interest on idx0", |snap| {
+        snap.iter()
+            .any(|(_, i, _, _, ads)| *i == 0 && ads.iter().any(|(_, s)| s == "mixed.g"))
+    })
+    .await;
+    let snap = b.server.route_debug_snapshot();
+    assert!(
+        !snap
+            .iter()
+            .any(|(_, i, _, _, ads)| *i != 0 && ads.iter().any(|(_, s)| s == "mixed.g")),
+        "size-1 side must keep everything on idx0: {:?}",
+        snap
+    );
+    // B's split interest still reaches A and data flows both ways.
+    let mut b_g = Raw::connect(b.client_port).await;
+    b_g.send("SUB mixed.g 2\r\n").await;
+    b_g.flush().await;
+    wait_route_pred(&a.server, "B interest on A's idx2", |snap| {
+        snap.iter()
+            .any(|(_, i, _, _, ads)| *i == 2 && ads.iter().any(|(_, s)| s == "mixed.g"))
+    })
+    .await;
+    a_g.send_pub("mixed.g", b"a2b").await;
+    let m = b_g.next_msg().await;
+    assert_eq!(m.payload, b"a2b");
+    b_g.send_pub("mixed.g", b"b2a").await;
+    // a_g's own sub echoes its earlier publish back first (the raw
+    // CONNECT leaves echo enabled), then b_g's publish arrives.
+    let m = a_g.next_msg().await;
+    assert_eq!(m.payload, b"a2b");
+    let m = a_g.next_msg().await;
+    assert_eq!(m.payload, b"b2a");
+}
+
+/// B14: a legacy peer (pool_size -1: no route_pool_size advertised) keeps
+/// the pair on ONE no-pool connection carrying every account, even though
+/// the other side is configured for pooling (Go: info.RoutePoolSize <= 0
+/// -> pool=false, routesNoPool).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pool_legacy_peer_stays_single_conn() {
+    let a = spawn_node_full(CLUSTER, true, vec![], None, |o: &mut Options| {
+        o.cluster_pool_size = -1
+    })
+    .await;
+    let b = spawn_node_full(
+        CLUSTER,
+        true,
+        vec![format!("nats://127.0.0.1:{}", a.cluster_port.unwrap())],
+        None,
+        |o: &mut Options| o.cluster_pool_size = 3,
+    )
+    .await;
+    wait_routes_n(&a.server, 1).await;
+    wait_routes_n(&b.server, 1).await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(a.server.num_routes(), 1, "legacy pair: one conn on A");
+    assert_eq!(b.server.num_routes(), 1, "legacy pair: one conn on B");
+    // B's view: the conn to the legacy peer is flagged no-pool.
+    let snap = b.server.route_debug_snapshot();
+    assert!(
+        snap.iter().any(|(_, _, np, _, _)| *np),
+        "B must mark the legacy peer's conn no_pool: {:?}",
+        snap
+    );
+    // All accounts ride the single conn; data flows.
+    let mut a_g = Raw::connect(a.client_port).await;
+    a_g.send("SUB legacy.g 1\r\n").await;
+    a_g.flush().await;
+    let mut b_g = Raw::connect(b.client_port).await;
+    wait_route_pred(&b.server, "A interest on the no-pool conn", |snap| {
+        snap.iter()
+            .any(|(_, _, np, _, ads)| *np && ads.iter().any(|(_, s)| s == "legacy.g"))
+    })
+    .await;
+    b_g.send_pub("legacy.g", b"b2a").await;
+    let m = a_g.next_msg().await;
+    assert_eq!(m.payload, b"b2a");
+    b_g.send("SUB legacy.g 2\r\n").await;
+    b_g.flush().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    a_g.send_pub("legacy.g", b"a2b").await;
+    let m = b_g.next_msg().await;
+    assert_eq!(m.payload, b"a2b");
+}
+
+/// B14: Go's default config pins $SYS to a DEDICATED route conn
+/// (route_account in its delayed INFO). Such conns register outside the
+/// pool (no idx collision with pool idx 0) and coexist with the pool
+/// conns — verified by speaking the raw route protocol exactly like Go's
+/// dialer (capture-verified frames: idx0 with the field absent, then the
+/// dedicated conn, then chained idx1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dedicated_account_route_coexists_with_pool() {
+    let a = spawn_node_full(CLUSTER, true, vec![], None, |o: &mut Options| {
+        o.cluster_pool_size = 3
+    })
+    .await;
+    let aport = a.cluster_port.unwrap();
+
+    async fn go_dialer(port: u16, info_extras: &str) -> tokio::net::tcp::OwnedWriteHalf {
+        let st = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (r, mut w) = st.into_split();
+        let mut br = BufReader::new(r);
+        let mut info1 = String::new();
+        br.read_line(&mut info1).await.unwrap();
+        assert!(info1.starts_with("INFO "), "{}", info1);
+        assert!(
+            info1.contains("\"route_pool_size\":3"),
+            "acceptor must advertise its pool size: {}",
+            info1
+        );
+        w.write_all(b"CONNECT {\"echo\":true,\"verbose\":false,\"pedantic\":false,\"tls_required\":false,\"headers\":true,\"name\":\"FAKEGO1\",\"cluster\":\"test-cluster\",\"lnoc\":true,\"ln\":true}\r\n")
+            .await
+            .unwrap();
+        let info = format!(
+            "INFO {{\"server_id\":\"FAKEGO1\",\"server_name\":\"FAKEGO1\",\"version\":\"2.16.0\",\"proto\":3,\"host\":\"127.0.0.1\",\"port\":9999,\"headers\":true,\"max_payload\":1048576,\"cluster\":\"test-cluster\",\"route_pool_size\":3{}}}\r\n",
+            info_extras
+        );
+        w.write_all(info.as_bytes()).await.unwrap();
+        w.flush().await.unwrap();
+        // Leak the read half into a keep-alive task so the conn stays up.
+        tokio::spawn(async move {
+            let mut buf = [0u8; 4096];
+            loop {
+                match tokio::io::AsyncReadExt::read(&mut br, &mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    _ => {}
+                }
+            }
+        });
+        w
+    }
+
+    let _c0 = go_dialer(aport, "").await;
+    let _csys = go_dialer(aport, ",\"route_account\":\"$SYS\"").await;
+    let _c1 = go_dialer(aport, ",\"route_pool_idx\":1").await;
+    wait_routes_n(&a.server, 3).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let snap = a.server.route_debug_snapshot();
+    assert_eq!(snap.len(), 3, "dedicated + idx0 + idx1: {:?}", snap);
+    assert!(
+        snap.iter()
+            .any(|(_, _, _, d, _)| d.as_deref() == Some("$SYS")),
+        "dedicated $SYS conn missing: {:?}",
+        snap
+    );
+    let mut idxs: Vec<u16> = snap
+        .iter()
+        .filter(|(_, _, _, d, _)| d.is_none())
+        .map(|(_, i, _, _, _)| *i)
+        .collect();
+    idxs.sort_unstable();
+    assert_eq!(idxs, vec![0, 1], "pool slots beside the dedicated conn");
+
+    // A duplicate idx-0 conn from the same server is rejected (closed).
+    let st = TcpStream::connect(("127.0.0.1", aport)).await.unwrap();
+    let (r, mut w) = st.into_split();
+    let mut br = BufReader::new(r);
+    let mut info1 = String::new();
+    br.read_line(&mut info1).await.unwrap();
+    w.write_all(
+        b"CONNECT {\"verbose\":false,\"name\":\"FAKEGO1\",\"cluster\":\"test-cluster\"}\r\n",
+    )
+    .await
+    .unwrap();
+    w.write_all(
+        b"INFO {\"server_id\":\"FAKEGO1\",\"cluster\":\"test-cluster\",\"route_pool_size\":3}\r\n",
+    )
+    .await
+    .unwrap();
+    w.flush().await.unwrap();
+    let mut rest = Vec::new();
+    let n = tokio::time::timeout(
+        Duration::from_secs(5),
+        AsyncReadExt::read_to_end(&mut br, &mut rest),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let _ = n; // 0 == clean close on the duplicate
+    assert_eq!(a.server.num_routes(), 3, "duplicate must not register");
 }

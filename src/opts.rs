@@ -76,6 +76,15 @@ pub struct Options {
     pub cluster_name: String,
     /// Outbound route URLs (e.g. `nats://host:6222`) to dial and redial.
     pub routes: Vec<String>,
+    /// Route pool size (Go's `cluster.pool_size`): number of route
+    /// connections per server pair, with each account's interest and
+    /// messages pinned to `FNV32a(account) % pool_size`. Advertised in
+    /// the route INFO; the pair uses `max(ours, theirs)` connections
+    /// (Go's rolling-upgrade semantics). `-1` disables pooling entirely
+    /// (legacy single connection, no INFO advertisement). Go's default
+    /// is 3; ours is 1 (conservative), but mixed rust/Go clusters still
+    /// pool up to Go's size because the effective size is the max.
+    pub cluster_pool_size: i32,
     /// PEM certificate chain for route (cluster) TLS. When set with
     /// `cluster_tls_key`, all route connections — inbound and outbound —
     /// run inside a TLS tunnel (the whole route protocol is encrypted,
@@ -181,6 +190,7 @@ impl Default for Options {
             store_dir: "rust-nats-jetstream".to_string(),
             cluster_port: None,
             cluster_name: "rust-nats-cluster".to_string(),
+            cluster_pool_size: 1,
             routes: Vec::new(),
             cluster_tls_cert: None,
             cluster_tls_key: None,
