@@ -331,13 +331,21 @@ pub async fn dial_loop(server: Arc<Server>, gw_name: String, addr: String) {
                             .expect("localhost is a valid server name");
                         match conn.connect(name, stream).await {
                             Ok(tls) => {
-                                handle_gw_outbound(
-                                    Arc::clone(&server),
-                                    tls,
-                                    &gw_name,
-                                    creds.clone(),
-                                )
-                                .await
+                                // Pinned certs bind the dialer side too (Go
+                                // passes the same set to doTLSHandshake when
+                                // soliciting).
+                                let der = tls_peer_cert_der(tls.get_ref().1.peer_certificates());
+                                if !pinned_certs_ok(&server, der.as_deref()) {
+                                    Err("gateway peer certificate not pinned".to_string())
+                                } else {
+                                    handle_gw_outbound(
+                                        Arc::clone(&server),
+                                        tls,
+                                        &gw_name,
+                                        creds.clone(),
+                                    )
+                                    .await
+                                }
                             }
                             Err(e) => Err(format!("gateway TLS handshake failed: {}", e)),
                         }
@@ -390,15 +398,66 @@ pub async fn accept_gateways(
             // Route-style TLS: handshake first, protocol inside the tunnel.
             let result = match &srv.gw_tls_acceptor {
                 Some(acc) => match acc.accept(stream).await {
-                    Ok(tls) => handle_gw_inbound(srv, tls, adv).await,
+                    Ok(tls) => {
+                        // Pinned certs are enforced at handshake time (Go:
+                        // doTLSHandshake → matchesPinnedCert →
+                        // ErrCertNotPinned → close; no protocol bytes).
+                        let der = tls_peer_cert_der(tls.get_ref().1.peer_certificates());
+                        if !pinned_certs_ok(&srv, der.as_deref()) {
+                            Err("gateway peer certificate not pinned".to_string())
+                        } else {
+                            // TLSMap auth needs the subject later, at
+                            // CONNECT time — extract it now while the
+                            // handshake state is at hand.
+                            let subject =
+                                der.as_deref().and_then(crate::x509lite::subject_rdn_string);
+                            handle_gw_inbound(srv, tls, adv, subject).await
+                        }
+                    }
                     Err(e) => Err(format!("gateway TLS handshake failed: {}", e)),
                 },
-                None => handle_gw_inbound(srv, stream, adv).await,
+                None => handle_gw_inbound(srv, stream, adv, None).await,
             };
             if let Err(e) = result {
                 tracing::debug!(%peer, error = %e, "gateway closed");
             }
         });
+    }
+}
+
+/// The peer's leaf certificate DER from the handshake state's peer
+/// certificate chain (Go: tlsState.PeerCertificates[0].Raw).
+fn tls_peer_cert_der(
+    certs: Option<&[rustls::pki_types::CertificateDer<'static>]>,
+) -> Option<Vec<u8>> {
+    certs.and_then(|cs| cs.first()).map(|c| c.to_vec())
+}
+
+/// Go: matchesPinnedCert — enforced on BOTH sides of the gateway TLS
+/// handshake (createGateway passes opts.Gateway.TLSPinnedCerts to
+/// doTLSHandshake for solicited and accepted conns). The fingerprint is
+/// the lower-hex sha256 of the peer leaf's DER SubjectPublicKeyInfo; an
+/// empty set disables the check, a missing/unparseable cert fails closed.
+fn pinned_certs_ok(server: &Server, peer_der: Option<&[u8]>) -> bool {
+    if server.opts.gw_tls_pinned_certs.is_empty() {
+        return true;
+    }
+    let Some(der) = peer_der else {
+        tracing::warn!("gateway pinned-cert check failed: peer provided no certificate");
+        return false;
+    };
+    match crate::x509lite::spki_sha256_hex(der) {
+        Some(fp) => {
+            let ok = server.opts.gw_tls_pinned_certs.contains(&fp);
+            if !ok {
+                tracing::warn!(fingerprint = %fp, "gateway pinned-cert check failed: key id not pinned");
+            }
+            ok
+        }
+        None => {
+            tracing::warn!("gateway pinned-cert check failed: unparseable peer certificate");
+            false
+        }
     }
 }
 
@@ -468,6 +527,7 @@ where
         Some(info),
         leftover,
         Some(handshake),
+        None, // TLSMap auth applies where CONNECT is received (inbound)
     )
     .await
 }
@@ -478,6 +538,7 @@ async fn handle_gw_inbound<S>(
     server: Arc<Server>,
     stream: S,
     advertise: String,
+    tls_peer_subject: Option<String>,
 ) -> Result<(), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -495,6 +556,7 @@ where
         None,
         Vec::new(),
         Some(info_line),
+        tls_peer_subject,
     )
     .await
 }
@@ -502,7 +564,9 @@ where
 /// Shared steady state for both directions. `first_send` is the handshake
 /// line written before anything is read (outbound: CONNECT+INFO; inbound:
 /// INFO). Registration completes once the peer's CONNECT (inbound) or the
-/// pre-read INFO (outbound) is in hand.
+/// pre-read INFO (outbound) is in hand. `tls_peer_subject`: the peer
+/// cert's subject RDN string when the conn is TLS (feeds `--gw-tls-map`
+/// auth on the inbound side).
 #[allow(clippy::too_many_arguments)]
 async fn steady_gw<R, W>(
     server: Arc<Server>,
@@ -514,6 +578,7 @@ async fn steady_gw<R, W>(
     pre_info: Option<serde_json::Value>,
     leftover: Vec<u8>,
     first_send: Option<String>,
+    tls_peer_subject: Option<String>,
 ) -> Result<(), String>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -647,10 +712,30 @@ where
                             .map_err(|_| "bad gateway CONNECT json".to_string())?;
                         // Auth runs FIRST (Go: processConnect's
                         // checkAuthentication precedes
-                        // processGatewayConnect): one global gateway
-                        // user/pass, constant-time compares, failure is
+                        // processGatewayConnect). With TLSMap the peer
+                        // cert's subject RDN string IS the username and
+                        // must equal the configured gateway user; CONNECT
+                        // user/pass are not consulted (Go:
+                        // isGatewayAuthorized → checkClientTLSCertSubject;
+                        // Go also tries email/DNS/URI SAN candidates
+                        // first — we implement the subject form, the
+                        // documented usage). Failure is
                         // -ERR 'Authorization Violation' + close.
-                        if let Some(want_user) = server
+                        if server.opts.gw_tls_map {
+                            let ok = match (
+                                tls_peer_subject.as_deref(),
+                                server.opts.gateway_user.as_deref(),
+                            ) {
+                                (Some(subj), Some(u)) if !u.is_empty() => {
+                                    crate::client::ct_eq(subj, u)
+                                }
+                                _ => false,
+                            };
+                            if !ok {
+                                send_err(&tx, "Authorization Violation");
+                                return Err("gateway TLS-map authorization violation".into());
+                            }
+                        } else if let Some(want_user) = server
                             .opts
                             .gateway_user
                             .as_deref()

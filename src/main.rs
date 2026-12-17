@@ -76,6 +76,11 @@ OPTIONS:
         --gw-tls-cert <F>       PEM cert chain for gateway TLS (handshake
         --gw-tls-key <F>        precedes all protocol bytes, like routes)
         --gw-tls-ca <F>         PEM trust anchors: mutual cert validation
+        --gw-tls-pinned-cert <HEX>
+                                Pin peer cert public keys (repeatable):
+                                hex sha256 of DER SubjectPublicKeyInfo
+        --gw-tls-map            Gateway auth from peer cert subject
+                                (username = RDN string, needs --gateway-user)
         --tls-cert <FILE>       PEM certificate chain (enables client TLS)
         --tls-key <FILE>        PEM private key (with --tls-cert)
     -J, --jetstream             Enable JetStream (persistent streams)
@@ -388,6 +393,24 @@ fn parse_args() -> Result<Options> {
             }
             "--gw-tls-ca" => {
                 o.gw_tls_ca = Some(args.next().context("--gw-tls-ca requires a value")?);
+            }
+            "--gw-tls-pinned-cert" => {
+                // Go's validatePinnedCerts: hex-encoded sha256 of the DER
+                // SubjectPublicKeyInfo (64 hex chars); stored lower-case.
+                let v = args
+                    .next()
+                    .context("--gw-tls-pinned-cert requires a value")?;
+                let v = v.trim().to_lowercase();
+                if v.len() != 64 || !v.chars().all(|c| c.is_ascii_hexdigit()) {
+                    bail!(
+                        "--gw-tls-pinned-cert wants hex-encoded sha256 of DER SubjectPublicKeyInfo, got {}",
+                        v
+                    );
+                }
+                o.gw_tls_pinned_certs.push(v);
+            }
+            "--gw-tls-map" => {
+                o.gw_tls_map = true;
             }
             "--max-payload" => {
                 let v = args.next().context("--max-payload requires a value")?;

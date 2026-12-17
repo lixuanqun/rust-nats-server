@@ -941,3 +941,174 @@ async fn gateway_reject_unknown_cluster() {
     assert_eq!(n, 0, "expected EOF after rejection");
     assert_eq!(east.server.num_gateways(), 2);
 }
+
+// ---------------------------------------------------------------------------
+// B15: gateway TLS pinned certs + cert-subject auth (TLSMap)
+// ---------------------------------------------------------------------------
+
+/// Self-signed localhost cert with a custom CN; returns (cert PEM path,
+/// key PEM path, SPKI sha256 hex fingerprint, Go-pkix subject RDN
+/// string). The fingerprint/subject come from the same x509lite code the
+/// server uses — cross-checked against real Go in the unit tests and
+/// against openssl/Go in the compat scenarios.
+fn write_gw_cert(cn: &str) -> (String, String, String, String) {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir =
+        std::env::temp_dir().join(format!("rust-nats-gwtls-{}-{}", std::process::id(), nanos));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    params.subject_alt_names = vec![
+        rcgen::SanType::DnsName("localhost".try_into().unwrap()),
+        rcgen::SanType::IpAddress(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1))),
+    ];
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, cn);
+    let key_pair = rcgen::KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key_pair).unwrap();
+    let fp = rust_nats_server::x509lite::spki_sha256_hex(cert.der()).unwrap();
+    let rdn = rust_nats_server::x509lite::subject_rdn_string(cert.der()).unwrap();
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    std::fs::write(&cert_path, cert.pem()).unwrap();
+    std::fs::write(&key_path, key_pair.serialize_pem()).unwrap();
+    (
+        cert_path.to_string_lossy().to_string(),
+        key_path.to_string_lossy().to_string(),
+        fp,
+        rdn,
+    )
+}
+
+/// B15: pinned certs (Go: matchesPinnedCert on BOTH handshake sides,
+/// fingerprint = hex sha256 of the peer leaf's DER SPKI). A dialer whose
+/// cert matches the pin meshes and carries data; a dialer with a
+/// different key is closed at handshake time and never registers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_tls_pinned_certs_accept_and_reject() {
+    let (cert, key, fp, _) = write_gw_cert("gw-pinned");
+    let (c_e, k_e, f_e) = (cert.clone(), key.clone(), fp.clone());
+    let east = spawn_gw_node_full("eastP", true, vec![], move |o: &mut Options| {
+        o.gw_tls_ca = Some(c_e.clone()); // mutual: the self-signed cert anchors itself
+        o.gw_tls_cert = Some(c_e);
+        o.gw_tls_key = Some(k_e);
+        o.gw_tls_pinned_certs = vec![f_e];
+    })
+    .await;
+    let egw = east.gw_port.unwrap();
+    // Good dialer: same cert → same SPKI → pin matches.
+    let (c_w, k_w) = (cert.clone(), key.clone());
+    let west = spawn_gw_node_full(
+        "westP",
+        true,
+        vec![("eastP".to_string(), format!("127.0.0.1:{}", egw))],
+        move |o: &mut Options| {
+            o.gw_tls_ca = Some(c_w.clone());
+            o.gw_tls_cert = Some(c_w);
+            o.gw_tls_key = Some(k_w);
+        },
+    )
+    .await;
+    wait_gateways(&east.server, 2).await;
+    wait_gateways(&west.server, 2).await;
+
+    // Data flows over the pinned+encrypted link.
+    let mut ce = Raw::connect(east.client_port).await;
+    ce.send("SUB pin.ok s1\r\n").await;
+    ce.flush().await;
+    let mut cw = Raw::connect(west.client_port).await;
+    publish_until_delivered(&mut cw, &mut ce, "pin.ok", b"pinned").await;
+
+    // Bad dialer: a DIFFERENT key pair → different SPKI → east closes it
+    // at handshake time; nothing ever registers on east.
+    let (cert2, key2, _, _) = write_gw_cert("gw-intruder");
+    let intruder = spawn_gw_node_full(
+        "westBAD",
+        true,
+        vec![("eastP".to_string(), format!("127.0.0.1:{}", egw))],
+        move |o: &mut Options| {
+            o.gw_tls_ca = Some(cert); // same anchor; the KEY differs → pin fails
+            o.gw_tls_cert = Some(cert2);
+            o.gw_tls_key = Some(key2);
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        east.server.num_gateways(),
+        2,
+        "the unpinned dialer must never register on east"
+    );
+    assert_eq!(
+        intruder.server.num_gateways(),
+        0,
+        "east closes the unpinned conn before registration"
+    );
+}
+
+/// B15: TLSMap cert-subject auth (Go: isGatewayAuthorized →
+/// checkClientTLSCertSubject; the subject RDN string is the username and
+/// must equal the configured gateway user; CONNECT user/pass are not
+/// consulted). Matching CN meshes without any CONNECT credentials; a
+/// cert with a different CN gets -ERR 'Authorization Violation'.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_tls_map_auth() {
+    let (cert, key, _, rdn) = write_gw_cert("gwuser");
+    assert_eq!(rdn, "CN=gwuser");
+    let (c_e, k_e, rdn_e) = (cert.clone(), key.clone(), rdn.clone());
+    let east = spawn_gw_node_full("eastM", true, vec![], move |o: &mut Options| {
+        o.gw_tls_ca = Some(c_e.clone());
+        o.gw_tls_cert = Some(c_e);
+        o.gw_tls_key = Some(k_e);
+        o.gw_tls_map = true;
+        o.gateway_user = Some(rdn_e); // "CN=gwuser"
+    })
+    .await;
+    let egw = east.gw_port.unwrap();
+    // Dialer with the SAME cert (CN=gwuser) and NO user/pass in CONNECT.
+    let (c_w, k_w) = (cert.clone(), key.clone());
+    let west = spawn_gw_node_full(
+        "westM",
+        true,
+        vec![("eastM".to_string(), format!("127.0.0.1:{}", egw))],
+        move |o: &mut Options| {
+            o.gw_tls_ca = Some(c_w.clone());
+            o.gw_tls_cert = Some(c_w);
+            o.gw_tls_key = Some(k_w);
+        },
+    )
+    .await;
+    wait_gateways(&east.server, 2).await;
+    wait_gateways(&west.server, 2).await;
+    let mut ce = Raw::connect(east.client_port).await;
+    ce.send("SUB map.ok s1\r\n").await;
+    ce.flush().await;
+    let mut cw = Raw::connect(west.client_port).await;
+    publish_until_delivered(&mut cw, &mut ce, "map.ok", b"mapped").await;
+
+    // Intruder: different CN → subject != gateway_user → violation.
+    let (cert2, key2, _, rdn2) = write_gw_cert("intruder");
+    assert_eq!(rdn2, "CN=intruder");
+    let bad = spawn_gw_node_full(
+        "westBAD2",
+        true,
+        vec![("eastM".to_string(), format!("127.0.0.1:{}", egw))],
+        move |o: &mut Options| {
+            o.gw_tls_ca = Some(cert);
+            o.gw_tls_cert = Some(cert2);
+            o.gw_tls_key = Some(key2);
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        east.server.num_gateways(),
+        2,
+        "the wrong-CN dialer must never register on east"
+    );
+    assert_eq!(bad.server.num_gateways(), 0);
+}

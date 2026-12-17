@@ -1,6 +1,6 @@
 """Gateway (super-cluster) compatibility test: real Go nats-server <-> rust-nats-server.
 
-Eight scenarios are run:
+Eleven scenarios are run:
   A: rust dials the Go gateway      (rust --gateway-remote + go gateway block)
   B: Go dials the rust gateway      (go gateways remote + rust --gateway-listen)
   C: multi-account (ACC1/ACC2) rust dials Go — isolation + bracket protocol
@@ -13,6 +13,14 @@ Eight scenarios are run:
      with remote-URL userinfo credentials
   H: rust acceptor with --gateway-user/pass; real Go dials with URL
      userinfo (nats://user:pass@host:port)
+  I: Go acceptor pins rust's client-cert public key (gateway tls
+     pinned_certs — hex sha256 of the DER SPKI); rust dials with the
+     pinned cert through the shared CA
+  J: rust acceptor pins Go's client-cert public key
+     (--gw-tls-pinned-cert); Go dials via a tls:// remote
+  K: rust acceptor auths Go by CERT SUBJECT (--gw-tls-map): Go's
+     CN=gwKleaf client cert must map to --gateway-user "CN=gwKleaf"
+     with no user/pass in Go's CONNECT
 
 Scenarios A/B verify: wildcard pub/sub in both directions, a queue
 group across the gateway (single delivery), request/reply across the
@@ -30,7 +38,10 @@ Requires: nats-py (pip install nats-py), a nats-server binary.
 
 import argparse
 import asyncio
+import hashlib
 import json
+import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -650,6 +661,138 @@ gateway {{
     return checks
 
 
+def make_gw_certs(workdir: str):
+    """CA + three CA-signed leaf certs (go/rust/map) with localhost SANs
+    and both EKUs (a CA:TRUE self-signed leaf is rejected as an
+    end-entity cert by rustls/webpki, so CA and leaves are separate).
+    Returns (ca_path, {name: (cert, key, cn)}) or None without openssl."""
+    ca = os.path.join(workdir, "ca.pem")
+    ca_key = os.path.join(workdir, "ca-key.pem")
+    try:
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+             "-keyout", ca_key, "-out", ca, "-days", "2",
+             "-subj", "/CN=gw-compat-ca"],
+            check=True, capture_output=True, timeout=60,
+        )
+        leaves = {}
+        for name, cn in (("go", "gwgo"), ("rust", "gwrust"), ("map", "gwKleaf")):
+            key = os.path.join(workdir, f"{name}-key.pem")
+            csr = os.path.join(workdir, f"{name}.csr")
+            crt = os.path.join(workdir, f"{name}.pem")
+            ext = os.path.join(workdir, f"{name}.ext")
+            subprocess.run(
+                ["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
+                 "-keyout", key, "-out", csr, "-subj", f"/CN={cn}"],
+                check=True, capture_output=True, timeout=60,
+            )
+            with open(ext, "w") as f:
+                f.write(
+                    "basicConstraints=CA:FALSE\n"
+                    "subjectAltName=DNS:localhost,IP:127.0.0.1\n"
+                    "extendedKeyUsage=serverAuth,clientAuth\n"
+                )
+            subprocess.run(
+                ["openssl", "x509", "-req", "-in", csr, "-CA", ca,
+                 "-CAkey", ca_key, "-CAcreateserial", "-out", crt,
+                 "-days", "2", "-extfile", ext],
+                check=True, capture_output=True, timeout=60,
+            )
+            leaves[name] = (crt, key, cn)
+        return ca, leaves
+    except Exception as e:  # noqa: BLE001
+        print(f"WARN  openssl unavailable, skipping TLS scenarios: {e}",
+              flush=True)
+        return None
+
+
+def spki_pin(cert_path: str) -> str:
+    """Go's pinned-cert key id: lower-hex sha256 of the leaf cert's DER
+    SubjectPublicKeyInfo (matches Go's matchesPinnedCert and our
+    x509lite::spki_sha256_hex)."""
+    p1 = subprocess.run(["openssl", "x509", "-in", cert_path, "-noout",
+                         "-pubkey"], check=True, capture_output=True)
+    p2 = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "der"],
+                        input=p1.stdout, check=True, capture_output=True)
+    return hashlib.sha256(p2.stdout).hexdigest()
+
+
+def run_tls_scenario(label: str, rust_bin: str, go_bin: str, base: int,
+                     mode: str, certs):
+    """Gateway TLS auth scenarios (B15):
+      I (go-pins):   rust dials Go; Go's gateway tls pinned_certs holds
+                     rust's leaf SPKI fingerprint — a wrong key would be
+                     closed at handshake (ErrCertNotPinned).
+      J (rust-pins): Go dials rust (tls:// remote); rust pins Go's leaf.
+      K (rust-map):  Go dials rust with a CN=gwKleaf client cert; rust
+                     auths via --gw-tls-map: the cert subject RDN string
+                     must equal --gateway-user (Go sends no user/pass).
+    """
+    ca, leaves = certs
+    go_port, go_gw, go_mon = base, base + 3000, base + 5000
+    rust_port, rust_gw, rust_mon = base + 1, base + 3001, base + 5001
+    goc, gok, _ = leaves["go"]
+    rusc, rusk, _ = leaves["rust"]
+    mapc, mapk, mapcn = leaves["map"]
+
+    def P(p: str) -> str:
+        return p.replace(os.sep, "/")
+
+    go_remotes = ""
+    if mode in ("rust-pins", "rust-map"):
+        go_remotes = f"""
+  gateways [
+    {{ name: "gwRUST", urls: ["tls://127.0.0.1:{rust_gw}"] }}
+  ]"""
+    dial_leaf, dial_key = (mapc, mapk) if mode == "rust-map" else (goc, gok)
+    pinned = ""
+    if mode == "go-pins":
+        pinned = f'\n    pinned_certs: ["{spki_pin(rusc)}"]'
+    go = _popen([go_bin, "-c", _go_conf(f"""
+port: {go_port}
+gateway {{
+  name: "gwGO"
+  listen: 127.0.0.1:{go_gw}
+  tls {{
+    cert_file: "{P(dial_leaf)}"
+    key_file: "{P(dial_key)}"
+    ca_file: "{P(ca)}"{pinned}
+  }}{go_remotes}
+}}
+"""), "-m", str(go_mon)])
+    rust_cmd = [rust_bin, "--port", str(rust_port), "-m", str(rust_mon),
+                "--gateway-name", "gwRUST", "--gateway-listen", str(rust_gw),
+                "--gw-tls-cert", rusc, "--gw-tls-key", rusk,
+                "--gw-tls-ca", ca]
+    if mode == "go-pins":
+        rust_cmd += ["--gateway-remote", f"gwGO@127.0.0.1:{go_gw}"]
+    elif mode == "rust-pins":
+        rust_cmd += ["--gw-tls-pinned-cert", spki_pin(goc)]
+    else:  # rust-map
+        rust_cmd += ["--gw-tls-map", "--gateway-user", f"CN={mapcn}"]
+    rust = _popen(rust_cmd)
+    checks = []
+    try:
+        for p in (go_port, rust_port):
+            if not wait_port(p):
+                raise RuntimeError(f"port {p} never opened")
+        if not wait_go_gateway_named(go_mon, "gwRUST"):
+            raise RuntimeError(f"go never registered gwRUST ({mode})")
+        if not wait_rust_gateways_at_least(rust_mon, 2):
+            raise RuntimeError(f"rust gateway conns never formed ({mode})")
+        checks.append(asyncio.run(cross_pubsub(
+            go_port, rust_port, f"tls.{mode}.*", b"go-to-rust",
+            f"{label}: go -> rust across the TLS-authenticated link")))
+        checks.append(asyncio.run(cross_pubsub(
+            rust_port, go_port, f"tls.{mode}.>", b"rust-to-go",
+            f"{label}: rust -> go reverse direction")))
+    finally:
+        for p in (go, rust):
+            p.kill()
+            p.wait(timeout=10)
+    return checks
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--go", default="nats-server")
@@ -693,6 +836,30 @@ def main() -> int:
         for c in checks:
             total += 1
             print(f"ok    {c}", flush=True)
+
+    # B15: gateway TLS pinned certs + cert-subject auth (need openssl).
+    tls_workdir = tempfile.mkdtemp(prefix="rns-gwcompat-tls-")
+    certs = make_gw_certs(tls_workdir)
+    if certs:
+        for label, desc, mode, base in (
+            ("I", "go acceptor pins rust's cert pubkey", "go-pins", 17200),
+            ("J", "rust acceptor pins go's cert pubkey", "rust-pins", 17300),
+            ("K", "rust acceptor auths go by cert subject (tls map)",
+             "rust-map", 17400),
+        ):
+            print(f"--- scenario {label}: {desc} (ports {base}+) ---",
+                  flush=True)
+            try:
+                checks = run_tls_scenario(label, args.rust, args.go, base,
+                                          mode, certs)
+            except Exception as e:  # noqa: BLE001 - report and continue
+                print(f"FAIL  scenario {label}: {e}", flush=True)
+                failed += 1
+                continue
+            for c in checks:
+                total += 1
+                print(f"ok    {c}", flush=True)
+    shutil.rmtree(tls_workdir, ignore_errors=True)
 
     print(f"\n{total} checks passed, {failed} scenarios failed", flush=True)
     return 1 if failed else 0

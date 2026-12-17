@@ -166,6 +166,16 @@ pub struct Options {
     /// PEM trust anchors for gateway peers; enables mutual cert
     /// verification. Without it, gateway TLS is encryption-only.
     pub gw_tls_ca: Option<String>,
+    /// Pinned peer certificate fingerprints for gateway TLS (Go's
+    /// `gateway { tls { pinned_certs } }`): lower-hex SHA-256 of the DER
+    /// SubjectPublicKeyInfo. Non-empty = both handshake sides require the
+    /// peer's leaf cert to match one entry (Go enforces the same set on
+    /// accept and dial; failure closes the connection).
+    pub gw_tls_pinned_certs: Vec<String>,
+    /// Gateway cert-subject auth (Go's `tls map`): the peer certificate's
+    /// subject RDN string ("CN=...,O=...") IS the username and must equal
+    /// `gateway_user`; CONNECT user/pass are not consulted.
+    pub gw_tls_map: bool,
     /// Port accepting MQTT 3.1.1 clients (adapter bridging MQTT into the
     /// NATS fabric; see the `mqtt` module). Disabled when `None`.
     pub mqtt_listen: Option<u16>,
@@ -216,6 +226,8 @@ impl Default for Options {
             gw_tls_cert: None,
             gw_tls_key: None,
             gw_tls_ca: None,
+            gw_tls_pinned_certs: Vec::new(),
+            gw_tls_map: false,
             mqtt_listen: None,
         }
     }

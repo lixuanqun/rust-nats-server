@@ -76,7 +76,7 @@ with environment — treat these as a baseline, not a verdict.
 | Route wire-compat with Go `nats-server` (mixed clusters, HMSG headers, CI-verified) | ✅ |
 | Route compression (`--cluster-compression`, Go's s2 framing + delayed-INFO handshake, asymmetric levels Go-interop both directions) | ✅ |
 | Route pooling (`--cluster-pool-size`, Go 2.10+: FNV per-account conn split, chained dials, mixed-size rolling upgrades, dedicated `route_account` conns accepted) | ✅ |
-| Gateways / Super Cluster (`--gateway-name/--gateway-listen/--gateway-remote`, multi-account, gossip mesh discovery, user/pass auth + reject-unknown, Go-interop both directions) | ✅ |
+| Gateways / Super Cluster (`--gateway-name/--gateway-listen/--gateway-remote`, multi-account, gossip mesh discovery, user/pass + pinned-cert + cert-subject auth, reject-unknown, Go-interop both directions) | ✅ |
 | Leaf nodes (`--leaf-listen` hub / `--leaf-remote` spoke, Go-interop both directions) | ✅ |
 | TLS for leafnodes (`--leaf-tls-cert/--leaf-tls-key/--leaf-tls-ca`, Go-interop verified) | ✅ |
 | Leafnode auth (user/pass, token, nkey+nonce, JWT chain; URL creds/.creds/seed on spokes) | ✅ |
@@ -687,20 +687,34 @@ The implementation follows Go's modern gateway behavior:
   inbound CONNECTs from names not in the configured remotes are refused
   with `-ERR 'Connection to gateway "<own name>" rejected'`, and gossip
   about unknown gateways is ignored on outbound connections.
+- **TLS pinned certs** (`--gw-tls-pinned-cert <HEX>`, repeatable — Go's
+  `gateway { tls { pinned_certs } }`): lower-hex SHA-256 of the peer
+  leaf cert's DER SubjectPublicKeyInfo, enforced at handshake time on
+  **both** the accept and dial sides (Go passes the same set to
+  doTLSHandshake either way); a non-matching key closes the connection
+  before any protocol byte.
+- **Cert-subject auth** (`--gw-tls-map` — Go's gateway `tls map`): the
+  peer certificate's subject RDN string (`CN=...,OU=...,O=...,C=...`,
+  rendered exactly like Go's pkix output) IS the username and must equal
+  `--gateway-user`; CONNECT user/pass are then not consulted.
 
 Interop is verified against the real Go nats-server in **both dial
-directions**, a **multi-account** scenario, **three gossip scenarios**
-and **both auth directions** (CI `go-compat` job,
+directions**, a **multi-account** scenario, **three gossip scenarios**,
+**both user/pass auth directions** and **three TLS-auth scenarios**
+(pinned certs each way + cert-subject mapping; CI `go-compat` job,
 [`tests/compat/go_gateway_compat.py`](tests/compat/go_gateway_compat.py)):
 wildcard pubsub, queue groups, request/reply both ways (exercising the
 `_GR_` hashes byte-for-byte), headers, cross-account isolation, interest
 churn, rust→go gossip, go→rust gossip, the route-gossip flood into a
-mixed rust+Go cluster, Go acceptor auth with rust URL-creds, and rust
-acceptor auth with Go URL-creds — 30/30 locally across 8 scenarios.
+mixed rust+Go cluster, Go acceptor auth with rust URL-creds, rust
+acceptor auth with Go URL-creds, Go pinning rust's cert pubkey, rust
+pinning Go's, and rust authenticating Go by cert subject — 36/36 locally
+across 11 scenarios.
 
-Current v0 limits: no TLS-pinned certs / cert-subject auth (TLSMap) for
-gateways; an implicit gateway's dial loop sticks to the first address
-gossiped for it (later URLs are merged for re-gossiping only).
+Current v0 limits: an implicit gateway's dial loop sticks to the first
+address gossiped for it (later URLs are merged for re-gossiping only);
+TLSMap matches the subject RDN string (Go additionally tries email/DNS/URI
+SAN candidates first); `tls_check_known_urls` is not implemented.
 
 ## MQTT
 
@@ -814,9 +828,9 @@ Design notes:
 1. **Phase 2**: NKey/JWT accounts, route TLS, route pooling.
 2. **Phase 3**: JetStream (WAL-based storage + Raft replicas via `openraft`), KV, object store.
 3. **Later**: MQTT session persistence (clean_session=0), multi-account
-   gateways, gossip-driven gateway discovery, gateway auth and route
-   pooling — all delivered; the remaining candidate is gateway TLS
-   pinned certs / cert-subject auth (TLSMap).
+   gateways, gossip-driven gateway discovery, gateway auth (user/pass,
+   TLS pinned certs, cert-subject mapping) and route pooling — all
+   delivered. The committed roadmap is empty.
 
 ## License
 
