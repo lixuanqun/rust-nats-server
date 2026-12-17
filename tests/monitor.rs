@@ -174,3 +174,297 @@ async fn varz_reflects_traffic() {
     assert_eq!(v["total_connections"], 1);
     assert_eq!(v["subscriptions"], 0);
 }
+
+// ---------------------------------------------------------------------------
+// B16: /routez + /gatewayz (Go monitor parity)
+// ---------------------------------------------------------------------------
+
+use rust_nats_server::gateway::{accept_gateways, dial_loop as gw_dial_loop};
+use rust_nats_server::route::{accept_routes, dial_loop as route_dial_loop, normalize_url};
+
+/// Spawn a clustered node with client + monitor + cluster listeners;
+/// returns (client_port, monitor_port, server).
+async fn spawn_mon_node(
+    cluster_name: &str,
+    routes: Vec<String>,
+) -> (u16, u16, std::sync::Arc<Server>) {
+    let cl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client_port = cl.local_addr().unwrap().port();
+    let ml = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mport = ml.local_addr().unwrap().port();
+    let cpl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cport = cpl.local_addr().unwrap().port();
+    let opts = Options {
+        monitor_port: Some(mport),
+        cluster_name: cluster_name.to_string(),
+        cluster_port: Some(cport),
+        routes,
+        ..Default::default()
+    };
+    let server = Server::new(opts);
+    let s_serve = std::sync::Arc::clone(&server);
+    let s_http = std::sync::Arc::clone(&server);
+    let s_acc = std::sync::Arc::clone(&server);
+    tokio::spawn(async move {
+        let _ = s_serve.serve(cl).await;
+    });
+    tokio::spawn(async move {
+        let _ = serve_http(s_http, ml).await;
+    });
+    tokio::spawn(async move {
+        let _ = accept_routes(s_acc, cpl).await;
+    });
+    for url in &server.opts.routes {
+        let addr = normalize_url(url).unwrap();
+        let s3 = std::sync::Arc::clone(&server);
+        tokio::spawn(async move {
+            route_dial_loop(s3, addr).await;
+        });
+    }
+    (client_port, mport, server)
+}
+
+/// Gateway-enabled node with client + monitor + gateway listeners;
+/// returns (client_port, monitor_port, gw_port, server).
+async fn spawn_gw_mon_node(
+    gw_name: &str,
+    gw_remotes: Vec<(String, String)>,
+) -> (u16, u16, u16, std::sync::Arc<Server>) {
+    let cl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client_port = cl.local_addr().unwrap().port();
+    let ml = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mport = ml.local_addr().unwrap().port();
+    let gwl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_port = gwl.local_addr().unwrap().port();
+    let opts = Options {
+        monitor_port: Some(mport),
+        gateway_name: Some(gw_name.to_string()),
+        gateway_listen: Some(gw_port),
+        gateway_remotes: gw_remotes,
+        ..Default::default()
+    };
+    let server = Server::new(opts);
+    let s_serve = std::sync::Arc::clone(&server);
+    let s_http = std::sync::Arc::clone(&server);
+    let s_acc = std::sync::Arc::clone(&server);
+    tokio::spawn(async move {
+        let _ = s_serve.serve(cl).await;
+    });
+    tokio::spawn(async move {
+        let _ = serve_http(s_http, ml).await;
+    });
+    let adv = format!("127.0.0.1:{}", gw_port);
+    tokio::spawn(async move {
+        let _ = accept_gateways(s_acc, gwl, adv).await;
+    });
+    for (name, addr) in &server.opts.gateway_remotes {
+        let s3 = std::sync::Arc::clone(&server);
+        let (n, a) = (name.clone(), addr.clone());
+        tokio::spawn(async move {
+            gw_dial_loop(s3, n, a).await;
+        });
+    }
+    (client_port, mport, gw_port, server)
+}
+
+async fn wait_for(what: &str, f: impl Fn() -> bool) {
+    for _ in 0..200 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("condition never met: {}", what);
+}
+
+/// Read lines until an MSG frame header appears (the payload is left
+/// buffered — tests only need the delivery proof, then drop the conn).
+async fn wait_msg(br: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+    while tokio::time::Instant::now() < deadline {
+        let mut line = String::new();
+        match tokio::time::timeout(Duration::from_millis(200), br.read_line(&mut line)).await {
+            Ok(Ok(0)) => return false,
+            Ok(Ok(_)) => {
+                if line.starts_with("MSG ") {
+                    return true;
+                }
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// /routez mirrors Go's Routez/RouteInfo: server fields, num_routes and
+/// per-conn entries with rid/remote_id/did_solicit/is_configured/ip/port/
+/// uptime/idle/pending_size/in-out msgs-bytes/subscriptions/compression;
+/// cross-route traffic moves the counters.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn routez_reports_cluster_connections() {
+    let (a_client, a_mon, a) = spawn_mon_node("routezC", vec![]).await;
+    let a_cport = a.opts.cluster_port.unwrap();
+    let (b_client, b_mon, b) =
+        spawn_mon_node("routezC", vec![format!("nats://127.0.0.1:{}", a_cport)]).await;
+    wait_for("route mesh", || a.num_routes() >= 1 && b.num_routes() >= 1).await;
+
+    let (_, body) = http_get(b_mon, "/routez").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["server_id"].as_str().unwrap(), b.server_id);
+    assert!(v["now"].as_str().unwrap().ends_with('Z'), "{}", body);
+    assert!(v["num_routes"].as_u64().unwrap() >= 1);
+    let r = &v["routes"][0];
+    assert_eq!(r["remote_id"].as_str().unwrap(), a.server_id);
+    assert_eq!(r["did_solicit"].as_bool(), Some(true));
+    assert_eq!(r["is_configured"].as_bool(), Some(true));
+    assert_eq!(r["ip"].as_str().unwrap(), "127.0.0.1");
+    assert_eq!(r["port"].as_u64().unwrap(), a_cport as u64);
+    assert_eq!(r["compression"].as_str().unwrap(), "off");
+    assert!(r["uptime"].as_str().unwrap().ends_with('s'));
+    assert!(r["start"].as_str().unwrap().contains('T'));
+    for f in [
+        "rid",
+        "pending_size",
+        "in_msgs",
+        "out_msgs",
+        "in_bytes",
+        "out_bytes",
+        "subscriptions",
+    ] {
+        assert!(r.get(f).is_some(), "routez entry missing {f}: {}", r);
+    }
+
+    // B subscribes, A publishes → A's out_msgs and B's in_msgs advance.
+    let (mut br, mut bw) = raw_connect(b_client).await;
+    send(&mut bw, "SUB routez.sub s1\r\n").await;
+    flush_barrier(&mut br, &mut bw).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let (mut ar, mut aw) = raw_connect(a_client).await;
+    let mut got = false;
+    for _ in 0..10 {
+        send(&mut aw, "PUB routez.sub 3\r\nabc\r\n").await;
+        flush_barrier(&mut ar, &mut aw).await;
+        if wait_msg(&mut br).await {
+            got = true;
+            break;
+        }
+    }
+    assert!(got, "cross-route delivery never happened");
+
+    let (_, body) = http_get(a_mon, "/routez").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let out: u64 = v["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["out_msgs"].as_u64().unwrap_or(0))
+        .sum();
+    assert!(out >= 1, "A's route out_msgs did not advance: {}", body);
+    let (_, body) = http_get(b_mon, "/routez").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let inb: u64 = v["routes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["in_msgs"].as_u64().unwrap_or(0))
+        .sum();
+    assert!(inb >= 1, "B's route in_msgs did not advance: {}", body);
+}
+
+/// /gatewayz mirrors Go's Gatewayz: name/host/port of our gateway,
+/// outbound_gateways keyed by remote name ({configured, connection}),
+/// inbound_gateways keyed by name with an ARRAY of connections, and the
+/// connection objects carrying Go's ConnInfo fields with kind=Gateway;
+/// cross-gateway traffic moves the counters.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gatewayz_reports_both_directions() {
+    let (e_client, e_mon, e_gw, e) = spawn_gw_mon_node("gwzE", vec![]).await;
+    let (w_client, w_mon, _, w) = spawn_gw_mon_node(
+        "gwzW",
+        vec![("gwzE".to_string(), format!("127.0.0.1:{}", e_gw))],
+    )
+    .await;
+    wait_for("gateway mesh", || {
+        e.num_gateways() >= 2 && w.num_gateways() >= 2
+    })
+    .await;
+
+    // West (the dialer): outbound_gateways["gwzE"] with configured=true.
+    let (_, body) = http_get(w_mon, "/gatewayz").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["name"].as_str().unwrap(), "gwzW");
+    assert_eq!(
+        v["port"].as_u64().unwrap(),
+        w.opts.gateway_listen.unwrap() as u64
+    );
+    let og = &v["outbound_gateways"]["gwzE"];
+    assert_eq!(og["configured"].as_bool(), Some(true));
+    let c = &og["connection"];
+    assert_eq!(c["kind"].as_str().unwrap(), "Gateway");
+    assert_eq!(c["ip"].as_str().unwrap(), "127.0.0.1");
+    assert_eq!(c["port"].as_u64().unwrap(), e_gw as u64);
+    assert_eq!(c["name"].as_str().unwrap(), e.server_id);
+    for f in [
+        "cid",
+        "start",
+        "last_activity",
+        "uptime",
+        "idle",
+        "pending_bytes",
+        "in_msgs",
+        "out_msgs",
+        "in_bytes",
+        "out_bytes",
+        "subscriptions",
+    ] {
+        assert!(c.get(f).is_some(), "gateway conn missing {f}: {}", c);
+    }
+    // East (the acceptor): inbound_gateways["gwzW"] is an ARRAY; east also
+    // dialed west back implicitly, so an outbound entry exists too.
+    let (_, body) = http_get(e_mon, "/gatewayz").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let ig = v["inbound_gateways"]["gwzW"]
+        .as_array()
+        .expect("inbound_gateways[gwzW] must be an array");
+    assert!(!ig.is_empty());
+    assert_eq!(ig[0]["configured"].as_bool(), Some(false));
+    assert_eq!(ig[0]["connection"]["kind"].as_str().unwrap(), "Gateway");
+    assert_eq!(ig[0]["connection"]["name"].as_str().unwrap(), w.server_id);
+    assert!(v["outbound_gateways"]["gwzW"].is_object());
+
+    // Drive traffic W->E and watch the counters move.
+    let (mut er, mut ew) = raw_connect(e_client).await;
+    send(&mut ew, "SUB gwz.sub s1\r\n").await;
+    flush_barrier(&mut er, &mut ew).await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let (mut wr, mut ww) = raw_connect(w_client).await;
+    let mut got = false;
+    for _ in 0..10 {
+        send(&mut ww, "PUB gwz.sub 3\r\nabc\r\n").await;
+        flush_barrier(&mut wr, &mut ww).await;
+        if wait_msg(&mut er).await {
+            got = true;
+            break;
+        }
+    }
+    assert!(got, "cross-gateway delivery never happened");
+    let (_, body) = http_get(w_mon, "/gatewayz").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(
+        v["outbound_gateways"]["gwzE"]["connection"]["out_msgs"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "west out_msgs did not advance: {}",
+        body
+    );
+    let (_, body) = http_get(e_mon, "/gatewayz").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let inb: u64 = v["inbound_gateways"]["gwzW"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["connection"]["in_msgs"].as_u64().unwrap_or(0))
+        .sum();
+    assert!(inb >= 1, "east in_msgs did not advance: {}", body);
+}

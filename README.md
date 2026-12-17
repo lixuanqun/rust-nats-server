@@ -68,7 +68,7 @@ with environment — treat these as a baseline, not a verdict.
 | Verbose / silent modes, `-ERR` handling | ✅ |
 | Slow consumer protection (bounded outbound queue) | ✅ |
 | Max payload enforcement | ✅ |
-| Monitoring (`/varz`, `/connz`, `/subsz`, `/healthz`) | ✅ |
+| Monitoring (`/varz`, `/connz`, `/subsz`, `/routez`, `/gatewayz`, `/healthz` — Go-shaped JSON) | ✅ |
 | Auth: connection token (`--auth`) + users (`--user`, constant-time compare) | ✅ |
 | Auth: NKey challenge-response (`--nkey`, Ed25519, cross-verified vs Go nkeys) | ✅ |
 | Accounts: per-account subject isolation (config users, `$G` default, route-aware) | ✅ |
@@ -127,7 +127,7 @@ client.publish("foo.bar", "hello".into()).await?;
 -p, --port <PORT>           Port to listen on (default: 4222)
 -H, --host <HOST>           Bind address (default: 0.0.0.0)
 -m, --monitor <PORT>        Enable HTTP monitoring on PORT
-                            (/varz /connz /subsz /healthz)
+                            (/varz /connz /subsz /routez /gatewayz /healthz)
     --auth <TOKEN>          Require TOKEN in the client's CONNECT
                             (auth_token or token field)
     --user <CRED>           Add a user credential (repeatable):
@@ -410,15 +410,31 @@ semantics).
 
 ## Monitoring
 
-Start with `-m` to enable the HTTP monitoring endpoints (same paths as the Go server):
+Start with `-m` to enable the HTTP monitoring endpoints (same paths and
+JSON shapes as the Go server):
 
 ```bash
 cargo run -- --port 4222 -m 8222
-curl localhost:8222/varz     # uptime, connections, subscriptions, in/out msgs+bytes
-curl localhost:8222/connz    # per-connection stats
-curl localhost:8222/subsz    # subscription summary
-curl localhost:8222/healthz  # liveness probe → "ok"
+curl localhost:8222/varz      # uptime, connections, subscriptions, in/out msgs+bytes
+curl localhost:8222/connz     # per-connection stats
+curl localhost:8222/subsz     # subscription summary
+curl localhost:8222/routez    # every route conn (pool idx, did_solicit,
+                              #   is_configured, compression, per-conn
+                              #   in/out msgs+bytes, subscriptions, ...)
+curl localhost:8222/gatewayz  # outbound_gateways by name + inbound_gateways
+                              #   (array per name), each with a Go-shaped
+                              #   connection object (kind=Gateway, ...)
+curl localhost:8222/healthz   # liveness probe → "ok"
 ```
+
+`/routez` and `/gatewayz` mirror Go's `Routez`/`Gatewayz` field-for-field
+(verified against live Go output; `rtt` is the only omitted field), down
+to the quirks: uptime/idle render as whole seconds, `pool_idx` and other
+Go `omitempty` fields appear only when set, inbound gateway entries are
+keyed by remote gateway NAME with one array element per remote server,
+and the counters are real per-connection message/byte totals (inbound
+gateway conns count received RMSG/HMSG; outbound conns count what the
+server forwarded through them).
 
 ## Clustering
 
@@ -804,7 +820,7 @@ src/
 ├── s2frame.rs      s2/snappy stream framing codec (CRC-32C, REPEAT decode)
 ├── gateway.rs      super-cluster gateways: InterestOnly, _GR_ reply mapping
 ├── mqtt.rs         MQTT 3.1.1 adapter: codec, sessions, retained, wills
-├── monitor.rs      hand-rolled HTTP server for /varz /connz /subsz /healthz
+├── monitor.rs      hand-rolled HTTP server for /varz /connz /subsz /routez /gatewayz /healthz
 ├── nkeys.rs        strkey codec, nonce, Ed25519 verification
 ├── jwt.rs          NATS JWT v2 decode/verify, account chains, permissions
 └── jetstream/

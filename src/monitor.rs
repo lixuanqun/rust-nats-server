@@ -16,7 +16,7 @@ const MAX_REQ: usize = 8192;
 
 pub async fn serve_http(server: Arc<Server>, listener: TcpListener) -> std::io::Result<()> {
     let local = listener.local_addr()?;
-    tracing::info!(%local, "HTTP monitor listening (/varz /connz /subsz /healthz)");
+    tracing::info!(%local, "HTTP monitor listening (/varz /connz /subsz /routez /gatewayz /healthz)");
     loop {
         let (stream, _) = listener.accept().await?;
         let srv = Arc::clone(&server);
@@ -51,6 +51,8 @@ async fn handle_http(server: Arc<Server>, mut stream: TcpStream) -> std::io::Res
             "/varz" => ("200 OK", "application/json", server.varz_json()),
             "/connz" => ("200 OK", "application/json", server.connz_json()),
             "/subsz" => ("200 OK", "application/json", server.subsz_json()),
+            "/routez" => ("200 OK", "application/json", server.routez_json()),
+            "/gatewayz" => ("200 OK", "application/json", server.gatewayz_json()),
             "/healthz" => ("200 OK", "text/plain", "ok\n".to_string()),
             "/" => (
                 "200 OK",
@@ -81,6 +83,8 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   <li><a href="/varz">/varz</a> — general server information</li>
   <li><a href="/connz">/connz</a> — connection information</li>
   <li><a href="/subsz">/subsz</a> — subscription information</li>
+  <li><a href="/routez">/routez</a> — route (cluster) connections</li>
+  <li><a href="/gatewayz">/gatewayz</a> — gateway connections</li>
   <li><a href="/healthz">/healthz</a> — health check</li>
 </ul>
 </body>

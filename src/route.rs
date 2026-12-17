@@ -39,8 +39,17 @@
 //! so dial retries after an outage converge without client involvement.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Unix-epoch milliseconds (monitoring timestamps).
+pub(crate) fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -61,14 +70,30 @@ const REDIAL_DELAY: Duration = Duration::from_secs(2);
 /// Upper bound for one coalesced route-writer flush (4 MiB).
 const MAX_ROUTE_WRITE_BATCH: usize = 4 * 1024 * 1024;
 
+/// Connection-level metadata for /routez (Go's RouteInfo fields), frozen
+/// at registration time.
+pub struct RouteMeta {
+    /// True on the connection WE dialed (Go: c.route.didSolicit).
+    pub did_solicit: bool,
+    /// The dial address is one of the configured `--route` URLs (Go:
+    /// is_configured; accepted conns are never "configured").
+    pub is_configured: bool,
+    /// Peer's `server_name` from its INFO.
+    pub remote_name: String,
+    /// Negotiated compression mode, "off" when plain (Go reports the
+    /// resolved mode on every route).
+    pub compression: String,
+    /// Peer TCP address (dialer: the remote's listen addr; acceptor: the
+    /// remote's ephemeral addr — exactly what Go's routez shows).
+    pub peer_ip: String,
+    pub peer_port: u16,
+}
+
 /// One established route to a peer server.
 pub struct Route {
     pub id: u64,
     pub remote_server_id: String,
-    /// True on the connection WE dialed (Go: c.route.didSolicit) — the
-    /// duplicate-route tie-break yields solicited conns on the smaller
-    /// server id.
-    pub did_solicit: bool,
+    pub meta: RouteMeta,
     /// Peer advertised `headers: true` in its route INFO — it accepts HMSG
     /// frames, so we forward header-bearing messages with headers intact.
     pub peer_headers: bool,
@@ -83,6 +108,17 @@ pub struct Route {
     /// INFO, e.g. its pinned $SYS): carries only that account's traffic
     /// and never counts toward the pool.
     pub dedicated_account: Option<String>,
+    /// Monitoring counters (Go's per-route in/out stats).
+    pub start: std::time::Instant,
+    pub start_wall: std::time::SystemTime,
+    pub last_activity_ms: AtomicU64,
+    pub in_msgs: AtomicU64,
+    pub out_msgs: AtomicU64,
+    pub in_bytes: AtomicU64,
+    pub out_bytes: AtomicU64,
+    /// Bytes queued in the writer channel, shared with the writer task
+    /// (it decrements after each flush).
+    pub pending_bytes: Arc<AtomicI64>,
     tx: mpsc::Sender<Bytes>,
     /// Interest advertised by the peer, per account.
     interest: RwLock<HashMap<String, Sublist>>,
@@ -96,25 +132,57 @@ impl Route {
     fn new(
         id: u64,
         remote_server_id: String,
-        did_solicit: bool,
+        meta: RouteMeta,
         peer_headers: bool,
         pool_idx: u16,
         no_pool: bool,
         dedicated_account: Option<String>,
+        pending_bytes: Arc<AtomicI64>,
         tx: mpsc::Sender<Bytes>,
     ) -> Self {
         Self {
             id,
             remote_server_id,
-            did_solicit,
+            meta,
             peer_headers,
             pool_idx,
             no_pool,
             dedicated_account,
+            start: std::time::Instant::now(),
+            start_wall: std::time::SystemTime::now(),
+            last_activity_ms: AtomicU64::new(now_ms()),
+            in_msgs: AtomicU64::new(0),
+            out_msgs: AtomicU64::new(0),
+            in_bytes: AtomicU64::new(0),
+            out_bytes: AtomicU64::new(0),
+            pending_bytes,
             tx,
             interest: RwLock::new(HashMap::new()),
             remote_subs: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Mark activity now (called per received frame batch).
+    pub fn touch(&self) {
+        self.last_activity_ms.store(now_ms(), Ordering::Relaxed);
+    }
+
+    /// Count a received routed message (Go's per-route in_msgs/in_bytes).
+    pub fn note_in(&self, bytes: u64) {
+        self.in_msgs.fetch_add(1, Ordering::Relaxed);
+        self.in_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.touch();
+    }
+
+    /// Count a sent routed message (Go's per-route out_msgs/out_bytes).
+    pub fn note_out(&self, bytes: u64) {
+        self.out_msgs.fetch_add(1, Ordering::Relaxed);
+        self.out_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Number of interest keys the peer advertised on this conn.
+    pub fn sub_count(&self) -> usize {
+        self.remote_subs.read().unwrap().len()
     }
 
     /// Does the peer have any subscription matching this concrete subject
@@ -167,8 +235,12 @@ impl Route {
 
     /// Queue a frame for the peer. Returns false on a slow/dead route.
     pub fn send(&self, frame: Bytes) -> bool {
+        let n = frame.len() as i64;
         match self.tx.try_send(frame) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.pending_bytes.fetch_add(n, Ordering::Relaxed);
+                true
+            }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 tracing::warn!(route = self.id, "slow route, dropping frame");
                 false
@@ -346,6 +418,9 @@ async fn route_dial(server: Arc<Server>, addr: String, chained: bool) {
         match TcpStream::connect(&addr).await {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
+                let peer = stream
+                    .peer_addr()
+                    .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap());
                 tracing::info!(%addr, "route connected (outbound)");
                 // Cluster TLS: the handshake precedes ALL protocol bytes
                 // (same as Go — INFO/CONNECT travel inside the tunnel).
@@ -359,14 +434,21 @@ async fn route_dial(server: Arc<Server>, addr: String, chained: bool) {
                             .expect("localhost is a valid server name");
                         match conn.connect(name, stream).await {
                             Ok(tls) => {
-                                handle_route(Arc::clone(&server), tls, true, Some(addr.clone()))
-                                    .await
+                                handle_route(
+                                    Arc::clone(&server),
+                                    tls,
+                                    true,
+                                    Some(addr.clone()),
+                                    peer,
+                                )
+                                .await
                             }
                             Err(e) => Err(format!("route TLS handshake failed: {}", e)),
                         }
                     }
                     None => {
-                        handle_route(Arc::clone(&server), stream, true, Some(addr.clone())).await
+                        handle_route(Arc::clone(&server), stream, true, Some(addr.clone()), peer)
+                            .await
                     }
                 };
                 match result {
@@ -422,10 +504,10 @@ pub async fn accept_routes(server: Arc<Server>, listener: TcpListener) -> std::i
             // Cluster TLS: handshake first, route protocol inside the tunnel.
             let result = match &srv.route_tls_acceptor {
                 Some(acc) => match acc.accept(stream).await {
-                    Ok(tls) => handle_route(srv, tls, false, None).await,
+                    Ok(tls) => handle_route(srv, tls, false, None, peer).await,
                     Err(e) => Err(format!("route TLS handshake failed: {}", e)),
                 },
-                None => handle_route(srv, stream, false, None).await,
+                None => handle_route(srv, stream, false, None, peer).await,
             };
             if let Err(e) = result {
                 tracing::debug!(%peer, error = %e, "route closed");
@@ -445,6 +527,7 @@ async fn handle_route<S>(
     stream: S,
     did_solicit: bool,
     chain_addr: Option<String>,
+    peer: std::net::SocketAddr,
 ) -> Result<bool, String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -461,6 +544,19 @@ where
     // peer's INFO#1 has been read, so it can carry the assigned
     // route_pool_idx and the peer's size can shape the effective pool.
     let pool_on = server.opts.cluster_pool_size >= 1;
+    // Go: is_configured = the dial address is one of the configured
+    // routes (accepted conns are never "configured").
+    let is_configured = did_solicit
+        && chain_addr
+            .as_ref()
+            .map(|a| {
+                server
+                    .opts
+                    .routes
+                    .iter()
+                    .any(|r| normalize_url(r).as_deref() == Some(a.as_str()))
+            })
+            .unwrap_or(false);
     let (rd, mut wr) = tokio::io::split(stream);
 
     if did_solicit {
@@ -536,14 +632,19 @@ where
                     return steady_route(
                         Arc::clone(&server),
                         route_id,
-                        true,
                         cr,
                         cw,
                         initial,
                         handshake,
-                        my_idx,
-                        chain_addr,
-                        None,
+                        RouteCtx {
+                            did_solicit: true,
+                            my_idx,
+                            chain: chain_addr,
+                            initial_dedicated: None,
+                            peer,
+                            is_configured,
+                            compression: resolved.to_string(),
+                        },
                     )
                     .await
                     .map(|_| true);
@@ -560,14 +661,19 @@ where
                 return steady_route(
                     Arc::clone(&server),
                     route_id,
-                    true,
                     rd,
                     wr,
                     initial,
                     handshake,
-                    my_idx,
-                    chain_addr,
-                    None,
+                    RouteCtx {
+                        did_solicit: true,
+                        my_idx,
+                        chain: chain_addr,
+                        initial_dedicated: None,
+                        peer,
+                        is_configured,
+                        compression: "off".to_string(),
+                    },
                 )
                 .await
                 .map(|_| true);
@@ -587,14 +693,19 @@ where
             return steady_route(
                 Arc::clone(&server),
                 route_id,
-                true,
                 rd,
                 wr,
                 initial,
                 String::new(),
-                my_idx,
-                chain_addr,
-                None,
+                RouteCtx {
+                    did_solicit: true,
+                    my_idx,
+                    chain: chain_addr,
+                    initial_dedicated: None,
+                    peer,
+                    is_configured,
+                    compression: "off".to_string(),
+                },
             )
             .await
             .map(|_| true);
@@ -609,14 +720,19 @@ where
         return steady_route(
             Arc::clone(&server),
             route_id,
-            true,
             rd,
             wr,
             Vec::new(),
             handshake,
-            None,
-            chain_addr,
-            None,
+            RouteCtx {
+                did_solicit: true,
+                my_idx: None,
+                chain: chain_addr,
+                initial_dedicated: None,
+                peer,
+                is_configured,
+                compression: "off".to_string(),
+            },
         )
         .await
         .map(|_| true);
@@ -735,14 +851,19 @@ where
                 return steady_route(
                     Arc::clone(&server),
                     route_id,
-                    false,
                     cr,
                     cw,
                     initial,
                     String::new(),
-                    None,
-                    None,
-                    initial_dedicated.or(ded3),
+                    RouteCtx {
+                        did_solicit: false,
+                        my_idx: None,
+                        chain: None,
+                        initial_dedicated: initial_dedicated.or(ded3),
+                        peer,
+                        is_configured: false,
+                        compression: resolved.to_string(),
+                    },
                 )
                 .await
                 .map(|_| true);
@@ -756,14 +877,19 @@ where
     steady_route(
         Arc::clone(&server),
         route_id,
-        false,
         rd,
         wr,
         prefix,
         String::new(),
-        None,
-        None,
-        initial_dedicated,
+        RouteCtx {
+            did_solicit: false,
+            my_idx: None,
+            chain: None,
+            initial_dedicated,
+            peer,
+            is_configured: false,
+            compression: "off".to_string(),
+        },
     )
     .await
     .map(|_| true)
@@ -801,21 +927,38 @@ fn info_compression(line: &str) -> Option<String> {
     )
 }
 
+/// Per-connection context steady_route needs beyond the streams and the
+/// initial bytes (bundled to keep the signature sane).
+struct RouteCtx {
+    did_solicit: bool,
+    /// The solicitor's own pool index for this conn (assigned in
+    /// handle_route before our delayed INFO went out); the acceptor uses
+    /// None and takes the idx from the peer's INFO.
+    my_idx: Option<u16>,
+    /// Solicitor redial address — drives the chained pool dials.
+    chain: Option<String>,
+    /// The peer's `route_account` when its registration INFO was already
+    /// consumed by the acceptor prelude (parser pre-arming).
+    initial_dedicated: Option<String>,
+    /// Peer TCP address for /routez.
+    peer: std::net::SocketAddr,
+    /// The dial address is a configured `--route` URL (Go: is_configured).
+    is_configured: bool,
+    /// Negotiated compression mode for /routez ("off" when plain).
+    compression: String,
+}
+
 /// Steady state of one route connection: `initial` is parsed before the
 /// first socket read (handshake lines already consumed by negotiation),
 /// `handshake` is queued to the writer on start (empty = nothing to send).
-#[allow(clippy::too_many_arguments)]
 async fn steady_route<R, W>(
     server: Arc<Server>,
     route_id: u64,
-    did_solicit: bool,
     rd: R,
     wr: W,
     initial: Vec<u8>,
     handshake: String,
-    my_idx: Option<u16>,
-    chain: Option<String>,
-    initial_dedicated: Option<String>,
+    ctx: RouteCtx,
 ) -> Result<(), String>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -823,7 +966,8 @@ where
 {
     let mut reader = tokio::io::BufReader::new(rd);
     let (tx, rx) = mpsc::channel::<Bytes>(OUT_QUEUE);
-    let writer = tokio::spawn(route_writer(wr, rx));
+    let pending_bytes = Arc::new(AtomicI64::new(0));
+    let writer = tokio::spawn(route_writer(wr, rx, Arc::clone(&pending_bytes)));
     if !handshake.is_empty() && tx.send(Bytes::from(handshake)).await.is_err() {
         return Err("route closed during handshake".into());
     }
@@ -833,12 +977,12 @@ where
     // injection MUST be configured before parsing ANY byte: Go pipelines
     // CONNECT+INFO+RS± into one TCP segment, and parse() resolves whole
     // chunks — setting this at registration time (mid-chunk) is too late.
-    parser.set_dedicated(initial_dedicated);
+    parser.set_dedicated(ctx.initial_dedicated.clone());
     let mut buf = vec![0u8; 64 * 1024];
     let mut route: Option<Arc<Route>> = None;
     // The soliciting side never receives a CONNECT (acceptors don't send
     // one), so don't wait for it there.
-    let mut got_connect = did_solicit;
+    let mut got_connect = ctx.did_solicit;
     let mut pending_info: Option<serde_json::Value> = None;
     let heartbeat_tx = tx.clone();
     // Wakes the heartbeat task on teardown so it drops its channel clone;
@@ -861,6 +1005,9 @@ where
                     Ok(n) => n,
                     Err(e) => return Err(format!("route read error: {}", e)),
                 };
+                if let Some(r) = &route {
+                    r.touch(); // /routez idle = now - last received batch
+                }
                 parser
                     .parse(&buf[..n])
                     .map_err(|e| format!("route protocol error: {}", e))?
@@ -898,8 +1045,8 @@ where
                                 &server,
                                 route_id,
                                 &pending_info,
-                                my_idx,
-                                did_solicit,
+                                &ctx,
+                                Arc::clone(&pending_bytes),
                                 &tx,
                                 &heartbeat_tx,
                                 Arc::clone(&shutdown),
@@ -910,7 +1057,7 @@ where
                                 // conn's account (c.route.accName).
                                 parser.set_dedicated(Some(acc.clone()));
                             }
-                            arm_pool_chain(&server, &r, did_solicit, &chain);
+                            arm_pool_chain(&server, &r, ctx.did_solicit, &ctx.chain);
                             route = Some(r);
                         }
                     }
@@ -933,8 +1080,8 @@ where
                                     &server,
                                     route_id,
                                     &Some(info.clone()),
-                                    my_idx,
-                                    did_solicit,
+                                    &ctx,
+                                    Arc::clone(&pending_bytes),
                                     &tx,
                                     &heartbeat_tx,
                                     Arc::clone(&shutdown),
@@ -942,7 +1089,7 @@ where
                                 if let Some(acc) = &r.dedicated_account {
                                     parser.set_dedicated(Some(acc.clone()));
                                 }
-                                arm_pool_chain(&server, &r, did_solicit, &chain);
+                                arm_pool_chain(&server, &r, ctx.did_solicit, &ctx.chain);
                                 route = Some(r);
                             }
                         }
@@ -1000,9 +1147,8 @@ where
                         queues,
                         payload,
                     } => {
-                        if route.is_none() {
-                            return Err("RMSG before route handshake".into());
-                        }
+                        let r = route.as_ref().ok_or("RMSG before route handshake")?;
+                        r.note_in(payload.len() as u64);
                         server.route_publish(
                             route_id,
                             &account,
@@ -1021,9 +1167,8 @@ where
                         headers,
                         payload,
                     } => {
-                        if route.is_none() {
-                            return Err("HMSG before route handshake".into());
-                        }
+                        let r = route.as_ref().ok_or("HMSG before route handshake")?;
+                        r.note_in(headers.len() as u64 + payload.len() as u64);
                         server.route_publish(
                             route_id,
                             &account,
@@ -1093,8 +1238,8 @@ fn register_route(
     server: &Server,
     route_id: u64,
     info: &Option<serde_json::Value>,
-    my_idx: Option<u16>,
-    did_solicit: bool,
+    ctx: &RouteCtx,
+    pending_bytes: Arc<AtomicI64>,
     tx: &mpsc::Sender<Bytes>,
     heartbeat_tx: &mpsc::Sender<Bytes>,
     shutdown: Arc<Notify>,
@@ -1132,7 +1277,7 @@ fn register_route(
         .unwrap_or(0)
         .max(0) as u16;
     let no_pool = peer_size == 0;
-    let pool_idx = match (&my_idx, &dedicated) {
+    let pool_idx = match (&ctx.my_idx, &dedicated) {
         (_, Some(_)) => 0, // dedicated conns sit outside the pool
         (Some(i), None) => *i,
         (None, None) => v
@@ -1140,14 +1285,27 @@ fn register_route(
             .and_then(|i| i.as_u64())
             .unwrap_or(0) as u16,
     };
+    let meta = RouteMeta {
+        did_solicit: ctx.did_solicit,
+        is_configured: ctx.is_configured,
+        remote_name: v
+            .get("server_name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("")
+            .to_string(),
+        compression: ctx.compression.clone(),
+        peer_ip: ctx.peer.ip().to_string(),
+        peer_port: ctx.peer.port(),
+    };
     let r = Arc::new(Route::new(
         route_id,
         remote_id.clone(),
-        did_solicit,
+        meta,
         v["headers"].as_bool().unwrap_or(false),
         pool_idx,
         no_pool,
         dedicated.clone(),
+        pending_bytes,
         tx.clone(),
     ));
     server
@@ -1205,7 +1363,7 @@ fn register_route(
     Ok(r)
 }
 
-async fn route_writer<W>(mut wr: W, mut rx: mpsc::Receiver<Bytes>)
+async fn route_writer<W>(mut wr: W, mut rx: mpsc::Receiver<Bytes>, pending: Arc<AtomicI64>)
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
@@ -1231,6 +1389,7 @@ where
         if wr.flush().await.is_err() {
             break;
         }
+        pending.fetch_sub(buf.len() as i64, Ordering::Relaxed);
         buf.clear();
     }
     let _ = wr.shutdown().await;
@@ -2300,7 +2459,24 @@ mod tests {
     #[test]
     fn route_interest_roundtrip() {
         let (tx, _rx) = mpsc::channel(16);
-        let r = Route::new(1, "peer".into(), false, true, 0, true, None, tx);
+        let r = Route::new(
+            1,
+            "peer".into(),
+            RouteMeta {
+                did_solicit: false,
+                is_configured: false,
+                remote_name: String::new(),
+                compression: "off".into(),
+                peer_ip: "127.0.0.1".into(),
+                peer_port: 6222,
+            },
+            true,
+            0,
+            true,
+            None,
+            Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            tx,
+        );
         assert!(!r.has_interest("$G", "foo.bar"));
         r.apply_rs_plus("$G".into(), "foo.*".to_string(), None, 1);
         assert!(r.has_interest("$G", "foo.bar"));

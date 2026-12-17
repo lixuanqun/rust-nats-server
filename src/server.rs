@@ -12,7 +12,7 @@ use crate::client;
 use crate::gateway::{gw_hash, Gateway};
 use crate::leaf::{lmsg_frame, ls_minus_frame, ls_plus_frame, Leaf};
 use crate::opts::{Options, GLOBAL_ACCOUNT};
-use crate::route::{hmsg_frame, rmsg_frame, rs_minus_frame, rs_plus_frame, Route};
+use crate::route::{hmsg_frame, now_ms, rmsg_frame, rs_minus_frame, rs_plus_frame, Route};
 use crate::sublist::{Match, Sublist, Subscription};
 
 /// Size of the per-connection outbound queue. Clients that cannot keep up
@@ -1338,6 +1338,7 @@ impl Server {
                         }
                         _ => rmsg_frame(account, subject, reply, payload, queues),
                     };
+                    r.note_out(frame.len() as u64);
                     r.send(frame);
                 }
             }
@@ -1659,6 +1660,7 @@ impl Server {
                         }
                         _ => rmsg_frame(account, subject, reply, payload, &[]),
                     };
+                    g.note_out(frame.len() as u64);
                     g.send(frame);
                     return;
                 }
@@ -1687,6 +1689,7 @@ impl Server {
                 }
                 _ => rmsg_frame(account, subject, mapped.as_deref(), payload, &qs),
             };
+            g.note_out(frame.len() as u64);
             g.send(frame);
         }
     }
@@ -1785,6 +1788,7 @@ impl Server {
                 Some(h) if r.peer_headers => hmsg_frame(account, subject, reply, h, payload, &qs),
                 _ => rmsg_frame(account, subject, reply, payload, &qs),
             };
+            r.note_out(frame.len() as u64);
             r.send(frame);
         }
     }
@@ -1832,6 +1836,7 @@ impl Server {
                             }
                             _ => rmsg_frame(account, subject, reply, payload, &[]),
                         };
+                        g.note_out(frame.len() as u64);
                         g.send(frame);
                         break;
                     }
@@ -2103,6 +2108,148 @@ impl Server {
         })
         .to_string()
     }
+
+    /// /routez — Go's Routez shape: every route connection (pool conns
+    /// and dedicated conns alike, like Go's numRoutes) with its per-conn
+    /// stats. Field set mirrors Go's RouteInfo (sampled from a real
+    /// server); `pool_idx` is included only when non-zero (Go's
+    /// omitempty), rtt is omitted (not tracked).
+    pub fn routez_json(&self) -> String {
+        let routes = self.routes.read().unwrap();
+        let now = SystemTime::now();
+        let list: Vec<serde_json::Value> = routes
+            .values()
+            .map(|r| {
+                let la = r.last_activity_ms.load(Ordering::Relaxed);
+                let idle = now_ms().saturating_sub(la);
+                let mut j = serde_json::json!({
+                    "rid": r.id,
+                    "remote_id": r.remote_server_id,
+                    "remote_name": r.meta.remote_name,
+                    "did_solicit": r.meta.did_solicit,
+                    "is_configured": r.meta.is_configured,
+                    "ip": r.meta.peer_ip,
+                    "port": r.meta.peer_port,
+                    "start": rfc3339_utc(r.start_wall),
+                    "last_activity": rfc3339_utc(UNIX_EPOCH + std::time::Duration::from_millis(la)),
+                    "uptime": fmt_uptime(r.start.elapsed()),
+                    "idle": fmt_uptime(std::time::Duration::from_millis(idle)),
+                    "pending_size": r.pending_bytes.load(Ordering::Relaxed).max(0),
+                    "in_msgs": r.in_msgs.load(Ordering::Relaxed),
+                    "out_msgs": r.out_msgs.load(Ordering::Relaxed),
+                    "in_bytes": r.in_bytes.load(Ordering::Relaxed),
+                    "out_bytes": r.out_bytes.load(Ordering::Relaxed),
+                    "subscriptions": r.sub_count(),
+                    "compression": r.meta.compression,
+                });
+                if r.pool_idx > 0 {
+                    j["pool_idx"] = serde_json::json!(r.pool_idx);
+                }
+                j
+            })
+            .collect();
+        serde_json::json!({
+            "server_id": self.server_id,
+            "server_name": self.opts.server_name,
+            "now": rfc3339_utc(now),
+            "num_routes": list.len(),
+            "routes": list,
+        })
+        .to_string()
+    }
+
+    /// /gatewayz — Go's Gatewayz shape: outbound gateways keyed by remote
+    /// gateway name, inbound gateways keyed by name with an ARRAY per
+    /// name (one entry per remote server), each holding a `connection`
+    /// object with Go's gateway ConnInfo fields (sampled from a real
+    /// server: cid/kind/ip/port/start/last_activity/uptime/idle/
+    /// pending_bytes/in-out msgs-bytes/subscriptions/name).
+    pub fn gatewayz_json(&self) -> String {
+        let now = SystemTime::now();
+        let conn_json = |g: &crate::gateway::Gateway| {
+            let la = g.last_activity_ms.load(Ordering::Relaxed);
+            let idle = now_ms().saturating_sub(la);
+            serde_json::json!({
+                "cid": g.id,
+                "kind": "Gateway",
+                "ip": g.meta.peer_ip,
+                "port": g.meta.peer_port,
+                "start": rfc3339_utc(g.start_wall),
+                "last_activity": rfc3339_utc(UNIX_EPOCH + std::time::Duration::from_millis(la)),
+                "uptime": fmt_uptime(g.start.elapsed()),
+                "idle": fmt_uptime(std::time::Duration::from_millis(idle)),
+                "pending_bytes": g.pending_bytes.load(Ordering::Relaxed).max(0),
+                "in_msgs": g.in_msgs.load(Ordering::Relaxed),
+                "out_msgs": g.out_msgs.load(Ordering::Relaxed),
+                "in_bytes": g.in_bytes.load(Ordering::Relaxed),
+                "out_bytes": g.out_bytes.load(Ordering::Relaxed),
+                "subscriptions": g.sub_count(),
+                "name": g.remote_server_id,
+            })
+        };
+        let mut outbound = serde_json::Map::new();
+        for (name, g) in self.gateways_out.read().unwrap().iter() {
+            outbound.insert(
+                name.clone(),
+                serde_json::json!({
+                    "configured": g.meta.is_configured,
+                    "connection": conn_json(g),
+                }),
+            );
+        }
+        let mut inbound: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+        for g in self.gateways_in.read().unwrap().values() {
+            inbound
+                .entry(g.name.clone())
+                .or_default()
+                .push(serde_json::json!({
+                    "configured": false,
+                    "connection": conn_json(g),
+                }));
+        }
+        serde_json::json!({
+            "server_id": self.server_id,
+            "now": rfc3339_utc(now),
+            "name": self.opts.gateway_name.clone().unwrap_or_default(),
+            "host": self.opts.host,
+            "port": self.opts.gateway_listen.unwrap_or(0),
+            "outbound_gateways": outbound,
+            "inbound_gateways": inbound,
+        })
+        .to_string()
+    }
+}
+
+/// RFC3339 UTC timestamp with nanosecond precision (Go's monitoring
+/// endpoints render time.Time as RFC3339Nano).
+fn rfc3339_utc(t: SystemTime) -> String {
+    let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let secs = d.as_secs();
+    let nanos = d.subsec_nanos();
+    // Civil-from-days (Howard Hinnant's algorithm) — days since the Unix
+    // epoch to y/m/d.
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y0 = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if month <= 2 { y0 + 1 } else { y0 };
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:09}Z",
+        year,
+        month,
+        day,
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60,
+        nanos
+    )
 }
 
 /// Deliver one message frame. Returns the number of bytes written to the

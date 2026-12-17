@@ -37,6 +37,7 @@
 //!   from the gateway frame's guidance list.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -91,6 +92,19 @@ pub fn split_gw_reply(subject: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// One established gateway connection (either direction).
+/// Connection-level metadata for /gatewayz (Go's gateway ConnInfo
+/// fields), frozen at registration time.
+pub struct GatewayMeta {
+    /// The remote is one of the configured `--gateway-remote` names.
+    pub is_configured: bool,
+    /// Peer TCP address (dialer: the remote's gateway listen addr;
+    /// acceptor: the remote's ephemeral addr).
+    pub peer_ip: String,
+    pub peer_port: u16,
+    /// Peer's `server_name` from its INFO.
+    pub remote_name: String,
+}
+
 pub struct Gateway {
     pub id: u64,
     /// Remote gateway (cluster) name.
@@ -101,6 +115,17 @@ pub struct Gateway {
     /// Peer advertised `headers: true` in its INFO — it accepts HMSG.
     pub peer_headers: bool,
     pub remote_server_id: String,
+    pub meta: GatewayMeta,
+    /// Monitoring counters (Go's per-connection gateway stats).
+    pub start: std::time::Instant,
+    pub start_wall: std::time::SystemTime,
+    pub last_activity_ms: AtomicU64,
+    pub in_msgs: AtomicU64,
+    pub out_msgs: AtomicU64,
+    pub in_bytes: AtomicU64,
+    pub out_bytes: AtomicU64,
+    /// Bytes queued in the writer channel, shared with the writer task.
+    pub pending_bytes: Arc<AtomicI64>,
     tx: mpsc::Sender<Bytes>,
     /// Interest advertised by the remote (outbound conns only), per account.
     interest: RwLock<HashMap<String, Sublist>>,
@@ -117,12 +142,15 @@ pub struct Gateway {
 }
 
 impl Gateway {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         id: u64,
         name: String,
         outbound: bool,
         peer_headers: bool,
         remote_server_id: String,
+        meta: GatewayMeta,
+        pending_bytes: Arc<AtomicI64>,
         tx: mpsc::Sender<Bytes>,
     ) -> Self {
         Self {
@@ -131,12 +159,45 @@ impl Gateway {
             outbound,
             peer_headers,
             remote_server_id,
+            meta,
+            start: std::time::Instant::now(),
+            start_wall: std::time::SystemTime::now(),
+            last_activity_ms: AtomicU64::new(crate::route::now_ms()),
+            in_msgs: AtomicU64::new(0),
+            out_msgs: AtomicU64::new(0),
+            in_bytes: AtomicU64::new(0),
+            out_bytes: AtomicU64::new(0),
+            pending_bytes,
             tx,
             interest: RwLock::new(HashMap::new()),
             remote_subs: RwLock::new(HashMap::new()),
             no_interest: RwLock::new(HashSet::new()),
             bracketed: RwLock::new(HashSet::new()),
         }
+    }
+
+    /// Mark activity now (called per received frame batch).
+    pub fn touch(&self) {
+        self.last_activity_ms
+            .store(crate::route::now_ms(), Ordering::Relaxed);
+    }
+
+    /// Count a message received from the remote cluster.
+    pub fn note_in(&self, bytes: u64) {
+        self.in_msgs.fetch_add(1, Ordering::Relaxed);
+        self.in_bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.touch();
+    }
+
+    /// Count a message sent toward the remote cluster.
+    pub fn note_out(&self, bytes: u64) {
+        self.out_msgs.fetch_add(1, Ordering::Relaxed);
+        self.out_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Number of interest keys the remote advertised on this conn.
+    pub fn sub_count(&self) -> usize {
+        self.remote_subs.read().unwrap().len()
     }
 
     /// Record the account as bracket-introduced on this connection.
@@ -171,8 +232,12 @@ impl Gateway {
 
     /// Queue a frame for the peer. Returns false on a slow/dead gateway.
     pub fn send(&self, frame: Bytes) -> bool {
+        let n = frame.len() as i64;
         match self.tx.try_send(frame) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.pending_bytes.fetch_add(n, Ordering::Relaxed);
+                true
+            }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 tracing::warn!(gateway = %self.name, "slow gateway, dropping frame");
                 false
@@ -318,6 +383,9 @@ pub async fn dial_loop(server: Arc<Server>, gw_name: String, addr: String) {
         match TcpStream::connect(&hostport).await {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
+                let peer = stream
+                    .peer_addr()
+                    .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap());
                 tracing::info!(gateway = %gw_name, addr = %hostport, "gateway connected (outbound)");
                 // Gateway TLS is route-style: the tunnel precedes ALL
                 // protocol bytes when configured on our side.
@@ -343,6 +411,7 @@ pub async fn dial_loop(server: Arc<Server>, gw_name: String, addr: String) {
                                         tls,
                                         &gw_name,
                                         creds.clone(),
+                                        peer,
                                     )
                                     .await
                                 }
@@ -351,8 +420,14 @@ pub async fn dial_loop(server: Arc<Server>, gw_name: String, addr: String) {
                         }
                     }
                     None => {
-                        handle_gw_outbound(Arc::clone(&server), stream, &gw_name, creds.clone())
-                            .await
+                        handle_gw_outbound(
+                            Arc::clone(&server),
+                            stream,
+                            &gw_name,
+                            creds.clone(),
+                            peer,
+                        )
+                        .await
                     }
                 };
                 if let Err(e) = result {
@@ -411,12 +486,12 @@ pub async fn accept_gateways(
                             // handshake state is at hand.
                             let subject =
                                 der.as_deref().and_then(crate::x509lite::subject_rdn_string);
-                            handle_gw_inbound(srv, tls, adv, subject).await
+                            handle_gw_inbound(srv, tls, adv, subject, peer).await
                         }
                     }
                     Err(e) => Err(format!("gateway TLS handshake failed: {}", e)),
                 },
-                None => handle_gw_inbound(srv, stream, adv, None).await,
+                None => handle_gw_inbound(srv, stream, adv, None, peer).await,
             };
             if let Err(e) = result {
                 tracing::debug!(%peer, error = %e, "gateway closed");
@@ -469,6 +544,7 @@ async fn handle_gw_outbound<S>(
     stream: S,
     gw_name: &str,
     creds: Option<(String, String)>,
+    peer: std::net::SocketAddr,
 ) -> Result<(), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -528,6 +604,7 @@ where
         leftover,
         Some(handshake),
         None, // TLSMap auth applies where CONNECT is received (inbound)
+        peer,
     )
     .await
 }
@@ -539,6 +616,7 @@ async fn handle_gw_inbound<S>(
     stream: S,
     advertise: String,
     tls_peer_subject: Option<String>,
+    peer: std::net::SocketAddr,
 ) -> Result<(), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -557,6 +635,7 @@ where
         Vec::new(),
         Some(info_line),
         tls_peer_subject,
+        peer,
     )
     .await
 }
@@ -579,6 +658,7 @@ async fn steady_gw<R, W>(
     leftover: Vec<u8>,
     first_send: Option<String>,
     tls_peer_subject: Option<String>,
+    peer: std::net::SocketAddr,
 ) -> Result<(), String>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -586,7 +666,8 @@ where
 {
     let mut reader = BufReader::new(rd);
     let (tx, rx) = mpsc::channel::<Bytes>(OUT_QUEUE);
-    let writer = tokio::spawn(gw_writer(wr, rx));
+    let pending_bytes = Arc::new(AtomicI64::new(0));
+    let writer = tokio::spawn(gw_writer(wr, rx, Arc::clone(&pending_bytes)));
     let shutdown = Arc::new(Notify::new());
 
     if let Some(line) = first_send {
@@ -611,6 +692,8 @@ where
                 gw_id,
                 &gw_name,
                 info,
+                peer,
+                Arc::clone(&pending_bytes),
                 &tx,
                 &heartbeat_tx,
                 Arc::clone(&shutdown),
@@ -636,6 +719,9 @@ where
                     Ok(n) => n,
                     Err(e) => return Err(format!("gateway read error: {}", e)),
                 };
+                if let Some(g) = &gw {
+                    g.touch(); // /gatewayz idle = now - last received batch
+                }
                 parser
                     .parse(&buf[..n])
                     .map_err(|e| format!("gateway protocol error: {}", e))?
@@ -697,6 +783,8 @@ where
                                 gw_id,
                                 &name,
                                 &info,
+                                peer,
+                                Arc::clone(&pending_bytes),
                                 &tx,
                                 &heartbeat_tx,
                                 Arc::clone(&shutdown),
@@ -784,6 +872,8 @@ where
                                     gw_id,
                                     name,
                                     info,
+                                    peer,
+                                    Arc::clone(&pending_bytes),
                                     &tx,
                                     &heartbeat_tx,
                                     Arc::clone(&shutdown),
@@ -862,6 +952,7 @@ where
                             Some(g) if !g.outbound => g,
                             _ => return Err("RMSG on outbound gateway connection".into()),
                         };
+                        g.note_in(payload.len() as u64);
                         server.gw_publish(
                             g.id,
                             &account,
@@ -884,6 +975,7 @@ where
                             Some(g) if !g.outbound => g,
                             _ => return Err("HMSG on outbound gateway connection".into()),
                         };
+                        g.note_in(headers.len() as u64 + payload.len() as u64);
                         server.gw_publish(
                             g.id,
                             &account,
@@ -929,21 +1021,36 @@ fn send_err(tx: &mpsc::Sender<Bytes>, msg: &str) {
 
 /// Register an outbound gateway: the remote's interest will flow in on
 /// this connection; duplicate names are rejected (Go keeps the first).
+#[allow(clippy::too_many_arguments)]
 fn register_outbound(
     server: &Server,
     gw_id: u64,
     gw_name: &str,
     info: &serde_json::Value,
+    peer: std::net::SocketAddr,
+    pending_bytes: Arc<AtomicI64>,
     tx: &mpsc::Sender<Bytes>,
     heartbeat_tx: &mpsc::Sender<Bytes>,
     shutdown: Arc<Notify>,
 ) -> Result<Arc<Gateway>, String> {
+    let meta = GatewayMeta {
+        is_configured: server
+            .opts
+            .gateway_remotes
+            .iter()
+            .any(|(n, _)| n == gw_name),
+        peer_ip: peer.ip().to_string(),
+        peer_port: peer.port(),
+        remote_name: info["server_name"].as_str().unwrap_or("").to_string(),
+    };
     let g = Arc::new(Gateway::new(
         gw_id,
         gw_name.to_string(),
         true,
         info["headers"].as_bool().unwrap_or(false),
         info["server_id"].as_str().unwrap_or("").to_string(),
+        meta,
+        pending_bytes,
         tx.clone(),
     ));
     if !server.register_gateway_out(Arc::clone(&g)) {
@@ -966,21 +1073,32 @@ fn register_outbound(
 /// Register an inbound gateway, then send our full interest graph for $G
 /// (bracketed by the AllSubsStart/Complete INFO commands, Go parity) and
 /// dial the remote back if we have no outbound to it yet.
+#[allow(clippy::too_many_arguments)]
 fn register_inbound(
     server: &Arc<Server>,
     gw_id: u64,
     remote_name: &str,
     info: &serde_json::Value,
+    peer: std::net::SocketAddr,
+    pending_bytes: Arc<AtomicI64>,
     tx: &mpsc::Sender<Bytes>,
     heartbeat_tx: &mpsc::Sender<Bytes>,
     shutdown: Arc<Notify>,
 ) -> Result<Arc<Gateway>, String> {
+    let meta = GatewayMeta {
+        is_configured: false, // accepted conns are never "configured"
+        peer_ip: peer.ip().to_string(),
+        peer_port: peer.port(),
+        remote_name: info["server_name"].as_str().unwrap_or("").to_string(),
+    };
     let g = Arc::new(Gateway::new(
         gw_id,
         remote_name.to_string(),
         false,
         info["headers"].as_bool().unwrap_or(false),
         info["server_id"].as_str().unwrap_or("").to_string(),
+        meta,
+        pending_bytes,
         tx.clone(),
     ));
     server.register_gateway_in(Arc::clone(&g));
@@ -1085,7 +1203,7 @@ fn spawn_gw_heartbeat(heartbeat_tx: &mpsc::Sender<Bytes>, shutdown: Arc<Notify>)
     });
 }
 
-async fn gw_writer<W>(mut wr: W, mut rx: mpsc::Receiver<Bytes>)
+async fn gw_writer<W>(mut wr: W, mut rx: mpsc::Receiver<Bytes>, pending: Arc<AtomicI64>)
 where
     W: tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -1104,6 +1222,7 @@ where
         if wr.write_all(&buf).await.is_err() {
             break;
         }
+        pending.fetch_sub(buf.len() as i64, Ordering::Relaxed);
         buf.clear();
     }
     let _ = wr.shutdown().await;
@@ -1456,7 +1575,21 @@ mod tests {
     #[tokio::test]
     async fn interest_bookkeeping_roundtrip() {
         let (tx, _rx) = mpsc::channel(16);
-        let g = Gateway::new(1, "remote".into(), true, true, "RSID".into(), tx);
+        let g = Gateway::new(
+            1,
+            "remote".into(),
+            true,
+            true,
+            "RSID".into(),
+            GatewayMeta {
+                is_configured: false,
+                peer_ip: "127.0.0.1".into(),
+                peer_port: 7522,
+                remote_name: String::new(),
+            },
+            Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            tx,
+        );
         // Plain interest.
         assert_eq!(g.apply_rs_plus("$G".into(), "foo.>".into(), None, 1), 1);
         let gi = g.match_interest("$G", "foo.bar");
@@ -1489,7 +1622,21 @@ mod tests {
     #[test]
     fn advertised_snapshot_keeps_account() {
         let (tx, _rx) = mpsc::channel(16);
-        let g = Gateway::new(1, "remote".into(), true, true, "RSID".into(), tx);
+        let g = Gateway::new(
+            1,
+            "remote".into(),
+            true,
+            true,
+            "RSID".into(),
+            GatewayMeta {
+                is_configured: false,
+                peer_ip: "127.0.0.1".into(),
+                peer_port: 7522,
+                remote_name: String::new(),
+            },
+            Arc::new(std::sync::atomic::AtomicI64::new(0)),
+            tx,
+        );
         g.apply_rs_plus("$G".into(), "a.b".into(), None, 1);
         g.apply_rs_plus("$G".into(), "q.s".into(), Some("wg".into()), 2);
         let mut adv = g.advertised();
