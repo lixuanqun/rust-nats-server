@@ -1,6 +1,6 @@
 """Gateway (super-cluster) compatibility test: real Go nats-server <-> rust-nats-server.
 
-Six scenarios are run:
+Eight scenarios are run:
   A: rust dials the Go gateway      (rust --gateway-remote + go gateway block)
   B: Go dials the rust gateway      (go gateways remote + rust --gateway-listen)
   C: multi-account (ACC1/ACC2) rust dials Go — isolation + bracket protocol
@@ -9,6 +9,10 @@ Six scenarios are run:
   F: rust floods its MIXED route cluster with a GW-prefixed gossip INFO
      (Go's forwardNewGatewayToLocalCluster parity — go1 must dial the
      gateway rust is connected to)
+  G: real Go acceptor with gateway authorization (user/pass); rust dials
+     with remote-URL userinfo credentials
+  H: rust acceptor with --gateway-user/pass; real Go dials with URL
+     userinfo (nats://user:pass@host:port)
 
 Scenarios A/B verify: wildcard pub/sub in both directions, a queue
 group across the gateway (single delivery), request/reply across the
@@ -563,6 +567,89 @@ gateway {{
     return checks
 
 
+def run_scenario_g(rust_bin: str, go_bin: str, base: int):
+    """REAL Go acceptor with gateway authorization (user/pass); rust
+    dials with remote-URL userinfo credentials. Go validates the CONNECT
+    (isGatewayAuthorized) — wrong/missing creds would -ERR and close."""
+    go_port, go_gw, go_mon = base, base + 3000, base + 5000
+    rust_port, rust_gw, rust_mon = base + 1, base + 3001, base + 5001
+    go = _popen([go_bin, "-c", _go_conf(f"""
+port: {go_port}
+gateway {{
+  name: "gwGO"
+  listen: 127.0.0.1:{go_gw}
+  authorization {{
+    user: "gwU"
+    password: "gwP"
+  }}
+}}
+"""), "-m", str(go_mon)])
+    rust = _popen([rust_bin, "--port", str(rust_port), "-m", str(rust_mon),
+                   "--gateway-name", "gwRUST", "--gateway-listen", str(rust_gw),
+                   "--gateway-remote", f"gwGO@gwU:gwP@127.0.0.1:{go_gw}"])
+    checks = []
+    try:
+        for p in (go_port, rust_port):
+            if not wait_port(p):
+                raise RuntimeError(f"port {p} never opened")
+        if not wait_go_gateway_named(go_mon, "gwRUST"):
+            raise RuntimeError("go never registered the authenticated rust gateway")
+        if not wait_rust_gateways_at_least(rust_mon, 2):
+            raise RuntimeError("rust gateway connections never established")
+        checks.append(asyncio.run(cross_pubsub(
+            go_port, rust_port, "g.auth.*", b"go-to-rust",
+            "G: go -> rust across the user/pass-authenticated link")))
+        checks.append(asyncio.run(cross_pubsub(
+            rust_port, go_port, "g.back.>", b"rust-to-go",
+            "G: rust -> go reverse direction")))
+    finally:
+        for p in (go, rust):
+            p.kill()
+            p.wait(timeout=10)
+    return checks
+
+
+def run_scenario_h(rust_bin: str, go_bin: str, base: int):
+    """Rust acceptor with --gateway-user/pass; REAL Go dials with URL
+    userinfo (nats://user:pass@host:port) — Go's sendGatewayConnect puts
+    url.User in the CONNECT, rust must validate it like Go does."""
+    go_port, go_gw, go_mon = base, base + 3000, base + 5000
+    rust_port, rust_gw, rust_mon = base + 1, base + 3001, base + 5001
+    go = _popen([go_bin, "-c", _go_conf(f"""
+port: {go_port}
+gateway {{
+  name: "gwGO"
+  listen: 127.0.0.1:{go_gw}
+  gateways [
+    {{ name: "gwRUST", urls: ["nats://gwU:gwP@127.0.0.1:{rust_gw}"] }}
+  ]
+}}
+"""), "-m", str(go_mon)])
+    rust = _popen([rust_bin, "--port", str(rust_port), "-m", str(rust_mon),
+                   "--gateway-name", "gwRUST", "--gateway-listen", str(rust_gw),
+                   "--gateway-user", "gwU", "--gateway-pass", "gwP"])
+    checks = []
+    try:
+        for p in (go_port, rust_port):
+            if not wait_port(p):
+                raise RuntimeError(f"port {p} never opened")
+        if not wait_rust_gateways_at_least(rust_mon, 2):
+            raise RuntimeError("rust never accepted the authenticated go gateway")
+        if not wait_go_gateway_named(go_mon, "gwRUST"):
+            raise RuntimeError("go outbound to gwRUST never registered")
+        checks.append(asyncio.run(cross_pubsub(
+            go_port, rust_port, "h.auth.*", b"go-to-rust",
+            "H: go -> rust across the user/pass-authenticated link")))
+        checks.append(asyncio.run(cross_pubsub(
+            rust_port, go_port, "h.back.>", b"rust-to-go",
+            "H: rust -> go reverse direction")))
+    finally:
+        for p in (go, rust):
+            p.kill()
+            p.wait(timeout=10)
+    return checks
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--go", default="nats-server")
@@ -593,6 +680,8 @@ def main() -> int:
         ("D", "rust gossip makes go dial a third gateway", run_scenario_d, 16700),
         ("E", "go gossip makes rust dial a third gateway", run_scenario_e, 16800),
         ("F", "rust route flood makes go dial a gateway", run_scenario_f, 16900),
+        ("G", "go acceptor auth, rust dials with URL creds", run_scenario_g, 17000),
+        ("H", "rust acceptor auth, go dials with URL creds", run_scenario_h, 17100),
     ):
         print(f"--- scenario {label}: {desc} (ports {base}+) ---", flush=True)
         try:

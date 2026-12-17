@@ -831,3 +831,113 @@ async fn gossip_floods_via_route_to_cluster_peer() {
     let mut py = Raw::connect(y.client_port).await;
     publish_until_delivered(&mut py, &mut sx2, "flood.test", b"y-to-x2").await;
 }
+
+/// B13: gateway user/pass auth (Go parity: one gateway username/password
+/// pair — the acceptor validates CONNECT before anything else with
+/// -ERR 'Authorization Violation' + close; the dialer's credentials come
+/// from the remote-URL userinfo, else the global config; the acceptor's
+/// INFO advertises auth_required).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_auth_userpass() {
+    let east = spawn_gw_node_full("eastA", true, vec![], |o: &mut Options| {
+        o.gateway_user = Some("gwU".to_string());
+        o.gateway_pass = Some("gwP".to_string());
+    })
+    .await;
+    let egw = east.gw_port.unwrap();
+    // West presents credentials via remote-URL userinfo (Go: url.User
+    // wins over the global gateway username/password).
+    let west = spawn_gw_node(
+        "westA",
+        true,
+        vec![("eastA".to_string(), format!("gwU:gwP@127.0.0.1:{}", egw))],
+    )
+    .await;
+    wait_gateways(&east.server, 2).await;
+    wait_gateways(&west.server, 2).await;
+
+    // Data flows on the authenticated link.
+    let mut ce = Raw::connect(east.client_port).await;
+    ce.send("SUB auth.ok s1\r\n").await;
+    ce.flush().await;
+    let mut cw = Raw::connect(west.client_port).await;
+    publish_until_delivered(&mut cw, &mut ce, "auth.ok", b"authenticated").await;
+
+    // Raw dialer with the WRONG password: east's INFO#1 advertises
+    // auth_required, then -ERR 'Authorization Violation' and EOF.
+    let mut bad = Raw::connect_raw(egw).await;
+    let mut info = String::new();
+    bad.r.read_line(&mut info).await.unwrap();
+    assert!(info.starts_with("INFO "), "{}", info);
+    assert!(
+        info.contains("\"auth_required\":true"),
+        "INFO missing auth_required: {}",
+        info
+    );
+    bad.send(
+        r#"CONNECT {"verbose":false,"pedantic":false,"name":"bad","gateway":"badGW","user":"gwU","pass":"WRONG"}"#,
+    )
+    .await;
+    bad.send("\r\n").await;
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(5), bad.r.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(line.trim(), "-ERR 'Authorization Violation'");
+    let mut rest = Vec::new();
+    let n = tokio::time::timeout(Duration::from_secs(5), bad.r.read_to_end(&mut rest))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 0, "expected EOF after auth violation");
+    // The rejected CONNECT registered nothing: still just the west pair.
+    assert_eq!(east.server.num_gateways(), 2);
+}
+
+/// B13: reject_unknown_cluster (Go: processGatewayConnect refuses names
+/// not in the configured remotes with the OWN gateway name in the error;
+/// configured gateways still connect normally).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_reject_unknown_cluster() {
+    // westOK listens only; east (reject_unknown) is configured with it.
+    let west = spawn_gw_node("westOK", true, vec![]).await;
+    let wgw = west.gw_port.unwrap();
+    let east = spawn_gw_node_full(
+        "gwRJ",
+        true,
+        vec![("westOK".to_string(), format!("127.0.0.1:{}", wgw))],
+        |o: &mut Options| {
+            o.gateway_reject_unknown = true;
+        },
+    )
+    .await;
+    // east dials westOK, westOK dials back: the configured pair meshes.
+    wait_gateways(&east.server, 2).await;
+
+    // A stranger's CONNECT is refused with Go's exact error (the message
+    // carries the ACCEPTOR's own gateway name) and nothing registers.
+    let mut raw = Raw::connect_raw(east.gw_port.unwrap()).await;
+    let mut info = String::new();
+    raw.r.read_line(&mut info).await.unwrap();
+    assert!(info.starts_with("INFO "));
+    raw.send(r#"CONNECT {"verbose":false,"pedantic":false,"name":"s","gateway":"strangerGW"}"#)
+        .await;
+    raw.send("\r\n").await;
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(5), raw.r.read_line(&mut line))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        line.trim(),
+        r#"-ERR 'Connection to gateway "gwRJ" rejected'"#
+    );
+    let mut rest = Vec::new();
+    let n = tokio::time::timeout(Duration::from_secs(5), raw.r.read_to_end(&mut rest))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 0, "expected EOF after rejection");
+    assert_eq!(east.server.num_gateways(), 2);
+}

@@ -178,11 +178,18 @@ impl Server {
         let (leaf_tls_acceptor, leaf_tls_connector) = build_leaf_tls(&opts);
         let jwt_accounts = load_jwt_accounts(&opts);
         // Configured remotes seed the known-gateway URL map (Go's
-        // gateway.remotes): gossip advertises them to new peers.
+        // gateway.remotes): gossip advertises them to new peers — with
+        // any userinfo stripped (credentials never leave the server).
         let gw_urls_seed: HashMap<String, HashSet<String>> = opts
             .gateway_remotes
             .iter()
-            .map(|(n, a)| (n.clone(), HashSet::from([a.clone()])))
+            .map(|(n, a)| {
+                let host = a
+                    .rsplit_once('@')
+                    .map(|(_, hp)| hp.to_string())
+                    .unwrap_or_else(|| a.clone());
+                (n.clone(), HashSet::from([host]))
+            })
             .collect();
         // JetStream fails fast on invalid storage configuration.
         let js = if opts.jetstream {
@@ -443,7 +450,11 @@ impl Server {
         let mut m = self.gw_urls.write().unwrap();
         let e = m.entry(name.to_string()).or_default();
         for u in urls {
-            e.insert(u.clone());
+            // Strip userinfo before storing (Go's getURLsAsStrings
+            // advertises u.Host only) — gossip must never leak dial
+            // credentials.
+            let host = u.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(u);
+            e.insert(host.to_string());
         }
     }
 
@@ -465,6 +476,15 @@ impl Server {
     /// in remotes, so a repeat gossip only augments URLs).
     pub fn gw_claim_implicit(&self, name: &str) -> bool {
         self.gw_implicit.write().unwrap().insert(name.to_string())
+    }
+
+    /// Go: getRemoteGateway — the remotes map holds both configured AND
+    /// implicit entries; reject_unknown_cluster and the gossip guard
+    /// consult it.
+    pub fn gw_known_remote(&self, name: &str) -> bool {
+        self.opts.gateway_remotes.iter().any(|(n, _)| n == name)
+            || self.gw_implicit.read().unwrap().contains(name)
+            || self.has_outbound_gateway(name)
     }
 
     // ---- raft transport (see jetstream::raft) ----

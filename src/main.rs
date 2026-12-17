@@ -63,8 +63,13 @@ OPTIONS:
                                 super-cluster gateway subsystem)
         --gateway-listen <PORT> Accept inbound gateway connections on PORT
         --mqtt-listen <PORT>    Accept MQTT 3.1.1 clients on PORT
-        --gateway-remote <R>    Remote gateway to dial: NAME@host:port
-                                (repeatable)
+        --gateway-remote <R>    Remote gateway to dial: NAME@host:port or
+                                NAME@user:pass@host:port (repeatable)
+        --gateway-user <U>      Gateway auth: inbound CONNECTs must carry
+        --gateway-pass <P>        this pair; outbound default credential
+        --gateway-reject-unknown
+                                Reject inbound gateways not configured as
+                                remotes (Go's reject_unknown_cluster)
         --gw-tls-cert <F>       PEM cert chain for gateway TLS (handshake
         --gw-tls-key <F>        precedes all protocol bytes, like routes)
         --gw-tls-ca <F>         PEM trust anchors: mutual cert validation
@@ -356,6 +361,15 @@ fn parse_args() -> Result<Options> {
                         .unwrap_or(url);
                     o.gateway_remotes.push((name.to_string(), url.to_string()));
                 }
+            }
+            "--gateway-user" => {
+                o.gateway_user = Some(args.next().context("--gateway-user requires a value")?);
+            }
+            "--gateway-pass" => {
+                o.gateway_pass = Some(args.next().context("--gateway-pass requires a value")?);
+            }
+            "--gateway-reject-unknown" => {
+                o.gateway_reject_unknown = true;
             }
             "--gw-tls-cert" => {
                 o.gw_tls_cert = Some(args.next().context("--gw-tls-cert requires a value")?);

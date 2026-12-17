@@ -75,7 +75,7 @@ with environment — treat these as a baseline, not a verdict.
 | Clustering (full-mesh routes, interest propagation, resync on reconnect) | ✅ |
 | Route wire-compat with Go `nats-server` (mixed clusters, HMSG headers, CI-verified) | ✅ |
 | Route compression (`--cluster-compression`, Go's s2 framing + delayed-INFO handshake, asymmetric levels Go-interop both directions) | ✅ |
-| Gateways / Super Cluster (`--gateway-name/--gateway-listen/--gateway-remote`, multi-account, gossip mesh discovery, Go-interop both directions) | ✅ |
+| Gateways / Super Cluster (`--gateway-name/--gateway-listen/--gateway-remote`, multi-account, gossip mesh discovery, user/pass auth + reject-unknown, Go-interop both directions) | ✅ |
 | Leaf nodes (`--leaf-listen` hub / `--leaf-remote` spoke, Go-interop both directions) | ✅ |
 | TLS for leafnodes (`--leaf-tls-cert/--leaf-tls-key/--leaf-tls-ca`, Go-interop verified) | ✅ |
 | Leafnode auth (user/pass, token, nkey+nonce, JWT chain; URL creds/.creds/seed on spokes) | ✅ |
@@ -649,19 +649,32 @@ The implementation follows Go's modern gateway behavior:
   verification); outbound validates the peer INFO gateway name and
   refuses self-connects; a CONNECT without a `gateway` field is rejected
   as a client/route on the wrong port.
+- **Authentication**: one gateway `--gateway-user/--gateway-pass` pair
+  (Go's single gateway username/password): the acceptor validates the
+  inbound CONNECT before anything else (constant-time compares; failure
+  is `-ERR 'Authorization Violation'` + close), its INFO advertises
+  `auth_required`, and dialers take credentials from the remote-URL
+  userinfo (`--gateway-remote NAME@user:pass@host:port`) falling back to
+  the global pair (Go: url.User wins over opts.Gateway). Userinfo never
+  leaves the server — gossip advertises bare host:port only.
+- **`--gateway-reject-unknown`** (Go's `reject_unknown_cluster`):
+  inbound CONNECTs from names not in the configured remotes are refused
+  with `-ERR 'Connection to gateway "<own name>" rejected'`, and gossip
+  about unknown gateways is ignored on outbound connections.
 
 Interop is verified against the real Go nats-server in **both dial
-directions**, a **multi-account** scenario, and **three gossip
-scenarios** (CI `go-compat` job,
+directions**, a **multi-account** scenario, **three gossip scenarios**
+and **both auth directions** (CI `go-compat` job,
 [`tests/compat/go_gateway_compat.py`](tests/compat/go_gateway_compat.py)):
 wildcard pubsub, queue groups, request/reply both ways (exercising the
 `_GR_` hashes byte-for-byte), headers, cross-account isolation, interest
-churn, rust→go gossip, go→rust gossip, and the route-gossip flood into a
-mixed rust+Go cluster — 26/26 locally across 6 scenarios.
+churn, rust→go gossip, go→rust gossip, the route-gossip flood into a
+mixed rust+Go cluster, Go acceptor auth with rust URL-creds, and rust
+acceptor auth with Go URL-creds — 30/30 locally across 8 scenarios.
 
-Current v0 limits: no gateway auth/TLS-pinned certs; an implicit
-gateway's dial loop sticks to the first address gossiped for it (later
-URLs are merged for re-gossiping only).
+Current v0 limits: no TLS-pinned certs / cert-subject auth (TLSMap) for
+gateways; an implicit gateway's dial loop sticks to the first address
+gossiped for it (later URLs are merged for re-gossiping only).
 
 ## MQTT
 
@@ -775,8 +788,9 @@ Design notes:
 1. **Phase 2**: NKey/JWT accounts, route TLS, route pooling.
 2. **Phase 3**: JetStream (WAL-based storage + Raft replicas via `openraft`), KV, object store.
 3. **Later**: MQTT session persistence (clean_session=0), multi-account
-   gateways and gossip-driven gateway discovery — all delivered;
-   remaining candidates are gateway auth and route pooling.
+   gateways, gossip-driven gateway discovery and gateway auth — all
+   delivered; remaining candidates are route pooling and gateway TLS
+   pinned certs.
 
 ## License
 

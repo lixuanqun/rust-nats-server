@@ -310,27 +310,42 @@ pub async fn start(server: Arc<Server>) -> std::io::Result<()> {
 
 /// Outbound gateway: connect, serve until the connection drops, retry.
 pub async fn dial_loop(server: Arc<Server>, gw_name: String, addr: String) {
+    // The remote address may carry userinfo (`user:pass@host:port`, Go's
+    // remote-URL credentials): split once — userinfo feeds the CONNECT,
+    // the bare host:port is the dial target and the only advertisable form.
+    let (creds, hostport) = split_gw_addr(&addr);
     loop {
-        match TcpStream::connect(&addr).await {
+        match TcpStream::connect(&hostport).await {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
-                tracing::info!(gateway = %gw_name, %addr, "gateway connected (outbound)");
+                tracing::info!(gateway = %gw_name, addr = %hostport, "gateway connected (outbound)");
                 // Gateway TLS is route-style: the tunnel precedes ALL
                 // protocol bytes when configured on our side.
                 let result = match &server.gw_tls_connector {
                     Some(conn) => {
-                        let host = addr.split(':').next().unwrap_or("localhost");
+                        let host = hostport.split(':').next().unwrap_or("localhost");
                         let name = rustls::pki_types::ServerName::try_from(host.to_string())
                             .or_else(|_| {
                                 rustls::pki_types::ServerName::try_from("localhost".to_string())
                             })
                             .expect("localhost is a valid server name");
                         match conn.connect(name, stream).await {
-                            Ok(tls) => handle_gw_outbound(Arc::clone(&server), tls, &gw_name).await,
+                            Ok(tls) => {
+                                handle_gw_outbound(
+                                    Arc::clone(&server),
+                                    tls,
+                                    &gw_name,
+                                    creds.clone(),
+                                )
+                                .await
+                            }
                             Err(e) => Err(format!("gateway TLS handshake failed: {}", e)),
                         }
                     }
-                    None => handle_gw_outbound(Arc::clone(&server), stream, &gw_name).await,
+                    None => {
+                        handle_gw_outbound(Arc::clone(&server), stream, &gw_name, creds.clone())
+                            .await
+                    }
                 };
                 if let Err(e) = result {
                     tracing::warn!(gateway = %gw_name, error = %e, "gateway closed");
@@ -341,6 +356,22 @@ pub async fn dial_loop(server: Arc<Server>, gw_name: String, addr: String) {
             }
         }
         tokio::time::sleep(REDIAL_DELAY).await;
+    }
+}
+
+/// Split `user:pass@host:port` into credentials + dial target; a bare
+/// `host:port` returns (None, addr). Go: url.User on a remote gateway URL
+/// wins over the global gateway username/password in sendGatewayConnect.
+fn split_gw_addr(addr: &str) -> (Option<(String, String)>, String) {
+    match addr.rsplit_once('@') {
+        Some((userinfo, hostport)) => {
+            let (u, p) = match userinfo.split_once(':') {
+                Some((u, p)) => (u.to_string(), p.to_string()),
+                None => (userinfo.to_string(), String::new()),
+            };
+            (Some((u, p)), hostport.to_string())
+        }
+        None => (None, addr.to_string()),
     }
 }
 
@@ -373,7 +404,13 @@ pub async fn accept_gateways(
 
 /// Outbound side: read the remote's INFO, validate it, then speak
 /// CONNECT + our INFO (Go: sendGatewayConnect + enqueued infoJSON).
-async fn handle_gw_outbound<S>(server: Arc<Server>, stream: S, gw_name: &str) -> Result<(), String>
+/// `creds`: remote-URL userinfo credentials for the CONNECT.
+async fn handle_gw_outbound<S>(
+    server: Arc<Server>,
+    stream: S,
+    gw_name: &str,
+    creds: Option<(String, String)>,
+) -> Result<(), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -418,7 +455,7 @@ where
     // Send CONNECT then INFO (Go order), and run the steady state.
     let handshake = format!(
         "CONNECT {}\r\nINFO {}\r\n",
-        gw_connect_json(&server),
+        gw_connect_json(&server, creds.as_ref()),
         gw_info_json(&server, gw_id, "")
     );
     steady_gw(
@@ -561,11 +598,18 @@ where
                                 CMD_GOSSIP => {
                                     // Go processes gossip only on OUTBOUND
                                     // connections (an inbound conn's
-                                    // post-first INFOs are ignored).
+                                    // post-first INFOs are ignored), and
+                                    // under reject_unknown_cluster ignores
+                                    // gossip about gateways not in its
+                                    // remotes (configured or implicit).
                                     if outbound {
                                         let name =
                                             v.get("gateway").and_then(|g| g.as_str()).unwrap_or("");
-                                        process_implicit_gateway(&server, name, &info_urls(&v));
+                                        if !server.opts.gateway_reject_unknown
+                                            || server.gw_known_remote(name)
+                                        {
+                                            process_implicit_gateway(&server, name, &info_urls(&v));
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -601,6 +645,27 @@ where
                         got_connect = true;
                         let v: serde_json::Value = serde_json::from_str(&json)
                             .map_err(|_| "bad gateway CONNECT json".to_string())?;
+                        // Auth runs FIRST (Go: processConnect's
+                        // checkAuthentication precedes
+                        // processGatewayConnect): one global gateway
+                        // user/pass, constant-time compares, failure is
+                        // -ERR 'Authorization Violation' + close.
+                        if let Some(want_user) = server
+                            .opts
+                            .gateway_user
+                            .as_deref()
+                            .filter(|u| !u.is_empty())
+                        {
+                            let got_user = v.get("user").and_then(|u| u.as_str()).unwrap_or("");
+                            let got_pass = v.get("pass").and_then(|p| p.as_str()).unwrap_or("");
+                            let want_pass = server.opts.gateway_pass.as_deref().unwrap_or("");
+                            if !crate::client::ct_eq(got_user, want_user)
+                                || !crate::client::ct_eq(got_pass, want_pass)
+                            {
+                                send_err(&tx, "Authorization Violation");
+                                return Err("gateway authorization violation".into());
+                            }
+                        }
                         // A CONNECT without "gateway" is a client or route
                         // on the wrong port (Go parity).
                         let name = match v.get("gateway").and_then(|g| g.as_str()) {
@@ -614,6 +679,18 @@ where
                         if name == own {
                             send_err(&tx, "Rejected connection from same gateway name");
                             return Err("remote gateway has our own name (self connect)".into());
+                        }
+                        // reject_unknown_cluster (Go: processGatewayConnect):
+                        // names not in the configured remotes are refused
+                        // with the server's own name in the error.
+                        if server.opts.gateway_reject_unknown
+                            && !server.opts.gateway_remotes.iter().any(|(n, _)| n == name)
+                        {
+                            send_err(&tx, &format!("Connection to gateway \"{}\" rejected", own));
+                            return Err(format!(
+                                "rejecting connection from unknown gateway {}",
+                                name
+                            ));
                         }
                         if let Some(info) = &pending_info {
                             if gw.is_none() {
@@ -1097,7 +1174,7 @@ fn gw_info_json(server: &Server, gw_id: u64, advertise: &str) -> String {
     } else {
         serde_json::json!([adv])
     };
-    serde_json::json!({
+    let mut j = serde_json::json!({
         "server_id": server.server_id,
         "server_name": server.opts.server_name,
         "version": env!("CARGO_PKG_VERSION"),
@@ -1115,21 +1192,47 @@ fn gw_info_json(server: &Server, gw_id: u64, advertise: &str) -> String {
         "gateway_iom": true,
         "tls_required": server.gw_tls_acceptor.is_some(),
         "proto": 1,
-    })
-    .to_string()
+    });
+    // Go: AuthRequired is set iff the gateway block configures a username
+    // (json omitempty — absent when false).
+    if server
+        .opts
+        .gateway_user
+        .as_deref()
+        .is_some_and(|u| !u.is_empty())
+    {
+        j["auth_required"] = serde_json::json!(true);
+    }
+    j.to_string()
 }
 
 /// CONNECT for an outbound gateway (Go: sendGatewayConnect builds a
 /// connectInfo with the gateway name; no "lang" — clients send that).
-fn gw_connect_json(server: &Server) -> String {
-    serde_json::json!({
+/// `creds` are the remote-URL userinfo credentials; without them the
+/// global gateway user/pass is the default (Go: url.User wins over
+/// opts.Gateway.Username, both omitempty in connectInfo).
+fn gw_connect_json(server: &Server, creds: Option<&(String, String)>) -> String {
+    let (user, pass) = match creds {
+        Some((u, p)) => (u.as_str(), p.as_str()),
+        None => (
+            server.opts.gateway_user.as_deref().unwrap_or(""),
+            server.opts.gateway_pass.as_deref().unwrap_or(""),
+        ),
+    };
+    let mut j = serde_json::json!({
         "verbose": false,
         "pedantic": false,
         "name": server.server_id,
         "gateway": server.opts.gateway_name.clone().unwrap_or_default(),
         "tls_required": server.gw_tls_connector.is_some(),
-    })
-    .to_string()
+    });
+    if !user.is_empty() {
+        j["user"] = serde_json::json!(user);
+    }
+    if !pass.is_empty() {
+        j["pass"] = serde_json::json!(pass);
+    }
+    j.to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -1186,11 +1289,69 @@ mod tests {
             gateway_name: Some("rustA".into()),
             ..Default::default()
         });
-        let j = gw_connect_json(&server);
+        let j = gw_connect_json(&server, None);
         let v: serde_json::Value = serde_json::from_str(&j).unwrap();
         assert_eq!(v["gateway"].as_str(), Some("rustA"));
         assert!(v.get("lang").is_none());
         assert_eq!(v["verbose"].as_bool(), Some(false));
+        // No credentials configured: user/pass absent (Go omitempty).
+        assert!(v.get("user").is_none());
+        assert!(v.get("pass").is_none());
+    }
+
+    #[test]
+    fn connect_json_credentials_url_userinfo_wins() {
+        // Global gateway user/pass is the default credential...
+        let server = Server::new(crate::opts::Options {
+            gateway_name: Some("rustA".into()),
+            gateway_user: Some("globalU".into()),
+            gateway_pass: Some("globalP".into()),
+            ..Default::default()
+        });
+        let v: serde_json::Value = serde_json::from_str(&gw_connect_json(&server, None)).unwrap();
+        assert_eq!(v["user"].as_str(), Some("globalU"));
+        assert_eq!(v["pass"].as_str(), Some("globalP"));
+        // ...but per-remote URL userinfo takes precedence (Go:
+        // sendGatewayConnect prefers url.User over opts.Gateway).
+        let creds = ("urlU".to_string(), "urlP".to_string());
+        let v: serde_json::Value =
+            serde_json::from_str(&gw_connect_json(&server, Some(&creds))).unwrap();
+        assert_eq!(v["user"].as_str(), Some("urlU"));
+        assert_eq!(v["pass"].as_str(), Some("urlP"));
+    }
+
+    #[test]
+    fn split_gw_addr_extracts_userinfo() {
+        let (creds, host) = split_gw_addr("127.0.0.1:7522");
+        assert!(creds.is_none());
+        assert_eq!(host, "127.0.0.1:7522");
+        let (creds, host) = split_gw_addr("gwU:gwP@127.0.0.1:7522");
+        assert_eq!(creds, Some(("gwU".to_string(), "gwP".to_string())));
+        assert_eq!(host, "127.0.0.1:7522");
+        // User without password.
+        let (creds, host) = split_gw_addr("gwU@host:1");
+        assert_eq!(creds, Some(("gwU".to_string(), String::new())));
+        assert_eq!(host, "host:1");
+    }
+
+    #[test]
+    fn info_json_auth_required_flag() {
+        let plain = Server::new(crate::opts::Options {
+            gateway_name: Some("rustA".into()),
+            gateway_listen: Some(7522),
+            ..Default::default()
+        });
+        let v: serde_json::Value = serde_json::from_str(&gw_info_json(&plain, 1, "")).unwrap();
+        assert!(v.get("auth_required").is_none()); // Go: omitempty
+        let authed = Server::new(crate::opts::Options {
+            gateway_name: Some("rustA".into()),
+            gateway_listen: Some(7522),
+            gateway_user: Some("gwU".into()),
+            gateway_pass: Some("gwP".into()),
+            ..Default::default()
+        });
+        let v: serde_json::Value = serde_json::from_str(&gw_info_json(&authed, 1, "")).unwrap();
+        assert_eq!(v["auth_required"].as_bool(), Some(true));
     }
 
     #[test]

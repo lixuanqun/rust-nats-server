@@ -135,8 +135,20 @@ pub struct Options {
     pub gateway_name: Option<String>,
     /// Port accepting inbound gateway connections.
     pub gateway_listen: Option<u16>,
-    /// Explicit remote gateways to dial: (gateway name, host:port).
+    /// Explicit remote gateways to dial: (gateway name, host:port). The
+    /// address may carry userinfo (`user:pass@host:port`, Go's remote URL
+    /// credentials); userinfo never leaves the server (stripped from all
+    /// gossip/URL advertisements).
     pub gateway_remotes: Vec<(String, String)>,
+    /// Gateway authentication (Go's single gateway username/password):
+    /// inbound CONNECTs must present it, outbound CONNECTs use it as the
+    /// default credential when the remote address carries no userinfo.
+    pub gateway_user: Option<String>,
+    pub gateway_pass: Option<String>,
+    /// Reject inbound gateway CONNECTs from names not present in
+    /// `gateway_remotes` and ignore their gossip (Go's
+    /// `reject_unknown_cluster`).
+    pub gateway_reject_unknown: bool,
     /// PEM certificate chain for gateway TLS. Like route TLS the handshake
     /// precedes ALL protocol bytes (INFO/CONNECT travel inside the tunnel).
     pub gw_tls_cert: Option<String>,
@@ -188,6 +200,9 @@ impl Default for Options {
             gateway_name: None,
             gateway_listen: None,
             gateway_remotes: Vec::new(),
+            gateway_user: None,
+            gateway_pass: None,
+            gateway_reject_unknown: false,
             gw_tls_cert: None,
             gw_tls_key: None,
             gw_tls_ca: None,
