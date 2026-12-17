@@ -57,7 +57,7 @@ const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// Upper bound for one coalesced gateway-writer flush (4 MiB).
 const MAX_GW_WRITE_BATCH: usize = 4 * 1024 * 1024;
 /// INFO gateway_cmd values (Go: gatewayCmdGossip/AllSubsStart/Complete).
-const CMD_GOSSIP: u64 = 1;
+pub(crate) const CMD_GOSSIP: u64 = 1;
 const CMD_ALL_SUBS_START: u64 = 2;
 const CMD_ALL_SUBS_COMPLETE: u64 = 3;
 /// Go's digits table for name/server hashes (accounts.go).
@@ -558,7 +558,16 @@ where
                                         "gateway interest-mode command"
                                     );
                                 }
-                                CMD_GOSSIP => {}
+                                CMD_GOSSIP => {
+                                    // Go processes gossip only on OUTBOUND
+                                    // connections (an inbound conn's
+                                    // post-first INFOs are ignored).
+                                    if outbound {
+                                        let name =
+                                            v.get("gateway").and_then(|g| g.as_str()).unwrap_or("");
+                                        process_implicit_gateway(&server, name, &info_urls(&v));
+                                    }
+                                }
                                 _ => {}
                             }
                             continue;
@@ -778,6 +787,15 @@ fn register_outbound(
     if !server.register_gateway_out(Arc::clone(&g)) {
         return Err(format!("outbound gateway {} already exists", gw_name));
     }
+    // Go: cfg.updateURLs(info.GatewayURLs) on the first INFO, then
+    // forwardNewGatewayToLocalCluster — flood the local cluster's routes
+    // with a gossip INFO so every clustered server ensures it has its
+    // own outbound connection to this gateway.
+    let urls = info_urls(info);
+    server.gw_merge_urls(gw_name, &urls);
+    if !urls.is_empty() {
+        server.broadcast_route_frame(gossip_info_frame(server, gw_name, &urls, true));
+    }
     spawn_gw_heartbeat(heartbeat_tx, shutdown);
     tracing::info!(gateway = %gw_name, id = gw_id, remote_server = %g.remote_server_id, "outbound gateway registered");
     Ok(g)
@@ -807,6 +825,21 @@ fn register_inbound(
     spawn_gw_heartbeat(heartbeat_tx, shutdown);
     tracing::info!(gateway = %remote_name, id = gw_id, "inbound gateway registered");
 
+    // Implicit dial-back (Go: processImplicitGateway) so messages flow both
+    // ways even when only the remote configured the gateway. Falls back to
+    // the INFO's host/port when the peer advertises no gateway_urls.
+    let mut urls = info_urls(info);
+    if urls.is_empty() {
+        match (
+            info.get("host").and_then(|h| h.as_str()),
+            info.get("port").and_then(|p| p.as_u64()),
+        ) {
+            (Some(h), Some(p)) if !h.is_empty() => urls.push(format!("{}:{}", h, p)),
+            _ => {}
+        }
+    }
+    process_implicit_gateway(server, remote_name, &urls);
+
     // Full interest batch, one bracketed section per account: cmd(2) →
     // RS+ lines → cmd(3) (Go's ALL_SUBS_START/COMPLETE carries the
     // account name as the base64 cmd payload). Only local, leaf and
@@ -817,7 +850,22 @@ fn register_inbound(
     // accounts at connect time) — a bracketed account is what lets a
     // later plain RS+ be honored under interest-only mode.
     let own = server.opts.gateway_name.clone().unwrap_or_default();
-    let snap = server.route_interest_snapshot();
+    // Go: sendSubsToGateway iterates the account's FULL subscription map —
+    // local/leaf interest (route_interest) PLUS interest received from
+    // route peers (route_gw_interest), merged per key so queue weights
+    // sum like Go's per-account nsubs tallying.
+    let mut merged: HashMap<(String, String, Option<String>), u64> = HashMap::new();
+    for (a, s, q, w) in server
+        .route_interest_snapshot()
+        .into_iter()
+        .chain(server.route_gw_interest_snapshot())
+    {
+        *merged.entry((a, s, q)).or_insert(0) += w;
+    }
+    let snap: Vec<(String, String, Option<String>, u64)> = merged
+        .into_iter()
+        .map(|((a, s, q), w)| (a, s, q, w))
+        .collect();
     let mut accounts: Vec<String> = vec![GLOBAL_ACCOUNT.to_string()];
     for (acc, _, _, _) in &snap {
         if acc != GLOBAL_ACCOUNT && !accounts.iter().any(|a| a == acc) {
@@ -845,44 +893,15 @@ fn register_inbound(
         batch.push_str(&gw_cmd_info(&own, CMD_ALL_SUBS_COMPLETE, acc));
         g.mark_bracketed(acc);
     }
-    g.send(Bytes::from(batch));
-
-    // Implicit dial-back (Go: processImplicitGateway) so messages flow both
-    // ways even when only the remote configured the gateway. Skipped when
-    // we already have (or were explicitly configured with) an outbound.
-    let urls: Vec<String> = info
-        .get("gateway_urls")
-        .and_then(|u| u.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|u| u.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-    let url = urls.first().cloned().or_else(|| {
-        match (
-            info.get("host").and_then(|h| h.as_str()),
-            info.get("port").and_then(|p| p.as_u64()),
-        ) {
-            (Some(h), Some(p)) if !h.is_empty() => Some(format!("{}:{}", h, p)),
-            _ => None,
-        }
-    });
-    if let Some(url) = url {
-        let configured = server
-            .opts
-            .gateway_remotes
-            .iter()
-            .any(|(n, _)| n == remote_name);
-        let have_outbound = server.has_outbound_gateway(remote_name);
-        if !configured && !have_outbound {
-            let srv = Arc::clone(server);
-            let name = remote_name.to_string();
-            tokio::spawn(async move {
-                dial_loop(srv, name, url).await;
-            });
+    // Gossip every OTHER known gateway to the new inbound connection
+    // (Go: gossipGatewaysToInboundGateway) — this is what completes the
+    // full mesh when not every cluster pair is configured explicitly.
+    for (name, gurls) in server.gw_urls_snapshot() {
+        if name != remote_name {
+            batch.push_str(&gossip_info_frame(server, &name, &gurls, false));
         }
     }
+    g.send(Bytes::from(batch));
     Ok(g)
 }
 
@@ -960,6 +979,89 @@ pub(crate) fn bracketed_batch(own_name: &str, account: &str, frame: &str) -> Str
     b.push_str(frame);
     b.push_str(&gw_cmd_info(own_name, CMD_ALL_SUBS_COMPLETE, account));
     b
+}
+
+/// Extract the `gateway_urls` array from an INFO json value (scheme-less
+/// "host:port" strings — Go's getURLsAsStrings format).
+pub(crate) fn info_urls(info: &serde_json::Value) -> Vec<String> {
+    info.get("gateway_urls")
+        .and_then(|u| u.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|u| u.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Gossip INFO (Go's gatewayCmdGossip): announces a known gateway so the
+/// receiver can ensure it has an outbound to it (processImplicitGateway).
+/// On gateway connections Go sends `{server_id, gateway_cmd: 1, gateway,
+/// gateway_urls}` (gossipGatewaysToInboundGateway); on route connections
+/// the id is prefixed "GW" and the server name is included (Go's
+/// forwardNewGatewayToLocalCluster / sendGatewayConfigsToRoute — the
+/// route reader dispatches any INFO with a non-empty `gateway` field to
+/// the gateway code).
+pub(crate) fn gossip_info_frame(
+    server: &Server,
+    name: &str,
+    urls: &[String],
+    via_route: bool,
+) -> String {
+    let id = if via_route {
+        format!("GW{}", server.server_id)
+    } else {
+        server.server_id.clone()
+    };
+    let mut j = serde_json::json!({
+        "server_id": id,
+        "gateway_cmd": CMD_GOSSIP,
+        "gateway": name,
+        "gateway_urls": urls,
+    });
+    if via_route {
+        j["server_name"] = serde_json::json!(server.opts.server_name);
+    }
+    format!("INFO {}\r\n", j)
+}
+
+/// Go: processImplicitGateway — learn about a gateway from gossip or an
+/// inbound connection's INFO. Merges the advertised URLs; dials only when
+/// the name is not our own, not an explicitly configured remote, and not
+/// already connected or being dialed (the claim set mirrors the dedup Go
+/// gets from registering the implicit remote cfg under the gateway lock).
+/// Note: Go augments an implicit remote's URL set from later gossips and
+/// cycles URLs on redial; we pin the dial loop to the first address seen.
+pub(crate) fn process_implicit_gateway(server: &Arc<Server>, name: &str, urls: &[String]) {
+    // Gateways not enabled on this server: Go logs an error and ignores
+    // the INFO (route reader: `!s.gateway.enabled`).
+    match server.opts.gateway_name.as_deref() {
+        Some(n) if !n.is_empty() => {
+            if n == name {
+                return; // our own name
+            }
+        }
+        _ => return,
+    }
+    if name.is_empty() || urls.is_empty() {
+        return;
+    }
+    server.gw_merge_urls(name, urls);
+    if server.opts.gateway_remotes.iter().any(|(n, _)| n == name)
+        || server.has_outbound_gateway(name)
+    {
+        return; // explicitly configured or already connected: URLs merged
+    }
+    if !server.gw_claim_implicit(name) {
+        return; // implicit dial loop already spawned
+    }
+    tracing::info!(gateway = %name, url = %urls[0], "implicit gateway from gossip");
+    let srv = Arc::clone(server);
+    let name = name.to_string();
+    let url = urls[0].clone();
+    tokio::spawn(async move {
+        dial_loop(srv, name, url).await;
+    });
 }
 
 /// Decode a gateway_cmd_payload (base64, Go []byte JSON encoding).

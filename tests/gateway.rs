@@ -675,3 +675,159 @@ async fn multi_account_pubsub_isolation_and_churn() {
     e1.flush().await;
     publish_until_delivered(&mut w1, &mut e1, "acc1.sub", b"resumed").await;
 }
+
+/// Cluster-and-gateway node spawner mirroring main.rs wiring (client +
+/// gateway listener + optional cluster listener + route/gateway dials).
+/// Returns the node and its cluster port.
+async fn spawn_cluster_gw_node(
+    gw_name: &str,
+    gw_remotes: Vec<(String, String)>,
+    cluster_name: &str,
+    want_cluster_listen: bool,
+    routes: Vec<String>,
+) -> (GwNode, Option<u16>) {
+    use rust_nats_server::route::{accept_routes, dial_loop as route_dial_loop, normalize_url};
+    let cl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client_port = cl.local_addr().unwrap().port();
+    let gwl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gw_port = gwl.local_addr().unwrap().port();
+    let (cpl, cport) = if want_cluster_listen {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p = l.local_addr().unwrap().port();
+        (Some(l), Some(p))
+    } else {
+        (None, None)
+    };
+    let opts = Options {
+        gateway_name: Some(gw_name.to_string()),
+        gateway_listen: Some(gw_port),
+        gateway_remotes: gw_remotes,
+        cluster_name: cluster_name.to_string(),
+        cluster_port: cport,
+        routes,
+        ..Default::default()
+    };
+    let server = Server::new(opts);
+    let s = Arc::clone(&server);
+    tokio::spawn(async move {
+        let _ = s.serve(cl).await;
+    });
+    {
+        let s = Arc::clone(&server);
+        let adv = format!("127.0.0.1:{}", gw_port);
+        tokio::spawn(async move {
+            let _ = rust_nats_server::gateway::accept_gateways(s, gwl, adv).await;
+        });
+    }
+    if let Some(l) = cpl {
+        let s = Arc::clone(&server);
+        tokio::spawn(async move {
+            let _ = accept_routes(s, l).await;
+        });
+    }
+    for url in &server.opts.routes {
+        let addr = normalize_url(url).unwrap();
+        let s = Arc::clone(&server);
+        tokio::spawn(async move {
+            route_dial_loop(s, addr).await;
+        });
+    }
+    for (name, addr) in &server.opts.gateway_remotes {
+        let s = Arc::clone(&server);
+        let (n, a) = (name.clone(), addr.clone());
+        tokio::spawn(async move {
+            rust_nats_server::gateway::dial_loop(s, n, a).await;
+        });
+    }
+    (
+        GwNode {
+            server,
+            client_port,
+            gw_port: Some(gw_port),
+        },
+        cport,
+    )
+}
+
+/// B12: gossip discovery — chain topology (A dials B, B dials C; A never
+/// configured C). B gossips gwC to A's outbound connection when A's
+/// inbound registers, A dials C, and C's dial-backs complete the full
+/// mesh: every node ends with 2 outbound + 2 inbound connections, and
+/// the A<->C link — which exists only via gossip — carries data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gossip_completes_full_mesh() {
+    let c = spawn_gw_node("gwC", true, vec![]).await;
+    let cgw = c.gw_port.unwrap();
+    let b = spawn_gw_node(
+        "gwB",
+        true,
+        vec![("gwC".to_string(), format!("127.0.0.1:{}", cgw))],
+    )
+    .await;
+    let bgw = b.gw_port.unwrap();
+    let a = spawn_gw_node(
+        "gwA",
+        true,
+        vec![("gwB".to_string(), format!("127.0.0.1:{}", bgw))],
+    )
+    .await;
+
+    for n in [&a, &b, &c] {
+        wait_gateways(&n.server, 4).await;
+    }
+
+    // A <-> C exists only via gossip (A dialed gwC from B's gossip INFO,
+    // C dialed A back on inbound registration).
+    let mut ca = Raw::connect(a.client_port).await;
+    ca.send("SUB gossip.mesh s1\r\n").await;
+    ca.flush().await;
+    let mut cc = Raw::connect(c.client_port).await;
+    publish_until_delivered(&mut cc, &mut ca, "gossip.mesh", b"via-gossip").await;
+}
+
+/// B12: Go floods the local cluster with gossip when a gateway connection
+/// registers (forwardNewGatewayToLocalCluster) and tells fresh routes
+/// about every gateway it has an outbound to (sendGatewayConfigsToRoute),
+/// so EVERY cluster member dials every remote gateway even when only one
+/// member is configured. x2 here has no gateway remotes at all: its
+/// outbound to gwY can only come from x1's route gossip.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gossip_floods_via_route_to_cluster_peer() {
+    let y = spawn_gw_node("gwY", true, vec![]).await;
+    let ygw = y.gw_port.unwrap();
+    let (_x1, x1cp) = spawn_cluster_gw_node(
+        "gwX",
+        vec![("gwY".to_string(), format!("127.0.0.1:{}", ygw))],
+        "clX",
+        true,
+        vec![],
+    )
+    .await;
+    let (x2, _) = spawn_cluster_gw_node(
+        "gwX",
+        vec![],
+        "clX",
+        true,
+        vec![format!("nats://127.0.0.1:{}", x1cp.unwrap())],
+    )
+    .await;
+
+    // x2 dials gwY purely from route gossip; Y dials the gwX cluster back.
+    wait_gateways(&x2.server, 1).await;
+    wait_gateways(&y.server, 2).await;
+
+    // Data both ways across the gossip-established links: Y's interest
+    // reaches x2 via its own outbound conn, x2's interest reaches Y via
+    // the x1 hop (route RS+ rebroadcast to gateways).
+    let mut sy = Raw::connect(y.client_port).await;
+    sy.send("SUB flood.back s2\r\n").await;
+    sy.flush().await;
+    let mut px2 = Raw::connect(x2.client_port).await;
+    publish_until_delivered(&mut px2, &mut sy, "flood.back", b"x2-to-y").await;
+
+    let mut sx2 = Raw::connect(x2.client_port).await;
+    sx2.send("SUB flood.test s1\r\n").await;
+    sx2.flush().await;
+    let mut py = Raw::connect(y.client_port).await;
+    publish_until_delivered(&mut py, &mut sx2, "flood.test", b"y-to-x2").await;
+}

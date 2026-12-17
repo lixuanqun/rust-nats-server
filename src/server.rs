@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -82,6 +82,14 @@ pub struct Server {
     /// clusters) but is never relayed to other gateways — Go keeps
     /// gateway interest non-transitive (super-clusters are full-mesh).
     gw_interest: RwLock<HashMap<InterestKey, u64>>,
+    /// Aggregated interest received from ROUTE peers, re-advertised to
+    /// gateways only (Go: maybeSendSubOrUnsubToGateways fires for
+    /// route-received subs too — the remote cluster's single outbound
+    /// gateway conn lands on ONE node and must see the WHOLE cluster's
+    /// interest). Never re-broadcast to other routes (full mesh: the
+    /// originator told every peer directly) nor to leaves (leaf delivery
+    /// matches the leaf conn's own advertised interest).
+    route_gw_interest: RwLock<HashMap<InterestKey, u64>>,
     /// Established routes by route id.
     routes: RwLock<HashMap<u64, Arc<Route>>>,
     /// Established leafnode connections by leaf id.
@@ -92,6 +100,15 @@ pub struct Server {
     /// Inbound gateway connections by connection id: the remote cluster
     /// sends messages through these; we advertise our interest on them.
     gateways_in: RwLock<HashMap<u64, Arc<Gateway>>>,
+    /// Known gateway URLs (Go's `gateway.remotes` map): gateway name →
+    /// scheme-less "host:port" addresses (Go's getURLsAsStrings/addURLs
+    /// format). Seeded from configured remotes, merged from peer INFOs
+    /// and gossip; the source for outbound gossip frames.
+    gw_urls: RwLock<HashMap<String, HashSet<String>>>,
+    /// Gateways an implicit dial loop was spawned for (Go registers an
+    /// implicit remote cfg before soliciting — the cfg is the dedup
+    /// guard against duplicate outbound connections).
+    gw_implicit: RwLock<HashSet<String>>,
     /// Local raft endpoints keyed `<group>\x00<node_id>` — targets of
     /// `$RNS.RAFT.*.req` dispatch (see jetstream::raft).
     raft_endpoints: RwLock<HashMap<String, Arc<dyn crate::jetstream::raft::RaftEndpoint>>>,
@@ -160,6 +177,13 @@ impl Server {
         let (route_tls_acceptor, route_tls_connector) = build_route_tls(&opts);
         let (leaf_tls_acceptor, leaf_tls_connector) = build_leaf_tls(&opts);
         let jwt_accounts = load_jwt_accounts(&opts);
+        // Configured remotes seed the known-gateway URL map (Go's
+        // gateway.remotes): gossip advertises them to new peers.
+        let gw_urls_seed: HashMap<String, HashSet<String>> = opts
+            .gateway_remotes
+            .iter()
+            .map(|(n, a)| (n.clone(), HashSet::from([a.clone()])))
+            .collect();
         // JetStream fails fast on invalid storage configuration.
         let js = if opts.jetstream {
             let dir = std::path::PathBuf::from(&opts.store_dir);
@@ -232,10 +256,15 @@ impl Server {
             local_subs: RwLock::new(HashMap::new()),
             route_interest: RwLock::new(HashMap::new()),
             gw_interest: RwLock::new(HashMap::new()),
+            route_gw_interest: RwLock::new(HashMap::new()),
             routes: RwLock::new(HashMap::new()),
             leaves: RwLock::new(HashMap::new()),
             gateways_out: RwLock::new(HashMap::new()),
             gateways_in: RwLock::new(HashMap::new()),
+            // Configured remotes seed the known-gateway URL map (Go's
+            // gateway.remotes): gossip advertises them to new peers.
+            gw_urls: RwLock::new(gw_urls_seed),
+            gw_implicit: RwLock::new(HashSet::new()),
             raft_endpoints: RwLock::new(HashMap::new()),
             raft_pending: Mutex::new(HashMap::new()),
             mqtt_sessions: RwLock::new(HashMap::new()),
@@ -402,6 +431,40 @@ impl Server {
     /// Do we already have an outbound gateway to the named cluster?
     pub fn has_outbound_gateway(&self, name: &str) -> bool {
         self.gateways_out.read().unwrap().contains_key(name)
+    }
+
+    /// Merge advertised URLs for a gateway name (Go: cfg.addURLs — the
+    /// remote's url set grows with every INFO/gossip that carries new
+    /// addresses; scheme-less "host:port" strings).
+    pub fn gw_merge_urls(&self, name: &str, urls: &[String]) {
+        if name.is_empty() || urls.is_empty() {
+            return;
+        }
+        let mut m = self.gw_urls.write().unwrap();
+        let e = m.entry(name.to_string()).or_default();
+        for u in urls {
+            e.insert(u.clone());
+        }
+    }
+
+    /// Snapshot of known gateway names → URLs, for building gossip INFO
+    /// frames (Go iterates gateway.remotes when a new gateway or route
+    /// registers). Entries without URLs are skipped, like Go.
+    pub fn gw_urls_snapshot(&self) -> Vec<(String, Vec<String>)> {
+        self.gw_urls
+            .read()
+            .unwrap()
+            .iter()
+            .filter(|(_, u)| !u.is_empty())
+            .map(|(n, u)| (n.clone(), u.iter().cloned().collect()))
+            .collect()
+    }
+
+    /// Claim the right to spawn an implicit gateway dial loop for `name`.
+    /// Returns false when already claimed (Go: the implicit cfg is already
+    /// in remotes, so a repeat gossip only augments URLs).
+    pub fn gw_claim_implicit(&self, name: &str) -> bool {
+        self.gw_implicit.write().unwrap().insert(name.to_string())
     }
 
     // ---- raft transport (see jetstream::raft) ----
@@ -578,7 +641,19 @@ impl Server {
     }
 
     pub fn unregister_route(&self, route_id: u64) {
-        self.routes.write().unwrap().remove(&route_id);
+        let r = self.routes.write().unwrap().remove(&route_id);
+        // The dying route's advertised interest fed the gateway
+        // aggregation (route_gw_interest); withdraw exactly what it added.
+        if let Some(r) = r {
+            for (account, subject, queue, weight) in r.advertised() {
+                self.update_route_gw_interest(
+                    &account,
+                    &subject,
+                    queue.as_deref(),
+                    -(weight as i64),
+                );
+            }
+        }
     }
 
     /// Snapshot of aggregated route interest: (account, subject, queue, weight).
@@ -591,7 +666,7 @@ impl Server {
             .collect()
     }
 
-    fn broadcast_route_frame(&self, frame: String) {
+    pub(crate) fn broadcast_route_frame(&self, frame: String) {
         let routes = self.routes.read().unwrap();
         if routes.is_empty() {
             return;
@@ -775,6 +850,60 @@ impl Server {
         if let Some(frame) = leaf_frame {
             self.broadcast_leaf_frame(account, frame, None);
         }
+    }
+
+    /// Update the aggregated ROUTE-received interest counter and
+    /// re-advertise the change to inbound gateways ONLY (Go parity:
+    /// route-received subs trigger maybeSendSubOrUnsubToGateways; other
+    /// routes already heard the originator directly — full mesh — and
+    /// leaves match their own conns' interest).
+    pub(crate) fn update_route_gw_interest(
+        &self,
+        account: &str,
+        subject: &str,
+        queue: Option<&str>,
+        delta: i64,
+    ) {
+        let frame = {
+            let key = (
+                account.to_string(),
+                subject.to_string(),
+                queue.map(|q| q.to_string()),
+            );
+            let mut rgi = self.route_gw_interest.write().unwrap();
+            let count = rgi.entry(key.clone()).or_insert(0);
+            let new = if delta >= 0 {
+                *count + delta as u64
+            } else {
+                count.saturating_sub((-delta) as u64)
+            };
+            *count = new;
+            if new == 0 {
+                rgi.remove(&key);
+                Some(rs_minus_frame(account, subject, queue))
+            } else if queue.is_some() {
+                Some(rs_plus_frame(account, subject, queue, new))
+            } else if new == 1 {
+                Some(rs_plus_frame(account, subject, None, 1))
+            } else {
+                None // plain count changed; wire state unchanged
+            }
+        };
+        if let Some(frame) = frame {
+            self.broadcast_gw_interest(account, &frame);
+        }
+    }
+
+    /// Snapshot of route-received interest for gateway registration
+    /// batches (the cluster-wide part of what a fresh inbound gateway
+    /// conn must advertise).
+    pub fn route_gw_interest_snapshot(&self) -> Vec<(String, String, Option<String>, u64)> {
+        self.route_gw_interest
+            .read()
+            .unwrap()
+            .iter()
+            .map(|((a, s, q), c)| (a.clone(), s.clone(), q.clone(), *c))
+            .collect()
     }
 
     // ---- subscriptions ----

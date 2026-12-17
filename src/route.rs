@@ -150,26 +150,32 @@ impl Route {
 
     /// Record advertised interest. Re-advertisement (weight update) of the
     /// same (account, subject, queue) replaces the previous entry.
+    /// Record interest advertised by the peer; returns the NET delta
+    /// (new weight - old weight) so the caller can propagate the change
+    /// toward gateways (Go re-advertises route-received subs there:
+    /// maybeSendSubOrUnsubToGateways fires for route-origin subs too).
     pub fn apply_rs_plus(
         &self,
         account: String,
         subject: String,
         queue: Option<String>,
         weight: u64,
-    ) {
+    ) -> i64 {
         if !subject_is_valid(&subject) || account.is_empty() {
-            return;
+            return 0;
         }
+        let w = weight.max(1);
         let key = interest_key(&account, &subject, queue.as_deref());
         // Lock order: remote_subs -> interest (never the reverse).
         let mut remote = self.remote_subs.write().unwrap();
-        if let Some(old) = remote.remove(&key) {
+        let old = remote.remove(&key);
+        if let Some(old) = &old {
             if let Some(sl) = self.interest.write().unwrap().get_mut(&account) {
                 sl.remove(&old.subject, 0, &key);
             }
         }
         let mut sub = Subscription::new(0, key.clone(), subject, queue);
-        sub.weight = weight.max(1);
+        sub.weight = w;
         let mut interest = self.interest.write().unwrap();
         if interest
             .entry(account)
@@ -179,16 +185,41 @@ impl Route {
         {
             remote.insert(key, sub);
         }
+        w as i64 - old.map(|o| o.weight as i64).unwrap_or(0)
     }
 
-    pub fn apply_rs_minus(&self, account: &str, subject: &str, queue: Option<&str>) {
+    /// Remove advertised interest; returns the removed weight (0 when the
+    /// key was unknown).
+    pub fn apply_rs_minus(&self, account: &str, subject: &str, queue: Option<&str>) -> u64 {
         let key = interest_key(account, subject, queue);
         let old = self.remote_subs.write().unwrap().remove(&key);
         if let Some(old) = old {
             if let Some(sl) = self.interest.write().unwrap().get_mut(account) {
                 sl.remove(&old.subject, 0, &key);
             }
+            old.weight
+        } else {
+            0
         }
+    }
+
+    /// Snapshot of advertised interest for disconnect cleanup (the account
+    /// is the key's first segment, like Gateway::advertised).
+    pub fn advertised(&self) -> Vec<(String, String, Option<String>, u64)> {
+        self.remote_subs
+            .read()
+            .unwrap()
+            .values()
+            .map(|s| {
+                let account = s
+                    .sid
+                    .split('\u{0}')
+                    .next()
+                    .unwrap_or(crate::opts::GLOBAL_ACCOUNT)
+                    .to_string();
+                (account, s.subject.clone(), s.queue.clone(), s.weight)
+            })
+            .collect()
     }
 
     pub fn num_interest(&self) -> u64 {
@@ -385,14 +416,32 @@ where
                     "INFO {}\r\n",
                     route_info_json(&server, Some(&announce_mode(cfg_mode, &resolved)))
                 );
-                return steady_route(&server, route_id, true, cr, cw, initial, handshake).await;
+                return steady_route(
+                    Arc::clone(&server),
+                    route_id,
+                    true,
+                    cr,
+                    cw,
+                    initial,
+                    handshake,
+                )
+                .await;
             }
             // Negotiated off (peer silent/off/accept-vs-accept): plain
             // flow; CONNECT is already out, so only our INFO remains.
             let mut initial = line1.into_bytes();
             initial.extend_from_slice(&lo0);
             let handshake = format!("INFO {}\r\n", route_info_json(&server, Some(cfg_mode)));
-            return steady_route(&server, route_id, true, rd, wr, initial, handshake).await;
+            return steady_route(
+                Arc::clone(&server),
+                route_id,
+                true,
+                rd,
+                wr,
+                initial,
+                handshake,
+            )
+            .await;
         }
         // Not configured: speak immediately (CONNECT then INFO, Go order).
         let handshake = format!(
@@ -400,7 +449,16 @@ where
             route_connect_json(&server),
             route_info_json(&server, None)
         );
-        return steady_route(&server, route_id, true, rd, wr, Vec::new(), handshake).await;
+        return steady_route(
+            Arc::clone(&server),
+            route_id,
+            true,
+            rd,
+            wr,
+            Vec::new(),
+            handshake,
+        )
+        .await;
     }
 
     // Acceptor: INFO#1 goes out first, always plaintext. The compression
@@ -473,13 +531,31 @@ where
                     .map_err(|e| format!("cannot flush compressed route INFO: {}", e))?;
                 let cr = S2Reader::with_leftover(rd, leftover);
                 tracing::info!(mode = %resolved, "route compression enabled (accept)");
-                return steady_route(&server, route_id, false, cr, cw, prefix, String::new()).await;
+                return steady_route(
+                    Arc::clone(&server),
+                    route_id,
+                    false,
+                    cr,
+                    cw,
+                    prefix,
+                    String::new(),
+                )
+                .await;
             }
         }
     }
     // Plain acceptor: the consumed lines go back through the parser.
     prefix.extend_from_slice(&leftover);
-    steady_route(&server, route_id, false, rd, wr, prefix, String::new()).await
+    steady_route(
+        Arc::clone(&server),
+        route_id,
+        false,
+        rd,
+        wr,
+        prefix,
+        String::new(),
+    )
+    .await
 }
 
 /// Read one line (with timeout) and return the reader, the line, and any
@@ -519,7 +595,7 @@ fn info_compression(line: &str) -> Option<String> {
 /// `handshake` is queued to the writer on start (empty = nothing to send).
 #[allow(clippy::too_many_arguments)]
 async fn steady_route<R, W>(
-    server: &Server,
+    server: Arc<Server>,
     route_id: u64,
     did_solicit: bool,
     rd: R,
@@ -573,15 +649,34 @@ where
             for cmd in cmds {
                 match cmd {
                     RouteCommand::Info(json) => {
+                        let v: serde_json::Value = match serde_json::from_str(&json) {
+                            Ok(v) => v,
+                            Err(_) => continue,
+                        };
+                        // Gossip about a gateway (Go: route INFOs with a
+                        // non-empty `gateway` field dispatch to
+                        // processGatewayInfoFromRoute → cmd 1 →
+                        // processImplicitGateway): ensure we have our own
+                        // outbound connection to that gateway.
+                        if v.get("gateway_cmd").and_then(|c| c.as_u64())
+                            == Some(crate::gateway::CMD_GOSSIP)
+                        {
+                            if let Some(name) = v.get("gateway").and_then(|g| g.as_str()) {
+                                crate::gateway::process_implicit_gateway(
+                                    &server,
+                                    name,
+                                    &crate::gateway::info_urls(&v),
+                                );
+                            }
+                            continue;
+                        }
                         if route.is_some() || pending_info.is_some() {
                             continue; // later INFO updates: ignored in v0.1
                         }
-                        let v: serde_json::Value = serde_json::from_str(&json)
-                            .map_err(|_| "bad route INFO json".to_string())?;
                         pending_info = Some(v);
                         if got_connect {
                             route = Some(register_route(
-                                server,
+                                &server,
                                 route_id,
                                 &pending_info,
                                 &tx,
@@ -606,7 +701,7 @@ where
                         if let Some(info) = &pending_info {
                             if route.is_none() {
                                 route = Some(register_route(
-                                    server,
+                                    &server,
                                     route_id,
                                     &Some(info.clone()),
                                     &tx,
@@ -623,7 +718,23 @@ where
                         weight,
                     } => {
                         let r = route.as_ref().ok_or("RS+ before route handshake")?;
-                        r.apply_rs_plus(account, subject, queue, weight);
+                        let delta = r.apply_rs_plus(
+                            account.clone(),
+                            subject.clone(),
+                            queue.clone(),
+                            weight,
+                        );
+                        if delta != 0 {
+                            // Go: route-received subs are re-advertised to
+                            // gateways (the remote cluster's single outbound
+                            // conn must see the whole cluster's interest).
+                            server.update_route_gw_interest(
+                                &account,
+                                &subject,
+                                queue.as_deref(),
+                                delta,
+                            );
+                        }
                     }
                     RouteCommand::RsMinus {
                         account,
@@ -631,7 +742,15 @@ where
                         queue,
                     } => {
                         let r = route.as_ref().ok_or("RS- before route handshake")?;
-                        r.apply_rs_minus(&account, &subject, queue.as_deref());
+                        let removed = r.apply_rs_minus(&account, &subject, queue.as_deref());
+                        if removed > 0 {
+                            server.update_route_gw_interest(
+                                &account,
+                                &subject,
+                                queue.as_deref(),
+                                -(removed as i64),
+                            );
+                        }
                     }
                     RouteCommand::APlus { .. } | RouteCommand::AMinus { .. } => {
                         // Unreachable: the route parser rejects A± unless
@@ -747,6 +866,17 @@ fn register_route(
         .register_route(Arc::clone(&r))
         .map_err(|e| format!("duplicate route: {}", e))?;
     resync_interest(server, &r);
+    // Go: sendGatewayConfigsToRoute — a freshly joined cluster peer must
+    // learn every gateway we have an actual outbound connection to, so it
+    // can dial them itself (the super-cluster mesh spans the whole local
+    // cluster).
+    for (name, urls) in server.gw_urls_snapshot() {
+        if server.has_outbound_gateway(&name) {
+            r.send(Bytes::from(crate::gateway::gossip_info_frame(
+                server, &name, &urls, true,
+            )));
+        }
+    }
     // Full JetStream metadata sync, sent directly on the fresh route (not
     // interest-matched: the peer's CTL advertisement may not have arrived
     // yet). Both ends do this on registration; application is idempotent.

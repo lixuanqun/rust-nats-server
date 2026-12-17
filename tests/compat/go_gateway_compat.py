@@ -1,10 +1,16 @@
 """Gateway (super-cluster) compatibility test: real Go nats-server <-> rust-nats-server.
 
-Two scenarios are run:
+Six scenarios are run:
   A: rust dials the Go gateway      (rust --gateway-remote + go gateway block)
   B: Go dials the rust gateway      (go gateways remote + rust --gateway-listen)
+  C: multi-account (ACC1/ACC2) rust dials Go — isolation + bracket protocol
+  D: rust GOSSIPS a third gateway to real Go (Go must implicitly dial it)
+  E: real Go GOSSIPS a third gateway to rust (rust must implicitly dial it)
+  F: rust floods its MIXED route cluster with a GW-prefixed gossip INFO
+     (Go's forwardNewGatewayToLocalCluster parity — go1 must dial the
+     gateway rust is connected to)
 
-Each scenario verifies: wildcard pub/sub in both directions, a queue
+Scenarios A/B verify: wildcard pub/sub in both directions, a queue
 group across the gateway (single delivery), request/reply across the
 gateway in both directions (exercises the _GR_ mapped-reply hashes —
 they must match Go's sha256/base62 derivation byte for byte), and
@@ -340,6 +346,223 @@ gateway {{
     return checks
 
 
+def wait_go_gateway_named(mon_port: int, name: str, timeout: float = 25.0) -> bool:
+    """Poll Go /gatewayz until the named outbound gateway exists (proves an
+    implicit dial from gossip, not just any connection)."""
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            url = f"http://127.0.0.1:{mon_port}/gatewayz"
+            with urllib.request.urlopen(url, timeout=2) as r:
+                v = json.load(r)
+                if name in (v.get("outbound_gateways") or {}):
+                    return True
+        except Exception:
+            pass
+        time.sleep(0.25)
+    return False
+
+
+def wait_rust_gateways_at_least(mon_port: int, n: int, timeout: float = 25.0) -> bool:
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            url = f"http://127.0.0.1:{mon_port}/varz"
+            with urllib.request.urlopen(url, timeout=2) as r:
+                if json.load(r).get("gateways", 0) >= n:
+                    return True
+        except Exception:
+            pass
+        time.sleep(0.25)
+    return False
+
+
+async def cross_pubsub(pub_port: int, sub_port: int, subject: str,
+                       payload: bytes, label: str) -> str:
+    """Subscribe on sub_port, publish from pub_port with retries (absorbs
+    the interest-propagation race), assert the message arrives."""
+    sub_nc = await nats.connect(f"nats://127.0.0.1:{sub_port}")
+    pub_nc = await nats.connect(f"nats://127.0.0.1:{pub_port}")
+    try:
+        sub = await sub_nc.subscribe(subject)
+        await sub_nc.flush()
+        got = None
+        for _ in range(12):
+            await pub_nc.publish(subject, payload)
+            await pub_nc.flush()
+            try:
+                got = await asyncio.wait_for(sub.next_msg(), timeout=0.5)
+                break
+            except (asyncio.TimeoutError, TimeoutError):
+                await asyncio.sleep(0.3)
+        assert got is not None and got.data == payload, f"{label}: no delivery"
+    finally:
+        await sub_nc.close()
+        await pub_nc.close()
+    return label
+
+
+def _popen(cmd):
+    return subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.STDOUT)
+
+
+def _go_conf(text: str) -> str:
+    f = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)
+    f.write(text)
+    f.close()
+    return f.name
+
+
+def run_scenario_d(rust_bin: str, go_bin: str, base: int):
+    """Rust is the hub: go1 dials rust, rust is configured with go2. When
+    go1's inbound registers, rust must gossip gwGO2 (cmd-1 INFO with
+    gateway/gateway_urls) to go1, and REAL Go must implicitly dial go2."""
+    go1_port, go1_gw, go1_mon = base, base + 3000, base + 5000
+    go2_port, go2_gw, go2_mon = base + 1, base + 3001, base + 5001
+    rust_port, rust_gw, rust_mon = base + 2, base + 3002, base + 5002
+    go1 = _popen([go_bin, "-c", _go_conf(f"""
+port: {go1_port}
+gateway {{
+  name: "gwGO1"
+  listen: 127.0.0.1:{go1_gw}
+  gateways [
+    {{ name: "gwRUST", urls: ["nats://127.0.0.1:{rust_gw}"] }}
+  ]
+}}
+"""), "-m", str(go1_mon)])
+    go2 = _popen([go_bin, "-c", _go_conf(f"""
+port: {go2_port}
+gateway {{
+  name: "gwGO2"
+  listen: 127.0.0.1:{go2_gw}
+}}
+"""), "-m", str(go2_mon)])
+    rust = _popen([rust_bin, "--port", str(rust_port), "-m", str(rust_mon),
+                   "--gateway-name", "gwRUST", "--gateway-listen", str(rust_gw),
+                   "--gateway-remote", f"gwGO2@127.0.0.1:{go2_gw}"])
+    checks = []
+    try:
+        for p in (go1_port, go2_port, rust_port):
+            if not wait_port(p):
+                raise RuntimeError(f"port {p} never opened")
+        if not wait_go_gateway_named(go1_mon, "gwRUST"):
+            raise RuntimeError("go1 never connected to rust")
+        if not wait_go_gateway_named(go1_mon, "gwGO2"):
+            raise RuntimeError("go1 never implicitly dialed gwGO2 (rust gossip ignored)")
+        checks.append(asyncio.run(cross_pubsub(
+            go2_port, go1_port, "d.gossip.>", b"via-rust-gossip",
+            "D: go2 -> go1 across the gossip-formed link")))
+        checks.append(asyncio.run(cross_pubsub(
+            go1_port, go2_port, "d.back.*", b"reverse",
+            "D: go1 -> go2 reverse direction")))
+    finally:
+        for p in (go1, go2, rust):
+            p.kill()
+            p.wait(timeout=10)
+    return checks
+
+
+def run_scenario_e(rust_bin: str, go_bin: str, base: int):
+    """Rust dials go1; go1 is configured with go2. REAL Go must gossip
+    gwGO2 to rust's outbound conn, and rust must implicitly dial go2."""
+    go1_port, go1_gw, go1_mon = base, base + 3000, base + 5000
+    go2_port, go2_gw, go2_mon = base + 1, base + 3001, base + 5001
+    rust_port, rust_gw, rust_mon = base + 2, base + 3002, base + 5002
+    go1 = _popen([go_bin, "-c", _go_conf(f"""
+port: {go1_port}
+gateway {{
+  name: "gwGO1"
+  listen: 127.0.0.1:{go1_gw}
+  gateways [
+    {{ name: "gwGO2", urls: ["nats://127.0.0.1:{go2_gw}"] }}
+  ]
+}}
+"""), "-m", str(go1_mon)])
+    go2 = _popen([go_bin, "-c", _go_conf(f"""
+port: {go2_port}
+gateway {{
+  name: "gwGO2"
+  listen: 127.0.0.1:{go2_gw}
+}}
+"""), "-m", str(go2_mon)])
+    rust = _popen([rust_bin, "--port", str(rust_port), "-m", str(rust_mon),
+                   "--gateway-name", "gwRUST", "--gateway-listen", str(rust_gw),
+                   "--gateway-remote", f"gwGO1@127.0.0.1:{go1_gw}"])
+    checks = []
+    try:
+        for p in (go1_port, go2_port, rust_port):
+            if not wait_port(p):
+                raise RuntimeError(f"port {p} never opened")
+        # rust: outbound gwGO1 + gwGO2 (gossip) + both dial-backs inbound.
+        if not wait_rust_gateways_at_least(rust_mon, 3):
+            raise RuntimeError("rust never dialed gwGO2 from Go's gossip")
+        checks.append(asyncio.run(cross_pubsub(
+            go2_port, rust_port, "e.gossip.*", b"via-go-gossip",
+            "E: go2 -> rust across the gossip-formed link")))
+        checks.append(asyncio.run(cross_pubsub(
+            rust_port, go2_port, "e.back.>", b"reverse",
+            "E: rust -> go2 reverse direction")))
+    finally:
+        for p in (go1, go2, rust):
+            p.kill()
+            p.wait(timeout=10)
+    return checks
+
+
+def run_scenario_f(rust_bin: str, go_bin: str, base: int):
+    """Rust1 shares a MIXED ROUTE cluster with go1 (one gateway name for
+    the whole cluster, as Go requires: gateway.name must equal
+    cluster.name) and dials the go2 gateway. Rust1 must flood the route
+    with a GW-prefixed gossip INFO (Go's forwardNewGatewayToLocalCluster
+    parity), and REAL Go (go1) must parse it on the route conn and
+    implicitly dial go2 itself."""
+    go1_port, go1_cl, go1_gw, go1_mon = base, base + 2000, base + 3000, base + 5000
+    go2_port, go2_gw, go2_mon = base + 1, base + 3001, base + 5001
+    rust_port, rust_cl, rust_gw, rust_mon = base + 2, base + 2002, base + 3002, base + 5002
+    go1 = _popen([go_bin, "-c", _go_conf(f"""
+port: {go1_port}
+cluster {{
+  name: "gwX"
+  listen: 127.0.0.1:{go1_cl}
+}}
+gateway {{
+  name: "gwX"
+  listen: 127.0.0.1:{go1_gw}
+}}
+"""), "-m", str(go1_mon)])
+    go2 = _popen([go_bin, "-c", _go_conf(f"""
+port: {go2_port}
+gateway {{
+  name: "gwGO2"
+  listen: 127.0.0.1:{go2_gw}
+}}
+"""), "-m", str(go2_mon)])
+    rust = _popen([rust_bin, "--port", str(rust_port), "-m", str(rust_mon),
+                   "--cluster-name", "gwX", "-c", str(rust_cl),
+                   "--route", f"nats://127.0.0.1:{go1_cl}",
+                   "--gateway-name", "gwX", "--gateway-listen", str(rust_gw),
+                   "--gateway-remote", f"gwGO2@127.0.0.1:{go2_gw}"])
+    checks = []
+    try:
+        for p in (go1_port, go2_port, rust_port):
+            if not wait_port(p):
+                raise RuntimeError(f"port {p} never opened")
+        if not wait_go_gateway_named(go1_mon, "gwGO2"):
+            raise RuntimeError("go1 never dialed gwGO2 from rust's route gossip flood")
+        checks.append(asyncio.run(cross_pubsub(
+            go2_port, go1_port, "f.gossip.>", b"via-route-flood",
+            "F: go2 -> go1 across the route-gossip-formed link")))
+        checks.append(asyncio.run(cross_pubsub(
+            rust_port, go2_port, "f.rust.*", b"configured-link",
+            "F: rust -> go2 on the configured link still works")))
+    finally:
+        for p in (go1, go2, rust):
+            p.kill()
+            p.wait(timeout=10)
+    return checks
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--go", default="nats-server")
@@ -358,6 +581,22 @@ def main() -> int:
         print(f"--- scenario {label}: {desc} (ports {base}+) ---", flush=True)
         try:
             checks = run_scenario(label, args.go, args.rust, base, accounts)
+        except Exception as e:  # noqa: BLE001 - report and continue
+            print(f"FAIL  scenario {label}: {e}", flush=True)
+            failed += 1
+            continue
+        for c in checks:
+            total += 1
+            print(f"ok    {c}", flush=True)
+
+    for label, desc, runner, base in (
+        ("D", "rust gossip makes go dial a third gateway", run_scenario_d, 16700),
+        ("E", "go gossip makes rust dial a third gateway", run_scenario_e, 16800),
+        ("F", "rust route flood makes go dial a gateway", run_scenario_f, 16900),
+    ):
+        print(f"--- scenario {label}: {desc} (ports {base}+) ---", flush=True)
+        try:
+            checks = runner(args.rust, args.go, base)
         except Exception as e:  # noqa: BLE001 - report and continue
             print(f"FAIL  scenario {label}: {e}", flush=True)
             failed += 1
