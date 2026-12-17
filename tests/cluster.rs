@@ -1060,7 +1060,11 @@ async fn dedicated_account_route_coexists_with_pool() {
     .await;
     let aport = a.cluster_port.unwrap();
 
-    async fn go_dialer(port: u16, info_extras: &str) -> tokio::net::tcp::OwnedWriteHalf {
+    async fn go_dialer(
+        port: u16,
+        info_extras: &str,
+        pipelined: &str,
+    ) -> tokio::net::tcp::OwnedWriteHalf {
         let st = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
         let (r, mut w) = st.into_split();
         let mut br = BufReader::new(r);
@@ -1072,14 +1076,19 @@ async fn dedicated_account_route_coexists_with_pool() {
             "acceptor must advertise its pool size: {}",
             info1
         );
-        w.write_all(b"CONNECT {\"echo\":true,\"verbose\":false,\"pedantic\":false,\"tls_required\":false,\"headers\":true,\"name\":\"FAKEGO1\",\"cluster\":\"test-cluster\",\"lnoc\":true,\"ln\":true}\r\n")
-            .await
-            .unwrap();
-        let info = format!(
+        // ONE segment: CONNECT + INFO + trailing frames, exactly how Go
+        // pipelines them (the race that broke dedicated-conn parsing:
+        // the omitted-account RS± rides the same chunk as the INFO that
+        // identifies the conn).
+        let mut batch = String::from(
+            "CONNECT {\"echo\":true,\"verbose\":false,\"pedantic\":false,\"tls_required\":false,\"headers\":true,\"name\":\"FAKEGO1\",\"cluster\":\"test-cluster\",\"lnoc\":true,\"ln\":true}\r\n",
+        );
+        batch.push_str(&format!(
             "INFO {{\"server_id\":\"FAKEGO1\",\"server_name\":\"FAKEGO1\",\"version\":\"2.16.0\",\"proto\":3,\"host\":\"127.0.0.1\",\"port\":9999,\"headers\":true,\"max_payload\":1048576,\"cluster\":\"test-cluster\",\"route_pool_size\":3{}}}\r\n",
             info_extras
-        );
-        w.write_all(info.as_bytes()).await.unwrap();
+        ));
+        batch.push_str(pipelined);
+        w.write_all(batch.as_bytes()).await.unwrap();
         w.flush().await.unwrap();
         // Leak the read half into a keep-alive task so the conn stays up.
         tokio::spawn(async move {
@@ -1094,18 +1103,39 @@ async fn dedicated_account_route_coexists_with_pool() {
         w
     }
 
-    let _c0 = go_dialer(aport, "").await;
-    let _csys = go_dialer(aport, ",\"route_account\":\"$SYS\"").await;
-    let _c1 = go_dialer(aport, ",\"route_pool_idx\":1").await;
+    let _c0 = go_dialer(aport, "", "").await;
+    // The $SYS dedicated conn pipelines an omitted-account RS+ in the
+    // SAME segment as its INFO (capture-verified Go behavior).
+    let _csys = go_dialer(
+        aport,
+        ",\"route_account\":\"$SYS\"",
+        "RS+ $SYS.PIPE.TEST\r\nRS+ $SYS.REQ.ACCOUNT.*.CONNS\r\n",
+    )
+    .await;
+    let _c1 = go_dialer(aport, ",\"route_pool_idx\":1", "").await;
     wait_routes_n(&a.server, 3).await;
     tokio::time::sleep(Duration::from_millis(400)).await;
     let snap = a.server.route_debug_snapshot();
     assert_eq!(snap.len(), 3, "dedicated + idx0 + idx1: {:?}", snap);
+    // The pipelined omitted-account RS± parsed with the conn's account
+    // injected — the dedicated conn holds them and stayed registered.
+    let ded = snap
+        .iter()
+        .find(|(_, _, _, d, _)| d.as_deref() == Some("$SYS"))
+        .unwrap_or_else(|| panic!("dedicated $SYS conn missing: {:?}", snap));
     assert!(
-        snap.iter()
-            .any(|(_, _, _, d, _)| d.as_deref() == Some("$SYS")),
-        "dedicated $SYS conn missing: {:?}",
-        snap
+        ded.4
+            .iter()
+            .any(|(acc, s)| acc == "$SYS" && s == "$SYS.PIPE.TEST"),
+        "pipelined RS+ lost on the dedicated conn: {:?}",
+        ded
+    );
+    assert!(
+        ded.4
+            .iter()
+            .any(|(acc, s)| acc == "$SYS" && s == "$SYS.REQ.ACCOUNT.*.CONNS"),
+        "pipelined wildcard RS+ lost: {:?}",
+        ded
     );
     let mut idxs: Vec<u16> = snap
         .iter()
