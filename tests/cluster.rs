@@ -1413,3 +1413,185 @@ async fn pinned_account_asymmetric_still_routes() {
         .await
         .is_none());
 }
+
+// ---------------------------------------------------------------------------
+// B19: implicit route discovery (route INFO gossip)
+// ---------------------------------------------------------------------------
+
+/// Three-node chain with only two configured links (A→B, C→B; the hub B
+/// has NO routes configured). When each spoke's route registers on B, B
+/// floods its INFO to the other spoke (Go's
+/// forwardNewRouteInfoToKnownServers): A learns C and dials it implicitly
+/// (Go's processImplicitRoute), completing the full mesh. Data then flows
+/// A↔C over the DIRECT implicit route, and the loop-safety rules hold
+/// (the gossip-dialed conn is not re-forwarded without override mode).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn implicit_route_discovery_forms_mesh() {
+    // B: the hub, dials nobody.
+    let b = spawn_node(CLUSTER, true, vec![]).await;
+    // A and C: each configured with B only.
+    let a = spawn_node(
+        CLUSTER,
+        true,
+        vec![format!("nats://127.0.0.1:{}", b.cluster_port.unwrap())],
+    )
+    .await;
+    let c = spawn_node(
+        CLUSTER,
+        true,
+        vec![format!("nats://127.0.0.1:{}", b.cluster_port.unwrap())],
+    )
+    .await;
+    wait_routes_n(&a.server, 1).await;
+    wait_routes_n(&c.server, 1).await;
+
+    // B floods C's INFO to A (and A's to C is a no-op ordering-wise; the
+    // mesh completes when A's implicit dial lands on C's acceptor).
+    wait_routes_n(&a.server, 2).await;
+    wait_routes_n(&c.server, 2).await;
+    // Settle, then assert the exact mesh: everyone knows both others and
+    // A's second remote really is C (not a duplicate of B).
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let a_ids: std::collections::HashSet<String> = a
+        .server
+        .route_debug_snapshot()
+        .into_iter()
+        .map(|(id, _, _, _, _)| id)
+        .collect();
+    let c_ids: std::collections::HashSet<String> = c
+        .server
+        .route_debug_snapshot()
+        .into_iter()
+        .map(|(id, _, _, _, _)| id)
+        .collect();
+    assert_eq!(a_ids.len(), 2, "A must know B and C: {:?}", a_ids);
+    assert_eq!(c_ids.len(), 2, "C must know B and A: {:?}", c_ids);
+    assert!(
+        a_ids.contains(&c.server.server_id) && a_ids.contains(&b.server.server_id),
+        "A must know B and C directly: {:?}",
+        a_ids
+    );
+    assert!(
+        c_ids.contains(&a.server.server_id) && c_ids.contains(&b.server.server_id),
+        "C must know B and A directly: {:?}",
+        c_ids
+    );
+    assert_eq!(b.server.num_routes(), 2, "B keeps exactly 2 conns");
+
+    // Interest + data across the implicit A↔C route: sub on C, pub on A.
+    let mut sub_c = Raw::connect(c.client_port).await;
+    sub_c.send("SUB impl.test 1\r\n").await;
+    sub_c.flush().await;
+    // Wait until A's implicit conn to C carries the interest.
+    let c_remote = c.server.server_id.clone();
+    wait_route_pred(&a.server, "C interest on implicit route", |snap| {
+        snap.iter().any(|(id, _, _, _, ads)| {
+            *id == c_remote && ads.iter().any(|(acc, s)| acc == "$G" && s == "impl.test")
+        })
+    })
+    .await;
+    let mut pub_a = Raw::connect(a.client_port).await;
+    pub_a.send_pub("impl.test", b"direct-a2c").await;
+    let m = sub_c.next_msg().await;
+    assert_eq!(m.subject, "impl.test");
+    assert_eq!(m.payload, b"direct-a2c");
+    // And the other way (C pubs, A subs) — proves bidirectional use of
+    // the implicit route, not just interest propagation. Interest for
+    // A's sub must arrive on C's DIRECT conn to A (routes never
+    // re-propagate route-received interest to other routes).
+    let a_remote = a.server.server_id.clone();
+    let mut sub_a = Raw::connect(a.client_port).await;
+    sub_a.send("SUB impl.back 2\r\n").await;
+    sub_a.flush().await;
+    wait_route_pred(&c.server, "A interest on implicit route", |snap| {
+        snap.iter().any(|(id, _, _, _, ads)| {
+            *id == a_remote && ads.iter().any(|(acc, s)| acc == "$G" && s == "impl.back")
+        })
+    })
+    .await;
+    sub_c.send("PUB impl.back 5\r\nhello\r\n").await;
+    sub_c.flush().await;
+    let m = sub_a.next_msg().await;
+    assert_eq!(m.payload, b"hello");
+}
+
+/// Loop safety: a node that dialed implicitly from a NON-override gossip
+/// INFO must not re-flood it (Go's fromGossip bail). Chain A→B→C→D where
+/// D's INFO reaches A via B... in a 4-node chain the mesh must converge
+/// without an INFO storm: after settling, every node holds exactly 3
+/// conns (full mesh, single conn per remote at pool size 1) — duplicate
+/// floods would show up as extra churn but dedup keeps one conn per
+/// remote, so the strong check is convergence + exact counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn implicit_discovery_four_node_chain_converges() {
+    let d = spawn_node(CLUSTER, true, vec![]).await;
+    let c = spawn_node(
+        CLUSTER,
+        true,
+        vec![format!("nats://127.0.0.1:{}", d.cluster_port.unwrap())],
+    )
+    .await;
+    let b = spawn_node(
+        CLUSTER,
+        true,
+        vec![format!("nats://127.0.0.1:{}", c.cluster_port.unwrap())],
+    )
+    .await;
+    let a = spawn_node(
+        CLUSTER,
+        true,
+        vec![format!("nats://127.0.0.1:{}", b.cluster_port.unwrap())],
+    )
+    .await;
+    // Full mesh: 3 conns per node. Discovery is transitive: B floods C's
+    // INFO to A with OVERRIDE (B's dial of C is configured) → A dials C
+    // AND re-forwards (override propagates) → A's flood of D... D's INFO
+    // reaches A via B only if B re-forwarded C's flood of D (B dialed C
+    // configured → C floods D's INFO to B with override → B re-forwards
+    // to A with... B's conn to A: A dialed B → accepted on B → not
+    // configured → mode disabled → A dials D but does not re-forward.
+    // Either way the mesh completes: 4 nodes × 3 conns.
+    for (_, s) in [
+        ("A", &a.server),
+        ("B", &b.server),
+        ("C", &c.server),
+        ("D", &d.server),
+    ] {
+        wait_route_pred(s, "mesh converged (3 distinct remotes)", |snap| {
+            snap.iter()
+                .map(|(id, _, _, _, _)| id)
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                == 3
+        })
+        .await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    for (name, s) in [
+        ("A", &a.server),
+        ("B", &b.server),
+        ("C", &c.server),
+        ("D", &d.server),
+    ] {
+        assert_eq!(s.num_routes(), 3, "{} mesh conn count", name);
+        let ids: std::collections::HashSet<String> = s
+            .route_debug_snapshot()
+            .into_iter()
+            .map(|(id, _, _, _, _)| id)
+            .collect();
+        assert_eq!(ids.len(), 3, "{} knows all 3 others: {:?}", name, ids);
+    }
+    // Data across the longest implicit hop (A↔D).
+    let mut sub_d = Raw::connect(d.client_port).await;
+    sub_d.send("SUB mesh.ad 1\r\n").await;
+    sub_d.flush().await;
+    wait_route_pred(&a.server, "D interest reached A", |snap| {
+        snap.iter()
+            .any(|(_, _, _, _, ads)| ads.iter().any(|(acc, s)| acc == "$G" && s == "mesh.ad"))
+    })
+    .await;
+    let mut pub_a = Raw::connect(a.client_port).await;
+    pub_a.send_pub("mesh.ad", b"a-to-d").await;
+    let m = sub_d.next_msg().await;
+    assert_eq!(m.payload, b"a-to-d");
+}

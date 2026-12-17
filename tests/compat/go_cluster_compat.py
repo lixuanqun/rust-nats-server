@@ -1,6 +1,6 @@
 """Mixed-cluster compatibility test: real Go nats-server <-> rust-nats-server.
 
-Ten scenarios are run (A-H, M, N):
+Eleven scenarios are run (A-H, M-O):
   A: rust-nats-server dials the Go server   (rust --route)
   B: Go server dials rust-nats-server       (go routes + rust --cluster-port)
   C: like A, with cluster TLS on both sides (requires openssl)
@@ -23,6 +23,11 @@ Ten scenarios are run (A-H, M, N):
      each other) — Go dials dedicated conns for ACC1 AND its auto-pinned
      $SYS; mutual ACC1 dials dedup to one conn; rust leniently accepts
      Go's $SYS dedicated conn (5 conns per side)
+  O: IMPLICIT ROUTE DISCOVERY (B19) — Go A configured toward rust B and
+     Go C configured toward A; A floods C's INFO to B (gossip_mode
+     override, Go's forwardNewRouteInfoToKnownServers) and rust B must
+     dial C implicitly (processImplicitRoute parity), completing the
+     A-B-C mesh; full data checks then run over the B<->C implicit link
 
 Each scenario verifies: wildcard pub/sub in both directions, a cross-route
 queue group (members on each side), request/reply across the route, and
@@ -580,6 +585,86 @@ cluster {{
         os.unlink(conf.name)
 
 
+def run_implicit_scenario(label: str, go_bin: str, rust_bin: str, base: int):
+    """B19: implicit route discovery. Chain: Go A configured -> rust B,
+    Go C configured -> A; rust B configured -> A only. When A-C forms,
+    Go A floods C's INFO to B with gossip_mode=override (Go's
+    forwardNewRouteInfoToKnownServers) and rust B must dial Go C
+    implicitly (processImplicitRoute parity); symmetrically Go C learns B
+    from A's flood and dials it too (mutual implicit dials dedup). Each
+    link pools to Go's default 3, so every node ends with >=6 conns
+    (plus Go's auto-$SYS dedicated conns for CONFIGURED remotes)."""
+    go_a_port, go_a_cluster, go_a_mon = base, base + 2000, base + 6000
+    rust_port, rust_cluster, rust_mon = base + 1, base + 2001, base + 4001
+    go_c_port, go_c_cluster, go_c_mon = base + 2, base + 2002, base + 6002
+
+    conf_a = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)
+    conf_a.write(
+        f"""
+port: {go_a_port}
+cluster {{
+  name: "{CLUSTER_NAME}"
+  listen: 127.0.0.1:{go_a_cluster}
+  routes: ["nats://127.0.0.1:{rust_cluster}"]
+}}
+"""
+    )
+    conf_a.close()
+    conf_c = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)
+    conf_c.write(
+        f"""
+port: {go_c_port}
+cluster {{
+  name: "{CLUSTER_NAME}"
+  listen: 127.0.0.1:{go_c_cluster}
+  routes: ["nats://127.0.0.1:{go_a_cluster}"]
+}}
+"""
+    )
+    conf_c.close()
+
+    go_a = subprocess.Popen([go_bin, "-c", conf_a.name, "-m", str(go_a_mon)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    go_c = subprocess.Popen([go_bin, "-c", conf_c.name, "-m", str(go_c_mon)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    rust_cmd = [rust_bin, "--port", str(rust_port),
+                "--cluster-name", CLUSTER_NAME, "-m", str(rust_mon),
+                "--cluster-port", str(rust_cluster),
+                "--route", f"nats://127.0.0.1:{go_a_cluster}"]
+    rust = subprocess.Popen(rust_cmd,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    try:
+        assert wait_port(go_a_port), "go nats-server A did not start"
+        assert wait_port(go_c_port), "go nats-server C did not start"
+        assert wait_port(rust_port), "rust-nats-server B did not start"
+        # Full mesh: 3 pool conns on each of the two links per node.
+        assert wait_routes_at_least(rust_mon, 6), (
+            "rust B never completed the implicit mesh "
+            "(expected >=6 conns: 3 to A + 3 to C)")
+        assert wait_go_routes_at_least(go_a_mon, 6), (
+            "go A never reached 6 routes")
+        assert wait_go_routes_at_least(go_c_mon, 6), (
+            "go C never reached 6 routes (its implicit dial of B)")
+        time.sleep(SETTLE)
+        # Full data checks over the implicit B<->C link...
+        checks = asyncio.run(
+            scenario_tests(go_c_port, rust_port, label + ":B-C-implicit"))
+        # ...and over the configured A<->B link (regression).
+        checks += asyncio.run(scenario_tests(go_a_port, rust_port,
+                                             label + ":A-B-configured"))
+        checks.append(f"{label}: implicit mesh formed (all nodes >=6 conns)")
+        return checks
+    finally:
+        go_a.terminate()
+        go_c.terminate()
+        rust.terminate()
+        go_a.wait(timeout=10)
+        go_c.wait(timeout=10)
+        rust.wait(timeout=10)
+        os.unlink(conf_a.name)
+        os.unlink(conf_c.name)
+
+
 def main() -> int:
     here = os.path.dirname(os.path.abspath(__file__))
     default_rust = os.path.join(
@@ -649,6 +734,16 @@ def main() -> int:
         try:
             all_ok += run_pinned_scenario(label, args.go, args.rust, base,
                                           go_dials, exp_rust, exp_go)
+        except Exception as e:  # noqa: BLE001 - report and continue
+            failures += 1
+            print(f"FAIL  {label}: {type(e).__name__}: {e}", flush=True)
+
+    # B19: implicit route discovery in a 3-node chain (rust B must dial
+    # Go C from A's flooded INFO; the full mesh must carry real data).
+    for label, base in (("O(implicit-discovery-chain)", 26330),):
+        print(f"--- Scenario {label} ---", flush=True)
+        try:
+            all_ok += run_implicit_scenario(label, args.go, args.rust, base)
         except Exception as e:  # noqa: BLE001 - report and continue
             failures += 1
             print(f"FAIL  {label}: {type(e).__name__}: {e}", flush=True)

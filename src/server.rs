@@ -816,6 +816,145 @@ impl Server {
         }
     }
 
+    /// Any route conn (pool, no-pool, dedicated) toward `remote_id`?
+    /// Go's processImplicitRoute skip check: `_, exists := s.routes[id]`.
+    pub(crate) fn route_remote_known(&self, remote_id: &str) -> bool {
+        self.routes
+            .read()
+            .unwrap()
+            .values()
+            .any(|r| r.remote_server_id == remote_id)
+    }
+
+    /// Go's hasThisRouteConfigured: the flooded INFO describes a remote
+    /// whose host:port (info.host, or the `ip` URL's hostname, both
+    /// paired with info.port) matches one of OUR configured route URLs.
+    pub(crate) fn has_this_route_configured(&self, v: &serde_json::Value) -> bool {
+        if self.opts.routes.is_empty() {
+            return false;
+        }
+        let port = v.get("port").and_then(|p| p.as_i64()).unwrap_or(0);
+        let host = v.get("host").and_then(|h| h.as_str()).unwrap_or("");
+        let one = format!("{}:{}", host, port).to_lowercase();
+        let two = v
+            .get("ip")
+            .and_then(|i| i.as_str())
+            .and_then(crate::route::normalize_url)
+            .map(|a| {
+                let h = a.rsplit_once(':').map(|(h, _)| h).unwrap_or(&a);
+                format!("{}:{}", h, port).to_lowercase()
+            })
+            .filter(|t| *t != one);
+        self.opts.routes.iter().any(|r| {
+            crate::route::normalize_url(r).is_some_and(|a| {
+                let al = a.to_lowercase();
+                al == one || two.as_deref() == Some(al.as_str())
+            })
+        })
+    }
+
+    /// Go's forwardNewRouteInfoToKnownServers: after a new route
+    /// registers, flood ITS INFO to every other remote so they dial it
+    /// implicitly. Loop safety is Go's: a conn we dialed FROM gossip is
+    /// not re-forwarded unless its triggering INFO carried
+    /// gossip_mode=override(2); the per-receiver mode follows Go's
+    /// getJSON rules (new solicited configured route → override for
+    /// everyone; ACCEPTED conn → override toward remotes we dial by
+    /// config, disabled(1) for the rest; otherwise default(0), omitted).
+    /// `ip` is filled from the conn's TCP peer address when the peer did
+    /// not advertise one (Go builds it identically in processRouteInfo).
+    pub(crate) fn forward_new_route_info(&self, new: &Route, info: &serde_json::Value) {
+        const GOSSIP_DISABLED: u8 = 1;
+        const GOSSIP_OVERRIDE: u8 = 2;
+        if new.meta.did_solicit && new.meta.implicit && new.meta.gossip_mode != GOSSIP_OVERRIDE {
+            return;
+        }
+        let mut fwd = info.clone();
+        if let Some(obj) = fwd.as_object_mut() {
+            obj.remove("nonce"); // Go clears it before forwarding
+        }
+        if fwd
+            .get("ip")
+            .and_then(|i| i.as_str())
+            .is_none_or(|s| s.is_empty())
+        {
+            let port = fwd.get("port").and_then(|p| p.as_i64()).unwrap_or(0);
+            fwd["ip"] = serde_json::json!(format!("nats-route://{}:{}/", new.meta.peer_ip, port));
+        }
+        let pinned = fwd
+            .get("route_account")
+            .and_then(|a| a.as_str())
+            .filter(|s| !s.is_empty());
+        let new_explicit = new.meta.did_solicit && new.meta.is_configured;
+        let routes = self.routes.read().unwrap();
+        // One conn per remote (Go's forEachRemote); pinned INFOs prefer
+        // the account's dedicated conn and never go to no-pool remotes
+        // (they cannot hold dedicated conns), matching Go's two-branch
+        // flood (accRoutes first, pool fallback for the rest).
+        let mut best: HashMap<&str, (u8, &Arc<Route>)> = HashMap::new();
+        for r in routes.values() {
+            if r.remote_server_id == new.remote_server_id {
+                continue;
+            }
+            let prio: u8 = match pinned {
+                Some(acc) => {
+                    if r.no_pool
+                        || (r.dedicated_account.is_some()
+                            && r.dedicated_account.as_deref() != Some(acc))
+                    {
+                        0
+                    } else if r.dedicated_account.is_some() {
+                        3
+                    } else if r.pool_idx == 0 {
+                        2
+                    } else {
+                        1
+                    }
+                }
+                None => {
+                    if r.dedicated_account.is_some() {
+                        0 // Go's forEachRemote spans pool conns only
+                    } else if r.no_pool {
+                        3
+                    } else if r.pool_idx == 0 {
+                        2
+                    } else {
+                        1
+                    }
+                }
+            };
+            if prio == 0 {
+                continue;
+            }
+            match best.get(r.remote_server_id.as_str()) {
+                Some((p, _)) if *p >= prio => {}
+                _ => {
+                    best.insert(r.remote_server_id.as_str(), (prio, r));
+                }
+            }
+        }
+        for (_, r) in best.into_values() {
+            let mode = if (!new.meta.did_solicit && r.meta.is_configured)
+                || (new.meta.did_solicit && new_explicit)
+            {
+                GOSSIP_OVERRIDE
+            } else if !new.meta.did_solicit {
+                GOSSIP_DISABLED
+            } else {
+                0
+            };
+            if mode == 0 {
+                // omitempty: the default mode travels absent
+                if let Some(obj) = fwd.as_object_mut() {
+                    obj.remove("gossip_mode");
+                }
+            } else {
+                fwd["gossip_mode"] = serde_json::json!(mode);
+            }
+            r.send(Bytes::from(format!("INFO {}\r\n", fwd)));
+        }
+    }
+
     /// True while the remote's pool still has free slots (Go chains the
     /// next dial while sz != effectivePoolSize).
     pub fn route_pool_wants_more(&self, remote_id: &str) -> bool {

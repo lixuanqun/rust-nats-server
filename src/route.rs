@@ -78,6 +78,12 @@ pub struct RouteMeta {
     /// The dial address is one of the configured `--route` URLs (Go:
     /// is_configured; accepted conns are never "configured").
     pub is_configured: bool,
+    /// Dialed from a flooded route INFO (Go: routeType == Implicit).
+    pub implicit: bool,
+    /// The `gossip_mode` of the INFO that triggered this implicit dial
+    /// (Go: c.route.gossipMode; decides re-forwarding: only override
+    /// propagates further). 0 on non-implicit conns.
+    pub gossip_mode: u8,
     /// Peer's `server_name` from its INFO.
     pub remote_name: String,
     /// Negotiated compression mode, "off" when plain (Go reports the
@@ -391,13 +397,16 @@ pub async fn start(server: Arc<Server>) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Strip a nats://-style scheme from a route URL.
+/// Strip a nats://-style scheme from a route URL. Also handles Go's
+/// flooded-INFO `ip` field format (`nats-route://host:port/`).
 pub fn normalize_url(url: &str) -> Option<String> {
     let u = url.trim();
     let u = u
-        .strip_prefix("nats://")
+        .strip_prefix("nats-route://")
+        .or_else(|| u.strip_prefix("nats://"))
         .or_else(|| u.strip_prefix("route://"))
         .unwrap_or(u);
+    let u = u.trim_end_matches('/');
     if u.is_empty() || !u.contains(':') {
         return None;
     }
@@ -407,10 +416,12 @@ pub fn normalize_url(url: &str) -> Option<String> {
 /// Spawn a CHAINED pool dial loop (pool slot beyond the first). A plain
 /// (non-async) wrapper so the Send inference of steady_route's future
 /// does not recurse through route_dial → handle_route → steady_route
-/// (chained dials are spawned from inside the steady loop).
-fn spawn_route_dial(server: Arc<Server>, addr: String) {
+/// (chained dials are spawned from inside the steady loop). `implicit`:
+/// chained conns of an implicit route inherit its type + gossip mode (Go:
+/// startNewRoute keeps rtype/gossipMode in routeInfo).
+fn spawn_route_dial(server: Arc<Server>, addr: String, implicit: Option<u8>) {
     tokio::spawn(async move {
-        route_dial(server, addr, true, None).await;
+        route_dial(server, addr, true, None, implicit).await;
     });
 }
 
@@ -422,7 +433,7 @@ fn spawn_route_dial(server: Arc<Server>, addr: String) {
 /// with no dialer at all (observed on CI as a stuck [1,1,0] mesh). A
 /// full pool just means "probe again later".
 pub async fn dial_loop(server: Arc<Server>, addr: String) {
-    route_dial(server, addr, false, None).await;
+    route_dial(server, addr, false, None, None).await;
 }
 
 /// Dedicated per-account dial loop for a pinned account (Go's
@@ -430,14 +441,33 @@ pub async fn dial_loop(server: Arc<Server>, addr: String) {
 /// never-exit rules as dial_loop; the conn carries ONLY this account's
 /// traffic in the account-omitted wire form.
 pub async fn dial_loop_account(server: Arc<Server>, addr: String, acc: String) {
-    route_dial(server, addr, false, Some(acc)).await;
+    route_dial(server, addr, false, Some(acc), None).await;
+}
+
+/// Implicit route dial (Go: connectToRoute(rURL, Implicit, ...) after
+/// processImplicitRoute). Go RETRIES implicit routes (client.go:
+/// retryImplicit = didSolicit && routeType == Implicit), so this loop
+/// follows the same never-exit rules as a configured remote. `mode` is
+/// the gossip_mode of the triggering INFO — recorded on the conn so the
+/// registration-time re-forward decision matches Go's.
+pub fn spawn_implicit_dial(server: Arc<Server>, addr: String, acc: Option<String>, mode: u8) {
+    tokio::spawn(async move {
+        route_dial(server, addr, false, acc, Some(mode)).await;
+    });
 }
 
 /// Shared dial loop. `chained` dials (extra pool slots) exit when the
 /// remote's pool is already full — a racing chained dial or the peer's
 /// own conn holds the slot, and that conn's supervisor redials on death.
 /// `acc`: dedicated per-account conn marker (pinned-account dials).
-async fn route_dial(server: Arc<Server>, addr: String, chained: bool, acc: Option<String>) {
+/// `implicit`: Some(gossip_mode) marks a gossip-triggered dial.
+async fn route_dial(
+    server: Arc<Server>,
+    addr: String,
+    chained: bool,
+    acc: Option<String>,
+    implicit: Option<u8>,
+) {
     loop {
         match TcpStream::connect(&addr).await {
             Ok(stream) => {
@@ -465,6 +495,7 @@ async fn route_dial(server: Arc<Server>, addr: String, chained: bool, acc: Optio
                                     Some(addr.clone()),
                                     peer,
                                     acc.clone(),
+                                    implicit,
                                 )
                                 .await
                             }
@@ -479,6 +510,7 @@ async fn route_dial(server: Arc<Server>, addr: String, chained: bool, acc: Optio
                             Some(addr.clone()),
                             peer,
                             acc.clone(),
+                            implicit,
                         )
                         .await
                     }
@@ -536,10 +568,10 @@ pub async fn accept_routes(server: Arc<Server>, listener: TcpListener) -> std::i
             // Cluster TLS: handshake first, route protocol inside the tunnel.
             let result = match &srv.route_tls_acceptor {
                 Some(acc) => match acc.accept(stream).await {
-                    Ok(tls) => handle_route(srv, tls, false, None, peer, None).await,
+                    Ok(tls) => handle_route(srv, tls, false, None, peer, None, None).await,
                     Err(e) => Err(format!("route TLS handshake failed: {}", e)),
                 },
-                None => handle_route(srv, stream, false, None, peer, None).await,
+                None => handle_route(srv, stream, false, None, peer, None, None).await,
             };
             if let Err(e) = result {
                 tracing::debug!(%peer, error = %e, "route closed");
@@ -561,6 +593,7 @@ async fn handle_route<S>(
     chain_addr: Option<String>,
     peer: std::net::SocketAddr,
     acc: Option<String>,
+    implicit: Option<u8>,
 ) -> Result<bool, String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -697,6 +730,7 @@ where
                             // RS± right behind its own INFO lines.
                             initial_dedicated: acc.clone(),
                             acc_name: acc,
+                            implicit_mode: implicit,
                             peer,
                             is_configured,
                             compression: resolved.to_string(),
@@ -727,6 +761,7 @@ where
                         chain: chain_addr,
                         initial_dedicated: acc.clone(),
                         acc_name: acc,
+                        implicit_mode: implicit,
                         peer,
                         is_configured,
                         compression: "off".to_string(),
@@ -763,6 +798,7 @@ where
                     chain: chain_addr,
                     initial_dedicated: acc.clone(),
                     acc_name: acc,
+                    implicit_mode: implicit,
                     peer,
                     is_configured,
                     compression: "off".to_string(),
@@ -796,6 +832,7 @@ where
                 // pipeline its resync RS± behind its INFO#1 (Go does).
                 initial_dedicated: acc.clone(),
                 acc_name: acc,
+                implicit_mode: implicit,
                 peer,
                 is_configured,
                 compression: "off".to_string(),
@@ -938,6 +975,7 @@ where
                         chain: None,
                         initial_dedicated: initial_dedicated.or(ded3),
                         acc_name: None,
+                        implicit_mode: None,
                         peer,
                         is_configured: false,
                         compression: resolved.to_string(),
@@ -965,6 +1003,7 @@ where
             chain: None,
             initial_dedicated,
             acc_name: None,
+            implicit_mode: None,
             peer,
             is_configured: false,
             compression: "off".to_string(),
@@ -1023,6 +1062,10 @@ struct RouteCtx {
     /// conn (Go: connectToRoute's accName); None for pool/legacy dials
     /// and on the acceptor side (there the peer's INFO carries it).
     acc_name: Option<String>,
+    /// Some(gossip_mode) when this conn was dialed from a flooded route
+    /// INFO (Go: routeType Implicit + c.route.gossipMode); drives the
+    /// re-forward decision at registration.
+    implicit_mode: Option<u8>,
     /// Peer TCP address for /routez.
     peer: std::net::SocketAddr,
     /// The dial address is a configured `--route` URL (Go: is_configured).
@@ -1120,7 +1163,20 @@ where
                             continue;
                         }
                         if route.is_some() || pending_info.is_some() {
-                            continue; // later INFO updates: ignored in v0.1
+                            // B19: an INFO arriving asynchronously after
+                            // registration is a flooded route INFO about
+                            // ANOTHER remote (Go: processRouteInfo →
+                            // processImplicitRoute); one from the
+                            // registered remote itself is a URL update —
+                            // ignored like Go's non-transition path.
+                            if let (Some(r), Some(id)) =
+                                (route.as_ref(), v.get("server_id").and_then(|i| i.as_str()))
+                            {
+                                if id != r.remote_server_id {
+                                    process_implicit_route(&server, &v);
+                                }
+                            }
+                            continue;
                         }
                         pending_info = Some(v);
                         if got_connect {
@@ -1311,8 +1367,84 @@ fn arm_pool_chain(server: &Arc<Server>, r: &Route, did_solicit: bool, chain: &Op
     let eff = server.route_effective_pool(&r.remote_server_id) as usize;
     let have = server.route_count_for(&r.remote_server_id);
     if have < eff {
-        spawn_route_dial(Arc::clone(server), addr.clone());
+        // Chained conns inherit the parent's implicit type + gossip mode
+        // (Go: startNewRoute keeps rtype/gossipMode in routeInfo).
+        spawn_route_dial(
+            Arc::clone(server),
+            addr.clone(),
+            r.meta.implicit.then_some(r.meta.gossip_mode),
+        );
     }
+}
+
+/// Go's processImplicitRoute: a flooded route INFO names a remote we are
+/// not connected to — dial it (Implicit type, carrying the INFO's
+/// gossip_mode; Go RETRIES implicit routes on death, so the dial loop
+/// follows the configured never-exit rules). A dedicated (route_account)
+/// INFO dials only when WE pin the same account (Go: accRoutes
+/// membership) and pooling is not disabled; the dial address is the
+/// flooded `ip` field (Go uses info.IP, not info.URL).
+fn process_implicit_route(server: &Arc<Server>, v: &serde_json::Value) {
+    let Some(id) = v.get("server_id").and_then(|i| i.as_str()) else {
+        return;
+    };
+    if id == server.server_id {
+        return;
+    }
+    // Cluster mismatch: Go dials anyway and lets registration close the
+    // conn; the INFO already carries the cluster name, so filter here
+    // instead of spinning a futile redial loop.
+    let cluster = v.get("cluster").and_then(|c| c.as_str()).unwrap_or("");
+    if !cluster.is_empty() && cluster != server.opts.cluster_name {
+        return;
+    }
+    // Go reuses the cluster user/pass for implicit dials when the INFO
+    // says auth_required; we have no route credentials — skip instead of
+    // hot-looping auth failures (documented divergence).
+    if v.get("auth_required")
+        .and_then(|a| a.as_bool())
+        .unwrap_or(false)
+    {
+        return;
+    }
+    let acc = v
+        .get("route_account")
+        .and_then(|a| a.as_str())
+        .filter(|a| !a.is_empty())
+        .map(String::from);
+    if let Some(a) = &acc {
+        // Go: bail when pooling is disabled; accRoutes membership means
+        // the account is pinned locally ($SYS included on Go's side — we
+        // do not auto-pin $SYS, so Go's flooded $SYS INFOs are skipped
+        // here; its own dedicated conn still reaches us directly).
+        if server.opts.cluster_pool_size < 1 {
+            return;
+        }
+        if !server.opts.cluster_pinned_accounts.iter().any(|p| p == a) {
+            return;
+        }
+        if server.route_dedicated_exists(id, a) {
+            return;
+        }
+    } else if server.route_remote_known(id) {
+        return;
+    }
+    if server.has_this_route_configured(v) {
+        return;
+    }
+    let Some(ip) = v
+        .get("ip")
+        .and_then(|i| i.as_str())
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    let Some(addr) = normalize_url(ip) else {
+        return;
+    };
+    let mode = v.get("gossip_mode").and_then(|m| m.as_u64()).unwrap_or(0) as u8;
+    tracing::info!(remote = %id, %addr, "implicit route discovered via gossip");
+    spawn_implicit_dial(Arc::clone(server), addr, acc, mode);
 }
 
 /// Validate the peer INFO and register + resynchronize the route.
@@ -1390,6 +1522,8 @@ fn register_route(
     let meta = RouteMeta {
         did_solicit: ctx.did_solicit,
         is_configured: ctx.is_configured,
+        implicit: ctx.implicit_mode.is_some(),
+        gossip_mode: ctx.implicit_mode.unwrap_or(0),
         remote_name: v
             .get("server_name")
             .and_then(|n| n.as_str())
@@ -1450,6 +1584,14 @@ fn register_route(
                 r.send(frame);
             }
         }
+    }
+    // B19: flood the peer's INFO to every OTHER remote (Go's
+    // forwardNewRouteInfoToKnownServers) so they can dial it implicitly.
+    // Pool/no-pool conns flood once per remote (the doOnce conn); a
+    // dedicated conn floods on every registration (Go's accRoutes
+    // len > 1 branch carries the route_account INFO).
+    if dedicated.is_some() || pool_idx == 0 {
+        server.forward_new_route_info(&r, v);
     }
     // Periodic heartbeat; exits on teardown signal or when the writer
     // channel closes.
@@ -2772,6 +2914,8 @@ mod tests {
             RouteMeta {
                 did_solicit: false,
                 is_configured: false,
+                implicit: false,
+                gossip_mode: 0,
                 remote_name: String::new(),
                 compression: "off".into(),
                 peer_ip: "127.0.0.1".into(),

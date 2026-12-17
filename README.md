@@ -76,6 +76,7 @@ with environment — treat these as a baseline, not a verdict.
 | Route wire-compat with Go `nats-server` (mixed clusters, HMSG headers, CI-verified) | ✅ |
 | Route compression (`--cluster-compression`, Go's s2 framing + delayed-INFO handshake, asymmetric levels Go-interop both directions) | ✅ |
 | Route pooling (`--cluster-pool-size`, Go 2.10+: FNV per-account conn split, chained dials, mixed-size rolling upgrades) + pinned accounts (`--cluster-pinned-account`, dedicated `route_account` conns dialed AND accepted) | ✅ |
+| Implicit route discovery (route-INFO gossip: `ip` fill-in, `gossip_mode` override/disabled loop rules, implicit + per-account redials — full mesh from partial config, Go-interop both directions) | ✅ |
 | Gateways / Super Cluster (`--gateway-name/--gateway-listen/--gateway-remote`, multi-account, gossip mesh discovery, user/pass + pinned-cert + cert-subject + known-URLs auth, reject-unknown, Go-interop both directions) | ✅ |
 | Leaf nodes (`--leaf-listen` hub / `--leaf-remote` spoke, Go-interop both directions) | ✅ |
 | TLS for leafnodes (`--leaf-tls-cert/--leaf-tls-key/--leaf-tls-ca`, Go-interop verified) | ✅ |
@@ -511,6 +512,25 @@ side only) still routes the account instead of blackholing it. Both ends
 of a route should pin the same accounts — a Go peer rejects dedicated
 conns for accounts it has not pinned.
 
+**Implicit route discovery** (Go's route-INFO gossip): when a route
+registers, its peer's INFO is flooded to every OTHER remote (Go's
+`forwardNewRouteInfoToKnownServers`) with the `ip` field filled from the
+conn's TCP peer address + the INFO's cluster port when the peer does not
+advertise one. Receivers dial unknown, unconfigured, same-cluster
+remotes from those INFOs (Go's `processImplicitRoute`) — including
+per-account (`route_account`) INFOs when the account is locally pinned —
+and retry them on death like configured routes (Go's `retryImplicit`).
+Loop safety uses Go's exact `gossip_mode` semantics (0/1/2 =
+default/disabled/override on the wire): INFOs from configured dials
+flood with override and propagate transitively (chains become full
+meshes); conns dialed FROM gossip are not re-forwarded unless their
+triggering INFO carried override; accepted conns flood as disabled
+except toward remotes we dial by config. Implicit dials are skipped
+when the INFO says `auth_required` (we have no route credentials). So a
+3-node chain `A → B → C` with only two configured links converges to the
+full mesh, verified against the real Go server in both gossip roles
+(compat scenario O).
+
 ### Mixed clusters with the real Go nats-server
 
 The route protocol is **wire-compatible** with the official Go server —
@@ -532,10 +552,12 @@ This is verified end-to-end in CI (`go-compat` job) and locally via
 which drives both dial directions — plaintext, TLS, s2 compression
 (including asymmetric levels: Go `s2_best` ↔ Rust `s2_fast`) — both
 pooling directions (rust chaining Go's default pool of 3; Go chaining 3
-pool conns PLUS its dedicated `$SYS` route into rust), and pinned
+pool conns PLUS its dedicated `$SYS` route into rust), pinned
 accounts in both dial shapes (rust-dials and mutual-dial, incl. Go's
-auto-pinned `$SYS` dedicated conn), with the official
-`nats-py` client (10 scenarios, 82 checks — run against both Go 2.15.x
+auto-pinned `$SYS` dedicated conn), and a 3-node implicit-discovery
+chain (Go A ↔ rust B ↔ Go C with only two configured links — rust
+dials the third hop from Go's flooded route INFO), with the official
+`nats-py` client (11 scenarios, 99 checks — run against both Go 2.15.x
 and 2.16.x):
 
 ```
@@ -552,6 +574,8 @@ PASS  M(rust-dials-go+pinned-ACC1): ACC1 rust -> go  (dedicated conn, omitted fo
 PASS  M(rust-dials-go+pinned-ACC1): ACC1 queue group across dedicated conn: 4/6
 PASS  M(rust-dials-go+pinned-ACC1): ACC1 single delivery (no duplicates)
 PASS  N(both-dial+pinned-ACC1): ... (same checks, mutual dials + Go's $SYS conn)
+PASS  O(implicit-discovery-chain):B-C-implicit: ... (8 checks over the GOSSIPED link)
+PASS  O(implicit-discovery-chain): implicit mesh formed (all nodes >=6 conns)
 ```
 
 ```bash
@@ -766,12 +790,13 @@ against both Go 2.15.x and 2.16.x.
 Current v0 limits: an implicit gateway's dial loop sticks to the first
 address gossiped for it (later URLs are merged for re-gossiping only);
 cert-subject auth skips Go's LDAP-DN candidate (the gateway auth fn
-rejects it anyway); pinned-account dedicated conns are only dialed for
-CONFIGURED routes (Go additionally redials them for implicit/gossiped
-routes — we do not flood route INFOs at all yet); and unlike Go we never
-auto-pin `$SYS` (no system account) and we accept incoming dedicated
-conns for accounts we have not pinned (Go rejects those) — see the
-cluster section for why both divergences are deliberate.
+rejects it anyway); implicit ROUTE dials are skipped when the flooded
+INFO says `auth_required` (Go reuses its cluster user/pass there — this
+server has no route credentials yet); `connect_urls` in flooded route
+INFOs are not propagated to clients (no client-side cluster discovery);
+and unlike Go we never auto-pin `$SYS` (no system account) and we accept
+incoming dedicated conns for accounts we have not pinned (Go rejects
+those) — see the cluster section for why both divergences are deliberate.
 
 ## MQTT
 
