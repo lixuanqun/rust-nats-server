@@ -115,6 +115,36 @@ async def count_queue(q, budget: float = 0.3) -> int:
             return n
 
 
+async def pub_until(pub_nc, sub, subject: str, payload: bytes, headers=None,
+                    tries: int = 12):
+    """Publish with retries until the subscriber receives one delivery.
+
+    Pooled routes have an inherent interest-propagation window: RS± for
+    an account hashing to a pool conn that is not registered yet is
+    dropped and resynced when that conn registers (Go's semantics for
+    Go↔Go too), so a single publish right after a fresh subscribe is
+    legitimately racy."""
+    for _ in range(tries):
+        await pub_nc.publish(subject, payload, headers=headers)
+        await pub_nc.flush()
+        try:
+            return await asyncio.wait_for(sub.next_msg(), timeout=0.5)
+        except (asyncio.TimeoutError, TimeoutError):
+            await asyncio.sleep(0.25)
+    raise TimeoutError(f"no delivery for {subject}")
+
+
+async def request_until(nc, subject: str, payload: bytes, tries: int = 8):
+    """Request with retries (same pooled-interest window as pub_until)."""
+    for _ in range(tries):
+        try:
+            return await asyncio.wait_for(
+                nc.request(subject, payload, timeout=1.0), 2)
+        except (asyncio.TimeoutError, TimeoutError, nats.errors.TimeoutError):
+            await asyncio.sleep(0.3)
+    raise TimeoutError(f"no response for {subject}")
+
+
 async def scenario_tests(go_port: int, rust_port: int, label: str):
     ok = []
     go_nc = await nats.connect(f"nats://127.0.0.1:{go_port}")
@@ -124,9 +154,7 @@ async def scenario_tests(go_port: int, rust_port: int, label: str):
     sub = await go_nc.subscribe("go.sub.>")
     await go_nc.flush()
     time.sleep(SETTLE)
-    await rust_nc.publish("go.sub.test", b"rust-to-go")
-    await rust_nc.flush()
-    m = await asyncio.wait_for(sub.next_msg(), timeout=3)
+    m = await pub_until(rust_nc, sub, "go.sub.test", b"rust-to-go")
     assert m.data == b"rust-to-go", m.data
     ok.append(f"{label}: rust -> go  wildcard '>' pubsub")
 
@@ -134,9 +162,7 @@ async def scenario_tests(go_port: int, rust_port: int, label: str):
     sub2 = await rust_nc.subscribe("rust.sub.*")
     await rust_nc.flush()
     time.sleep(SETTLE)
-    await go_nc.publish("rust.sub.x", b"go-to-rust")
-    await go_nc.flush()
-    m = await asyncio.wait_for(sub2.next_msg(), timeout=3)
+    m = await pub_until(go_nc, sub2, "rust.sub.x", b"go-to-rust")
     assert m.data == b"go-to-rust", m.data
     ok.append(f"{label}: go   -> rust wildcard '*' pubsub")
 
@@ -171,7 +197,7 @@ async def scenario_tests(go_port: int, rust_port: int, label: str):
     await rust_nc.subscribe("svc.ping", cb=responder)
     await rust_nc.flush()
     time.sleep(SETTLE)
-    resp = await asyncio.wait_for(go_nc.request("svc.ping", b"ping", timeout=3), 5)
+    resp = await request_until(go_nc, "svc.ping", b"ping")
     assert resp.data == b"pong:ping", resp.data
     ok.append(f"{label}: request/reply across route (responder on rust)")
 
@@ -179,7 +205,7 @@ async def scenario_tests(go_port: int, rust_port: int, label: str):
     await go_nc.subscribe("svc.echo", cb=responder)
     await go_nc.flush()
     time.sleep(SETTLE)
-    resp = await asyncio.wait_for(rust_nc.request("svc.echo", b"hi", timeout=3), 5)
+    resp = await request_until(rust_nc, "svc.echo", b"hi")
     assert resp.data == b"pong:hi", resp.data
     ok.append(f"{label}: request/reply across route (responder on go)")
 
@@ -187,9 +213,8 @@ async def scenario_tests(go_port: int, rust_port: int, label: str):
     subh = await go_nc.subscribe("hdr.r2g")
     await go_nc.flush()
     time.sleep(SETTLE)
-    await rust_nc.publish("hdr.r2g", b"with-headers", headers={"X-Trace": "r2g"})
-    await rust_nc.flush()
-    m = await asyncio.wait_for(subh.next_msg(), timeout=3)
+    m = await pub_until(rust_nc, subh, "hdr.r2g", b"with-headers",
+                        headers={"X-Trace": "r2g"})
     assert m.data == b"with-headers", m.data
     assert m.headers is not None and m.headers.get("X-Trace") == "r2g", m.headers
     ok.append(f"{label}: headers rust -> go  (HMSG across route)")
@@ -198,9 +223,8 @@ async def scenario_tests(go_port: int, rust_port: int, label: str):
     subh2 = await rust_nc.subscribe("hdr.g2r")
     await rust_nc.flush()
     time.sleep(SETTLE)
-    await go_nc.publish("hdr.g2r", b"back", headers={"X-Trace": "g2r"})
-    await go_nc.flush()
-    m = await asyncio.wait_for(subh2.next_msg(), timeout=3)
+    m = await pub_until(go_nc, subh2, "hdr.g2r", b"back",
+                        headers={"X-Trace": "g2r"})
     assert m.data == b"back", m.data
     assert m.headers is not None and m.headers.get("X-Trace") == "g2r", m.headers
     ok.append(f"{label}: headers go   -> rust (HMSG across route)")

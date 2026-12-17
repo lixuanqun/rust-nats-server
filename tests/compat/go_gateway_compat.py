@@ -1,6 +1,6 @@
 """Gateway (super-cluster) compatibility test: real Go nats-server <-> rust-nats-server.
 
-Eleven scenarios are run:
+Twelve scenarios are run:
   A: rust dials the Go gateway      (rust --gateway-remote + go gateway block)
   B: Go dials the rust gateway      (go gateways remote + rust --gateway-listen)
   C: multi-account (ACC1/ACC2) rust dials Go — isolation + bracket protocol
@@ -21,6 +21,10 @@ Eleven scenarios are run:
   K: rust acceptor auths Go by CERT SUBJECT (--gw-tls-map): Go's
      CN=gwKleaf client cert must map to --gateway-user "CN=gwKleaf"
      with no user/pass in Go's CONNECT
+  L: rust acceptor auths Go by DNS SAN known-url
+     (--gw-tls-check-known-urls): Go's leaf carries SAN DNS:localhost
+     and rust has a configured remote host "localhost" — Go parity for
+     TLSCheckKnownURLs' dnsAltNameMatches
 
 Scenarios A/B verify: wildcard pub/sub in both directions, a queue
 group across the gateway (single delivery), request/reply across the
@@ -739,7 +743,7 @@ def run_tls_scenario(label: str, rust_bin: str, go_bin: str, base: int,
         return p.replace(os.sep, "/")
 
     go_remotes = ""
-    if mode in ("rust-pins", "rust-map"):
+    if mode in ("rust-pins", "rust-map", "rust-known-urls"):
         go_remotes = f"""
   gateways [
     {{ name: "gwRUST", urls: ["tls://127.0.0.1:{rust_gw}"] }}
@@ -768,6 +772,12 @@ gateway {{
         rust_cmd += ["--gateway-remote", f"gwGO@127.0.0.1:{go_gw}"]
     elif mode == "rust-pins":
         rust_cmd += ["--gw-tls-pinned-cert", spki_pin(goc)]
+    elif mode == "rust-known-urls":
+        # The Go leaf cert carries SAN DNS:localhost; the configured
+        # remote's host "localhost" makes it a known URL (Go's
+        # TLSCheckKnownURLs parity — no user/pass anywhere).
+        rust_cmd += ["--gw-tls-check-known-urls",
+                     "--gateway-remote", f"gwGO@localhost:{go_gw}"]
     else:  # rust-map
         rust_cmd += ["--gw-tls-map", "--gateway-user", f"CN={mapcn}"]
     rust = _popen(rust_cmd)
@@ -846,6 +856,8 @@ def main() -> int:
             ("J", "rust acceptor pins go's cert pubkey", "rust-pins", 17300),
             ("K", "rust acceptor auths go by cert subject (tls map)",
              "rust-map", 17400),
+            ("L", "rust acceptor auths go by DNS SAN known-url",
+             "rust-known-urls", 17500),
         ):
             print(f"--- scenario {label}: {desc} (ports {base}+) ---",
                   flush=True)

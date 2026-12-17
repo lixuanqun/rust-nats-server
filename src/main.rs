@@ -81,6 +81,9 @@ OPTIONS:
                                 hex sha256 of DER SubjectPublicKeyInfo
         --gw-tls-map            Gateway auth from peer cert subject
                                 (username = RDN string, needs --gateway-user)
+        --gw-tls-check-known-urls
+                                Authorize peers whose cert DNS SAN matches
+                                a configured gateway remote host
         --tls-cert <FILE>       PEM certificate chain (enables client TLS)
         --tls-key <FILE>        PEM private key (with --tls-cert)
     -J, --jetstream             Enable JetStream (persistent streams)
@@ -411,6 +414,9 @@ fn parse_args() -> Result<Options> {
             }
             "--gw-tls-map" => {
                 o.gw_tls_map = true;
+            }
+            "--gw-tls-check-known-urls" => {
+                o.gw_tls_check_known_urls = true;
             }
             "--max-payload" => {
                 let v = args.next().context("--max-payload requires a value")?;

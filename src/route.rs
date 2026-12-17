@@ -1209,13 +1209,17 @@ where
 }
 
 /// Pool chaining (Go: addRoute's `if pool && didSolicit && sz !=
-/// effectivePoolSize` → startNewRoute + PING, dial on PONG). Go gates each
-/// next dial on the PONG to prove authentication succeeded; we have no
-/// route auth, so all missing slots are dialed IN PARALLEL right after
-/// the first registration — identical wire outcome (each dialer claims a
-/// free idx from the peer's INFO#1 onward), much faster convergence.
-/// Racing free-slot claims resolve through duplicate rejection: the loser
-/// redials, sees the pool full (or a new free slot), and settles.
+/// effectivePoolSize` → startNewRoute + PING, dial on PONG). Go gates
+/// each next dial on the PONG to prove authentication succeeded; we
+/// have no route auth, so the next dial starts right after
+/// registration — but strictly ONE at a time: spawning all missing
+/// slots at once made the parallel dialers race for the SAME free idx
+/// (they all read the peer's INFO#1 before any registration landed),
+/// the losers got duplicate-rejected BY THE PEER (locally just an EOF)
+/// and fell into the seconds-long jitter retry — delaying pool
+/// completion past the data-check windows (observed as CI/compat
+/// flakes). Sequential arming claims slots in order; each registration
+/// arms exactly one more dial.
 fn arm_pool_chain(server: &Arc<Server>, r: &Route, did_solicit: bool, chain: &Option<String>) {
     if !did_solicit || r.no_pool || r.dedicated_account.is_some() {
         return;
@@ -1223,7 +1227,7 @@ fn arm_pool_chain(server: &Arc<Server>, r: &Route, did_solicit: bool, chain: &Op
     let Some(addr) = chain else { return };
     let eff = server.route_effective_pool(&r.remote_server_id) as usize;
     let have = server.route_count_for(&r.remote_server_id);
-    for _ in have..eff {
+    if have < eff {
         spawn_route_dial(Arc::clone(server), addr.clone());
     }
 }

@@ -1,0 +1,6 @@
+gwuser@example.com	false
+san.example.com	true
+*.wild.example	true
+nats://gw.example	false
+CN=san-leaf,O=Synadia,DC=com,DC=example	false
+CN=san-leaf,O=Synadia	false

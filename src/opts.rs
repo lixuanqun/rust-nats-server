@@ -176,6 +176,12 @@ pub struct Options {
     /// subject RDN string ("CN=...,O=...") IS the username and must equal
     /// `gateway_user`; CONNECT user/pass are not consulted.
     pub gw_tls_map: bool,
+    /// Authorize gateway peers whose cert carries a DNS SAN matching one
+    /// of the configured gateway remote hosts (Go's
+    /// `tls_check_known_urls`; RFC 6125 label matching, leftmost-only
+    /// single-label wildcard). Combines with `gw_tls_map` exactly like
+    /// Go: either flag routes auth through the cert-subject candidates.
+    pub gw_tls_check_known_urls: bool,
     /// Port accepting MQTT 3.1.1 clients (adapter bridging MQTT into the
     /// NATS fabric; see the `mqtt` module). Disabled when `None`.
     pub mqtt_listen: Option<u16>,
@@ -228,6 +234,7 @@ impl Default for Options {
             gw_tls_ca: None,
             gw_tls_pinned_certs: Vec::new(),
             gw_tls_map: false,
+            gw_tls_check_known_urls: false,
             mqtt_listen: None,
         }
     }

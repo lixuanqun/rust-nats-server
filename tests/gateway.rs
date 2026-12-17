@@ -952,6 +952,13 @@ async fn gateway_reject_unknown_cluster() {
 /// server uses — cross-checked against real Go in the unit tests and
 /// against openssl/Go in the compat scenarios.
 fn write_gw_cert(cn: &str) -> (String, String, String, String) {
+    write_gw_cert_san(cn, &[])
+}
+
+/// Like `write_gw_cert`, with extra DNS SANs (B17: TLSMap tries DNS SAN
+/// candidates and check-known-urls matches them against configured
+/// remote hosts).
+fn write_gw_cert_san(cn: &str, extra_dns: &[&str]) -> (String, String, String, String) {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -964,6 +971,11 @@ fn write_gw_cert(cn: &str) -> (String, String, String, String) {
         rcgen::SanType::DnsName("localhost".try_into().unwrap()),
         rcgen::SanType::IpAddress(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1))),
     ];
+    for d in extra_dns {
+        params
+            .subject_alt_names
+            .push(rcgen::SanType::DnsName((*d).try_into().unwrap()));
+    }
     params.distinguished_name = rcgen::DistinguishedName::new();
     params
         .distinguished_name
@@ -1110,5 +1122,109 @@ async fn gateway_tls_map_auth() {
         2,
         "the wrong-CN dialer must never register on east"
     );
+    assert_eq!(bad.server.num_gateways(), 0);
+}
+
+/// B17: TLSMap matches ANY of Go's username candidates, not just the
+/// subject: here the acceptor's gateway user is a DNS SAN of the peer
+/// cert (the CN is deliberately different), proving the SAN candidate
+/// path (Go: checkClientTLSCertSubject tries emails → DNS SANs → URIs →
+/// rdn+DCs → rdn).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_tls_map_auth_via_san_candidate() {
+    let (cert, key, _, rdn) = write_gw_cert_san("different-cn", &["map.example.com"]);
+    assert_eq!(rdn, "CN=different-cn");
+    let (c_e, k_e) = (cert.clone(), key.clone());
+    let east = spawn_gw_node_full("eastS", true, vec![], move |o: &mut Options| {
+        o.gw_tls_ca = Some(c_e.clone());
+        o.gw_tls_cert = Some(c_e);
+        o.gw_tls_key = Some(k_e);
+        o.gw_tls_map = true;
+        // The username is the DNS SAN — NOT the subject RDN string.
+        o.gateway_user = Some("map.example.com".to_string());
+    })
+    .await;
+    let egw = east.gw_port.unwrap();
+    let (c_w, k_w) = (cert.clone(), key.clone());
+    let west = spawn_gw_node_full(
+        "westS",
+        true,
+        vec![("eastS".to_string(), format!("127.0.0.1:{}", egw))],
+        move |o: &mut Options| {
+            o.gw_tls_ca = Some(c_w.clone());
+            o.gw_tls_cert = Some(c_w);
+            o.gw_tls_key = Some(k_w);
+        },
+    )
+    .await;
+    wait_gateways(&east.server, 2).await;
+    wait_gateways(&west.server, 2).await;
+    let mut ce = Raw::connect(east.client_port).await;
+    ce.send("SUB san.ok s1\r\n").await;
+    ce.flush().await;
+    let mut cw = Raw::connect(west.client_port).await;
+    publish_until_delivered(&mut cw, &mut ce, "san.ok", b"san-mapped").await;
+}
+
+/// B17: --gw-tls-check-known-urls (Go's TLSCheckKnownURLs): a peer whose
+/// cert carries a DNS SAN matching one of the CONFIGURED gateway remote
+/// hosts is authorized with no user/pass anywhere; a cert without a
+/// matching SAN gets -ERR 'Authorization Violation'.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gateway_tls_check_known_urls_auth() {
+    let (cert, key, _, _) = write_gw_cert_san("whoever", &["peer.example.com"]);
+    let (c_e, k_e) = (cert.clone(), key.clone());
+    // east has "peer.example.com" among its configured remotes (the dial
+    // itself never succeeds — the host does not resolve; it only feeds
+    // the known-URLs match, exactly like Go's opts.Gateway.Gateways).
+    let east = spawn_gw_node_full(
+        "eastU",
+        true,
+        vec![("gwPEER".to_string(), "peer.example.com:7999".to_string())],
+        move |o: &mut Options| {
+            o.gw_tls_ca = Some(c_e.clone());
+            o.gw_tls_cert = Some(c_e);
+            o.gw_tls_key = Some(k_e);
+            o.gw_tls_check_known_urls = true;
+        },
+    )
+    .await;
+    let egw = east.gw_port.unwrap();
+    let (c_w, k_w) = (cert.clone(), key.clone());
+    let west = spawn_gw_node_full(
+        "westU",
+        true,
+        vec![("eastU".to_string(), format!("127.0.0.1:{}", egw))],
+        move |o: &mut Options| {
+            o.gw_tls_ca = Some(c_w.clone());
+            o.gw_tls_cert = Some(c_w);
+            o.gw_tls_key = Some(k_w);
+        },
+    )
+    .await;
+    wait_gateways(&east.server, 2).await;
+    wait_gateways(&west.server, 2).await;
+    let mut ce = Raw::connect(east.client_port).await;
+    ce.send("SUB known.ok s1\r\n").await;
+    ce.flush().await;
+    let mut cw = Raw::connect(west.client_port).await;
+    publish_until_delivered(&mut cw, &mut ce, "known.ok", b"known-url").await;
+
+    // Intruder: a cert whose SANs do NOT match any configured remote
+    // host → rejected at CONNECT.
+    let (cert2, key2, _, _) = write_gw_cert_san("intruder", &["other.example.org"]);
+    let bad = spawn_gw_node_full(
+        "westBAD3",
+        true,
+        vec![("eastU".to_string(), format!("127.0.0.1:{}", egw))],
+        move |o: &mut Options| {
+            o.gw_tls_ca = Some(cert);
+            o.gw_tls_cert = Some(cert2);
+            o.gw_tls_key = Some(key2);
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(east.server.num_gateways(), 2);
     assert_eq!(bad.server.num_gateways(), 0);
 }

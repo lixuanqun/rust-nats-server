@@ -481,17 +481,20 @@ pub async fn accept_gateways(
                         if !pinned_certs_ok(&srv, der.as_deref()) {
                             Err("gateway peer certificate not pinned".to_string())
                         } else {
-                            // TLSMap auth needs the subject later, at
-                            // CONNECT time — extract it now while the
+                            // TLSMap / check-known-urls auth needs the
+                            // cert's username candidates later, at
+                            // CONNECT time — extract them now while the
                             // handshake state is at hand.
-                            let subject =
-                                der.as_deref().and_then(crate::x509lite::subject_rdn_string);
-                            handle_gw_inbound(srv, tls, adv, subject, peer).await
+                            let candidates = der
+                                .as_deref()
+                                .and_then(crate::x509lite::tls_map_candidates)
+                                .unwrap_or_default();
+                            handle_gw_inbound(srv, tls, adv, candidates, peer).await
                         }
                     }
                     Err(e) => Err(format!("gateway TLS handshake failed: {}", e)),
                 },
-                None => handle_gw_inbound(srv, stream, adv, None, peer).await,
+                None => handle_gw_inbound(srv, stream, adv, Vec::new(), peer).await,
             };
             if let Err(e) = result {
                 tracing::debug!(%peer, error = %e, "gateway closed");
@@ -506,6 +509,28 @@ fn tls_peer_cert_der(
     certs: Option<&[rustls::pki_types::CertificateDer<'static>]>,
 ) -> Option<Vec<u8>> {
     certs.and_then(|cs| cs.first()).map(|c| c.to_vec())
+}
+
+/// Go: dnsAltNameMatches + dnsAltNameLabels — RFC 6125 §6.4.3: same
+/// label count, case-insensitive, `*` matches exactly one label and only
+/// in the leftmost position. The URLs are the configured gateway
+/// remotes (any userinfo and the port are stripped, like Go's
+/// url.Hostname()).
+fn dns_alt_name_matches(dns: &str, remotes: &[(String, String)]) -> bool {
+    let labels: Vec<String> = dns.to_lowercase().split('.').map(String::from).collect();
+    remotes.iter().any(|(_, addr)| {
+        let hostport = addr.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(addr);
+        let host = hostport
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(hostport);
+        let hl: Vec<String> = host.to_lowercase().split('.').map(String::from).collect();
+        if hl.len() != labels.len() {
+            return false;
+        }
+        let start = usize::from(labels[0] == "*");
+        labels[start..] == hl[start..]
+    })
 }
 
 /// Go: matchesPinnedCert — enforced on BOTH sides of the gateway TLS
@@ -603,7 +628,7 @@ where
         Some(info),
         leftover,
         Some(handshake),
-        None, // TLSMap auth applies where CONNECT is received (inbound)
+        Vec::new(), // cert-subject auth applies where CONNECT is received (inbound)
         peer,
     )
     .await
@@ -615,7 +640,7 @@ async fn handle_gw_inbound<S>(
     server: Arc<Server>,
     stream: S,
     advertise: String,
-    tls_peer_subject: Option<String>,
+    tls_candidates: Vec<(String, bool)>,
     peer: std::net::SocketAddr,
 ) -> Result<(), String>
 where
@@ -634,7 +659,7 @@ where
         None,
         Vec::new(),
         Some(info_line),
-        tls_peer_subject,
+        tls_candidates,
         peer,
     )
     .await
@@ -643,9 +668,10 @@ where
 /// Shared steady state for both directions. `first_send` is the handshake
 /// line written before anything is read (outbound: CONNECT+INFO; inbound:
 /// INFO). Registration completes once the peer's CONNECT (inbound) or the
-/// pre-read INFO (outbound) is in hand. `tls_peer_subject`: the peer
-/// cert's subject RDN string when the conn is TLS (feeds `--gw-tls-map`
-/// auth on the inbound side).
+/// pre-read INFO (outbound) is in hand. `tls_candidates`: the peer cert's
+/// username candidates in Go's trial order, each flagged is-DNS-altname
+/// (feeds `--gw-tls-map` / `--gw-tls-check-known-urls` auth on the
+/// inbound side; empty for plaintext conns).
 #[allow(clippy::too_many_arguments)]
 async fn steady_gw<R, W>(
     server: Arc<Server>,
@@ -657,7 +683,7 @@ async fn steady_gw<R, W>(
     pre_info: Option<serde_json::Value>,
     leftover: Vec<u8>,
     first_send: Option<String>,
-    tls_peer_subject: Option<String>,
+    tls_candidates: Vec<(String, bool)>,
     peer: std::net::SocketAddr,
 ) -> Result<(), String>
 where
@@ -800,28 +826,46 @@ where
                             .map_err(|_| "bad gateway CONNECT json".to_string())?;
                         // Auth runs FIRST (Go: processConnect's
                         // checkAuthentication precedes
-                        // processGatewayConnect). With TLSMap the peer
-                        // cert's subject RDN string IS the username and
-                        // must equal the configured gateway user; CONNECT
-                        // user/pass are not consulted (Go:
-                        // isGatewayAuthorized → checkClientTLSCertSubject;
-                        // Go also tries email/DNS/URI SAN candidates
-                        // first — we implement the subject form, the
-                        // documented usage). Failure is
+                        // processGatewayConnect). With TLSMap or
+                        // TLSCheckKnownURLs, auth goes through the cert's
+                        // username candidates in Go's trial order (email
+                        // SANs, DNS SANs, URIs, rdn+DCs, rdn): a DNS
+                        // candidate matching a configured remote host
+                        // authorizes under check-known-urls (RFC 6125
+                        // label rules), and any candidate equal to the
+                        // configured gateway user authorizes under map —
+                        // CONNECT user/pass are not consulted. Failure is
                         // -ERR 'Authorization Violation' + close.
-                        if server.opts.gw_tls_map {
-                            let ok = match (
-                                tls_peer_subject.as_deref(),
-                                server.opts.gateway_user.as_deref(),
-                            ) {
-                                (Some(subj), Some(u)) if !u.is_empty() => {
-                                    crate::client::ct_eq(subj, u)
+                        if server.opts.gw_tls_map || server.opts.gw_tls_check_known_urls {
+                            let mut ok = false;
+                            for (cand, is_dns) in &tls_candidates {
+                                if cand.is_empty() {
+                                    continue;
                                 }
-                                _ => false,
-                            };
+                                if server.opts.gw_tls_check_known_urls
+                                    && *is_dns
+                                    && dns_alt_name_matches(cand, &server.opts.gateway_remotes)
+                                {
+                                    ok = true;
+                                    break;
+                                }
+                                if server.opts.gw_tls_map {
+                                    if let Some(u) = server
+                                        .opts
+                                        .gateway_user
+                                        .as_deref()
+                                        .filter(|u| !u.is_empty())
+                                    {
+                                        if crate::client::ct_eq(cand, u) {
+                                            ok = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                             if !ok {
                                 send_err(&tx, "Authorization Violation");
-                                return Err("gateway TLS-map authorization violation".into());
+                                return Err("gateway cert-subject authorization violation".into());
                             }
                         } else if let Some(want_user) = server
                             .opts
@@ -1522,6 +1566,53 @@ mod tests {
             serde_json::from_str(&gw_connect_json(&server, Some(&creds))).unwrap();
         assert_eq!(v["user"].as_str(), Some("urlU"));
         assert_eq!(v["pass"].as_str(), Some("urlP"));
+    }
+
+    #[test]
+    fn dns_alt_name_matching_follows_rfc6125() {
+        let remotes = |v: &[&str]| -> Vec<(String, String)> {
+            v.iter()
+                .map(|a| ("gw".to_string(), a.to_string()))
+                .collect()
+        };
+        // Exact host match, case-insensitive, port stripped.
+        assert!(dns_alt_name_matches(
+            "GW.Example.COM",
+            &remotes(&["gw.example.com:7522"])
+        ));
+        // Userinfo stripped before the host compare.
+        assert!(dns_alt_name_matches(
+            "gw.example.com",
+            &remotes(&["u:p@gw.example.com:7522"])
+        ));
+        // Leftmost wildcard matches exactly one label...
+        assert!(dns_alt_name_matches(
+            "*.example.com",
+            &remotes(&["gw.example.com:1"])
+        ));
+        // ...never multiple labels, never a deeper position.
+        assert!(!dns_alt_name_matches(
+            "*.example.com",
+            &remotes(&["a.b.example.com:1"])
+        ));
+        assert!(!dns_alt_name_matches(
+            "gw.*.com",
+            &remotes(&["gw.example.com:1"])
+        ));
+        // Label count must match; different hosts do not.
+        assert!(!dns_alt_name_matches(
+            "example.com",
+            &remotes(&["gw.example.com:1"])
+        ));
+        assert!(!dns_alt_name_matches(
+            "other.example.com",
+            &remotes(&["gw.example.com:1"])
+        ));
+        // Any configured remote may match.
+        assert!(dns_alt_name_matches(
+            "second.example.org",
+            &remotes(&["gw.example.com:1", "second.example.org:2"])
+        ));
     }
 
     #[test]
