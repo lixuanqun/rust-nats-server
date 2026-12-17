@@ -1,6 +1,6 @@
 """Mixed-cluster compatibility test: real Go nats-server <-> rust-nats-server.
 
-Eight scenarios are run:
+Ten scenarios are run (A-H, M, N):
   A: rust-nats-server dials the Go server   (rust --route)
   B: Go server dials rust-nats-server       (go routes + rust --cluster-port)
   C: like A, with cluster TLS on both sides (requires openssl)
@@ -14,6 +14,15 @@ Eight scenarios are run:
   H: route POOLING, Go dials rust — Go chains 3 pool conns PLUS its
      dedicated $SYS route (configured remotes get pinned-account conns);
      rust must register all 4 and keep the dedicated conn out of the pool
+  M: PINNED ACCOUNTS (B18), rust dials Go — both sides pin ACC1 (Go:
+     cluster.accounts; rust: --cluster-pinned-account); rust opens the
+     dedicated ACC1 conn beside the pool and ALL ACC1 traffic (RS±, RMSG,
+     HMSG, queues, request/reply) must cross it in the account-omitted
+     wire form while $G stays on the pool conns
+  N: PINNED ACCOUNTS, Go dials rust (both sides also configured toward
+     each other) — Go dials dedicated conns for ACC1 AND its auto-pinned
+     $SYS; mutual ACC1 dials dedup to one conn; rust leniently accepts
+     Go's $SYS dedicated conn (5 conns per side)
 
 Each scenario verifies: wildcard pub/sub in both directions, a cross-route
 queue group (members on each side), request/reply across the route, and
@@ -403,6 +412,174 @@ cluster {{
         os.unlink(conf.name)
 
 
+async def pinned_scenario_tests(go_port: int, rust_port: int, label: str):
+    """B18 data checks: ACC1 (pinned both sides) must flow over the
+    dedicated conn in the account-omitted wire form; $G over the pool."""
+    ok = []
+    go_g = await nats.connect(f"nats://127.0.0.1:{go_port}",
+                              user="g1", password="gp1")
+    go_a1 = await nats.connect(f"nats://127.0.0.1:{go_port}",
+                               user="a1", password="p1")
+    rust_g = await nats.connect(f"nats://127.0.0.1:{rust_port}",
+                                user="g1", password="gp1")
+    rust_a1 = await nats.connect(f"nats://127.0.0.1:{rust_port}",
+                                 user="a1", password="p1")
+
+    # 1. ACC1 rust -> go (RMSG, omitted account, dedicated conn)
+    sub = await go_a1.subscribe("m.acc1.to_go")
+    await go_a1.flush()
+    time.sleep(SETTLE)
+    m = await pub_until(rust_a1, sub, "m.acc1.to_go", b"acc1-r2g")
+    assert m.data == b"acc1-r2g", m.data
+    ok.append(f"{label}: ACC1 rust -> go  (dedicated conn, omitted form)")
+
+    # 2. ACC1 go -> rust
+    sub2 = await rust_a1.subscribe("m.acc1.to_rust")
+    await rust_a1.flush()
+    time.sleep(SETTLE)
+    m = await pub_until(go_a1, sub2, "m.acc1.to_rust", b"acc1-g2r")
+    assert m.data == b"acc1-g2r", m.data
+    ok.append(f"{label}: ACC1 go   -> rust (dedicated conn, omitted form)")
+
+    # 3. ACC1 headers both ways (HMSG, omitted account)
+    subh = await go_a1.subscribe("m.hdr.to_go")
+    await go_a1.flush()
+    time.sleep(SETTLE)
+    m = await pub_until(rust_a1, subh, "m.hdr.to_go", b"h-r2g",
+                        headers={"X-Trace": "m"})
+    assert m.data == b"h-r2g" and m.headers.get("X-Trace") == "m", m.headers
+    subh2 = await rust_a1.subscribe("m.hdr.to_rust")
+    await rust_a1.flush()
+    time.sleep(SETTLE)
+    m = await pub_until(go_a1, subh2, "m.hdr.to_rust", b"h-g2r",
+                        headers={"X-Trace": "m"})
+    assert m.data == b"h-g2r" and m.headers.get("X-Trace") == "m", m.headers
+    ok.append(f"{label}: ACC1 headers both ways (HMSG omitted form)")
+
+    # 4. ACC1 request/reply across the dedicated conn
+    async def responder(msg):
+        await msg.respond(b"pong:" + msg.data)
+
+    await rust_a1.subscribe("m.svc.ping", cb=responder)
+    await rust_a1.flush()
+    time.sleep(SETTLE)
+    resp = await request_until(go_a1, "m.svc.ping", b"ping")
+    assert resp.data == b"pong:ping", resp.data
+    ok.append(f"{label}: ACC1 request/reply across dedicated conn")
+
+    # 5. ACC1 cross-route queue group (member on each side, pub from Go)
+    q1 = await go_a1.subscribe("m.q.tasks", queue="mw")
+    q2 = await rust_a1.subscribe("m.q.tasks", queue="mw")
+    await go_a1.flush()
+    await rust_a1.flush()
+    time.sleep(SETTLE)
+    for i in range(10):
+        await go_a1.publish("m.q.tasks", str(i).encode())
+    await go_a1.flush()
+    c1, c2 = await count_queue(q1), await count_queue(q2)
+    assert c1 + c2 == 10, (c1, c2)
+    ok.append(f"{label}: ACC1 queue group across dedicated conn: {c1}/{c2}")
+
+    # 6. $G keeps flowing over the pool conns (both directions)
+    subg = await go_g.subscribe("m.g.to_go")
+    await go_g.flush()
+    time.sleep(SETTLE)
+    m = await pub_until(rust_g, subg, "m.g.to_go", b"g-r2g")
+    assert m.data == b"g-r2g", m.data
+    subg2 = await rust_g.subscribe("m.g.to_rust")
+    await rust_g.flush()
+    time.sleep(SETTLE)
+    m = await pub_until(go_g, subg2, "m.g.to_rust", b"g-g2r")
+    assert m.data == b"g-g2r", m.data
+    ok.append(f"{label}: $G pubsub both ways (pool conns unaffected)")
+
+    # 7. Single delivery on ACC1: the step-1/2 subs must not have
+    #    received duplicates (selection + retraction invariants).
+    for nm, s in (("go_a1", sub), ("rust_a1", sub2)):
+        try:
+            extra = await asyncio.wait_for(s.next_msg(), timeout=0.3)
+            raise AssertionError(f"{nm} got a duplicate delivery: {extra.data}")
+        except (asyncio.TimeoutError, TimeoutError):
+            pass
+    ok.append(f"{label}: ACC1 single delivery (no duplicates)")
+
+    await go_g.close()
+    await go_a1.close()
+    await rust_g.close()
+    await rust_a1.close()
+    return ok
+
+
+def run_pinned_scenario(label: str, go_bin: str, rust_bin: str, base: int,
+                        go_dials: bool, expect_rust: int, expect_go: int):
+    """B18: pinned accounts. Go config `cluster { accounts: ["ACC1"] }`
+    (Go also auto-pins $SYS); rust `--cluster-pinned-account ACC1`. Both
+    sides need ACC1 users; rust's $G gets explicit creds too (any-users
+    configured => all clients authenticate)."""
+    go_port, go_cluster, go_mon = base, base + 2000, base + 6000
+    rust_port, rust_cluster, rust_mon = base + 1, base + 2001, base + 4001
+
+    conf = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)
+    routes = f'\n  routes: ["nats://127.0.0.1:{rust_cluster}"]' if go_dials else ""
+    # Go rejects ANONYMOUS clients once any account defines users, so $G
+    # gets explicit creds via the top-level authorization block (its
+    # users land in the global account).
+    conf.write(
+        f"""
+port: {go_port}
+authorization {{
+  users: [
+    {{ user: "g1", password: "gp1" }}
+  ]
+}}
+accounts {{
+  ACC1 {{
+    users: [
+      {{ user: "a1", password: "p1" }}
+    ]
+  }}
+}}
+cluster {{
+  name: "{CLUSTER_NAME}"
+  listen: 127.0.0.1:{go_cluster}
+  accounts: ["ACC1"]{routes}
+}}
+"""
+    )
+    conf.close()
+
+    go = subprocess.Popen([go_bin, "-c", conf.name, "-m", str(go_mon)],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    rust_cmd = [rust_bin, "--port", str(rust_port),
+                "--cluster-name", CLUSTER_NAME, "-m", str(rust_mon),
+                "--cluster-port", str(rust_cluster),
+                "--user", "ACC1:a1:p1", "--user", "$G:g1:gp1",
+                "--cluster-pinned-account", "ACC1"]
+    if not go_dials:
+        rust_cmd += ["--route", f"nats://127.0.0.1:{go_cluster}"]
+    rust = subprocess.Popen(rust_cmd,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    try:
+        assert wait_port(go_port), "go nats-server did not start"
+        assert wait_port(rust_port), "rust-nats-server did not start"
+        assert wait_routes_at_least(rust_mon, expect_rust), (
+            f"rust /varz never reached {expect_rust} route conns")
+        assert wait_go_routes_at_least(go_mon, expect_go), (
+            f"go /routez never reached {expect_go} routes")
+        time.sleep(SETTLE)
+        checks = asyncio.run(pinned_scenario_tests(go_port, rust_port, label))
+        checks.append(
+            f"{label}: dedicated ACC1 conn formed (rust>={expect_rust}, "
+            f"go>={expect_go} conns)")
+        return checks
+    finally:
+        go.terminate()
+        rust.terminate()
+        go.wait(timeout=10)
+        rust.wait(timeout=10)
+        os.unlink(conf.name)
+
+
 def main() -> int:
     here = os.path.dirname(os.path.abspath(__file__))
     default_rust = os.path.join(
@@ -456,6 +633,22 @@ def main() -> int:
         try:
             all_ok += run_pool_scenario(label, args.go, args.rust, base,
                                         go_dials, exp_rust, exp_go)
+        except Exception as e:  # noqa: BLE001 - report and continue
+            failures += 1
+            print(f"FAIL  {label}: {type(e).__name__}: {e}", flush=True)
+
+    # B18: pinned accounts. M (rust dials): 3 pool + 1 dedicated ACC1 per
+    # side. N (both configured, Go dials too): mutual ACC1 dials dedup to
+    # one conn and Go additionally dials its auto-pinned $SYS dedicated
+    # conn, which rust leniently accepts -> 5 conns per side.
+    for label, base, go_dials, exp_rust, exp_go in (
+        ("M(rust-dials-go+pinned-ACC1)", 25990, False, 4, 4),
+        ("N(both-dial+pinned-ACC1)", 26110, True, 5, 5),
+    ):
+        print(f"--- Scenario {label} ---", flush=True)
+        try:
+            all_ok += run_pinned_scenario(label, args.go, args.rust, base,
+                                          go_dials, exp_rust, exp_go)
         except Exception as e:  # noqa: BLE001 - report and continue
             failures += 1
             print(f"FAIL  {label}: {type(e).__name__}: {e}", flush=True)

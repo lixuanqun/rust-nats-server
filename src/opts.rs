@@ -85,6 +85,20 @@ pub struct Options {
     /// is 3; ours is 1 (conservative), but mixed rust/Go clusters still
     /// pool up to Go's size because the effective size is the max.
     pub cluster_pool_size: i32,
+    /// Accounts with a DEDICATED route connection (Go's
+    /// `cluster { accounts: [...] }` → PinnedAccounts): one extra route
+    /// conn per configured route × account, carrying ONLY that account's
+    /// interest and messages, in the account-omitted wire form (the
+    /// conn's `route_account` implies the token). Pinned-account interest
+    /// never rides pool conns (Go: acc.routePoolIdx < 0 → accRoutes +
+    /// noPool selection only). Both ends of a route must pin the same
+    /// accounts — Go's acceptor rejects dedicated conns for accounts it
+    /// has not pinned (`-ERR 'No route for account ...'`); ours accepts
+    /// leniently. Go also auto-pins $SYS whenever pooling is on; this
+    /// server has no system account, so it dials dedicated conns only for
+    /// explicitly configured accounts (incoming ones, e.g. Go's pinned
+    /// $SYS, are still accepted and used).
+    pub cluster_pinned_accounts: Vec<String>,
     /// PEM certificate chain for route (cluster) TLS. When set with
     /// `cluster_tls_key`, all route connections — inbound and outbound —
     /// run inside a TLS tunnel (the whole route protocol is encrypted,
@@ -207,6 +221,7 @@ impl Default for Options {
             cluster_port: None,
             cluster_name: "rust-nats-cluster".to_string(),
             cluster_pool_size: 1,
+            cluster_pinned_accounts: Vec::new(),
             routes: Vec::new(),
             cluster_tls_cert: None,
             cluster_tls_key: None,

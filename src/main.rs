@@ -34,6 +34,10 @@ OPTIONS:
         --cluster-pool-size <N> Route connections per server pair (Go's
                                 cluster.pool_size; default 1, -1 disables
                                 pooling; pairs use max of both sides)
+        --cluster-pinned-account <ACC>
+                                Account with a dedicated route conn (Go's
+                                cluster.accounts; repeatable/comma-split).
+                                Both ends must pin the same accounts.
         --route <URL>           Remote route to dial, e.g. nats://host:6222
                                 (repeatable)
         --cluster-tls-cert <F>  PEM cert chain for route TLS (encrypts all
@@ -262,6 +266,16 @@ fn parse_args() -> Result<Options> {
                     .next()
                     .context("--cluster-pool-size requires a value")?;
                 o.cluster_pool_size = v.parse().context("invalid cluster pool size")?;
+            }
+            "--cluster-pinned-account" => {
+                let v = args
+                    .next()
+                    .context("--cluster-pinned-account requires a value")?;
+                o.cluster_pinned_accounts.extend(
+                    v.split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty()),
+                );
             }
             "--route" => {
                 let v = args.next().context("--route requires a value")?;

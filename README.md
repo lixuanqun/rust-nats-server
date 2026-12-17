@@ -75,7 +75,7 @@ with environment — treat these as a baseline, not a verdict.
 | Clustering (full-mesh routes, interest propagation, resync on reconnect) | ✅ |
 | Route wire-compat with Go `nats-server` (mixed clusters, HMSG headers, CI-verified) | ✅ |
 | Route compression (`--cluster-compression`, Go's s2 framing + delayed-INFO handshake, asymmetric levels Go-interop both directions) | ✅ |
-| Route pooling (`--cluster-pool-size`, Go 2.10+: FNV per-account conn split, chained dials, mixed-size rolling upgrades, dedicated `route_account` conns accepted) | ✅ |
+| Route pooling (`--cluster-pool-size`, Go 2.10+: FNV per-account conn split, chained dials, mixed-size rolling upgrades) + pinned accounts (`--cluster-pinned-account`, dedicated `route_account` conns dialed AND accepted) | ✅ |
 | Gateways / Super Cluster (`--gateway-name/--gateway-listen/--gateway-remote`, multi-account, gossip mesh discovery, user/pass + pinned-cert + cert-subject + known-URLs auth, reject-unknown, Go-interop both directions) | ✅ |
 | Leaf nodes (`--leaf-listen` hub / `--leaf-remote` spoke, Go-interop both directions) | ✅ |
 | TLS for leafnodes (`--leaf-tls-cert/--leaf-tls-key/--leaf-tls-ca`, Go-interop verified) | ✅ |
@@ -483,14 +483,33 @@ register, immediate `PING`, dial the next free slot on the `PONG` — up to
 `effective = max(our size, peer size)` (Go's rolling-upgrade rule); a peer
 that advertises no size pins the pair to one legacy no-pool connection
 carrying every account (`--cluster-pool-size -1` disables pooling on our
-side entirely). Go's pinned-account dedicated connections
-(`route_account`, e.g. its default `$SYS` route) are accepted, registered
-outside the pool's index space, and speak Go's account-omitted RS±/RMSG
-form (the receiver injects the connection's account, exactly like Go's
-`c.route.accName` prepend). Gateway-config floods and JetStream metadata
+side entirely). Gateway-config floods and JetStream metadata
 sync run once per remote on the idx-0 connection (Go's `doOnce`). Our
 default size is 1 (Go's is 3); mixed rust/Go clusters still pool up to
 Go's size because the effective size is the max.
+
+**Pinned accounts** (`--cluster-pinned-account <ACC>`, repeatable or
+comma-separated — Go's `cluster { accounts: [...] }`) give an account its
+own dedicated route connection beside the pool: one extra conn per
+configured route, whose INFO carries `route_account` and whose
+RS±/RMSG/HMSG frames all OMIT the account token (the conn implies it —
+Go's `c.route.accName` rule, both directions). Uncompressed dedicated
+conns batch CONNECT+INFO immediately (Go's `routeShouldDelayInfo` is
+false for them); compressed ones follow the delayed-INFO negotiation.
+Pinned-account interest never rides pool conns (Go's
+`acc.routePoolIdx < 0` selection: dedicated conns + no-pool remotes
+only), and when a dedicated conn registers, any interest previously
+advertised for that account on the pair's pool conns is withdrawn — the
+same single-conn-class invariant Go maintains, so no double deliveries.
+Incoming dedicated conns are accepted **leniently**: Go rejects conns for
+accounts it has not pinned itself (`-ERR 'No route for account ...'`),
+while we register them and converge the account's traffic onto them —
+required for interop with Go's auto-pinned `$SYS` route. Divergences from
+Go, both deliberate: we do not auto-pin `$SYS` (this server has no system
+account, so the conn would be dead weight), and asymmetric pinning (one
+side only) still routes the account instead of blackholing it. Both ends
+of a route should pin the same accounts — a Go peer rejects dedicated
+conns for accounts it has not pinned.
 
 ### Mixed clusters with the real Go nats-server
 
@@ -511,10 +530,13 @@ cargo run -- --port 4223 --cluster-name c1 --route nats://127.0.0.1:6222
 This is verified end-to-end in CI (`go-compat` job) and locally via
 [`tests/compat/go_cluster_compat.py`](tests/compat/go_cluster_compat.py),
 which drives both dial directions — plaintext, TLS, s2 compression
-(including asymmetric levels: Go `s2_best` ↔ Rust `s2_fast`) — and both
+(including asymmetric levels: Go `s2_best` ↔ Rust `s2_fast`) — both
 pooling directions (rust chaining Go's default pool of 3; Go chaining 3
-pool conns PLUS its dedicated `$SYS` route into rust), with the official
-`nats-py` client (8 scenarios, 66 checks):
+pool conns PLUS its dedicated `$SYS` route into rust), and pinned
+accounts in both dial shapes (rust-dials and mutual-dial, incl. Go's
+auto-pinned `$SYS` dedicated conn), with the official
+`nats-py` client (10 scenarios, 82 checks — run against both Go 2.15.x
+and 2.16.x):
 
 ```
 PASS  A(rust-dials-go): rust -> go  wildcard '>' pubsub
@@ -526,6 +548,10 @@ PASS  A(rust-dials-go): request/reply across route (responder on go)
 PASS  A(rust-dials-go): headers rust -> go  (HMSG across route)
 PASS  A(rust-dials-go): headers go   -> rust (HMSG across route)
 PASS  B(go-dials-rust): ... (same 8 checks, Go soliciting)
+PASS  M(rust-dials-go+pinned-ACC1): ACC1 rust -> go  (dedicated conn, omitted form)
+PASS  M(rust-dials-go+pinned-ACC1): ACC1 queue group across dedicated conn: 4/6
+PASS  M(rust-dials-go+pinned-ACC1): ACC1 single delivery (no duplicates)
+PASS  N(both-dial+pinned-ACC1): ... (same checks, mutual dials + Go's $SYS conn)
 ```
 
 ```bash
@@ -740,8 +766,12 @@ against both Go 2.15.x and 2.16.x.
 Current v0 limits: an implicit gateway's dial loop sticks to the first
 address gossiped for it (later URLs are merged for re-gossiping only);
 cert-subject auth skips Go's LDAP-DN candidate (the gateway auth fn
-rejects it anyway) and Go's per-account route dialing side (pinned
-accounts) is not implemented — dedicated conns are accepted receive-only.
+rejects it anyway); pinned-account dedicated conns are only dialed for
+CONFIGURED routes (Go additionally redials them for implicit/gossiped
+routes — we do not flood route INFOs at all yet); and unlike Go we never
+auto-pin `$SYS` (no system account) and we accept incoming dedicated
+conns for accounts we have not pinned (Go rejects those) — see the
+cluster section for why both divergences are deliberate.
 
 ## MQTT
 

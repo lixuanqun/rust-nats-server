@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use rust_nats_server::opts::UserCred;
-use rust_nats_server::route::{accept_routes, dial_loop, normalize_url};
+use rust_nats_server::route::{accept_routes, dial_loop, dial_loop_account, normalize_url};
 use rust_nats_server::server::Server;
 use rust_nats_server::Options;
 use std::sync::Arc;
@@ -85,6 +85,18 @@ async fn spawn_node_full(
         tokio::spawn(async move {
             dial_loop(s, addr).await;
         });
+    }
+    // Dedicated per-account dials (Go's solicitRoutes second pass), same
+    // as route::start does for the binary.
+    for acc in &server.opts.cluster_pinned_accounts {
+        for url in &server.opts.routes {
+            let addr = normalize_url(url).unwrap();
+            let s = Arc::clone(&server);
+            let acc = acc.clone();
+            tokio::spawn(async move {
+                dial_loop_account(s, addr, acc).await;
+            });
+        }
     }
     Node {
         server,
@@ -1172,4 +1184,232 @@ async fn dedicated_account_route_coexists_with_pool() {
     .unwrap();
     let _ = n; // 0 == clean close on the duplicate
     assert_eq!(a.server.num_routes(), 3, "duplicate must not register");
+}
+
+// ---------------------------------------------------------------------------
+// B18: pinned accounts (dedicated per-account route conns)
+// ---------------------------------------------------------------------------
+
+/// Both sides pin ACC1; the dialing side opens ONE dedicated conn for it
+/// beside the pool conns. ACC1's interest rides ONLY the dedicated conn
+/// (omitted-account wire form, injected back on receive), every other
+/// account stays on the pool conns, and data flows on both classes both
+/// ways. Subjects are direction-specific and sub conns never publish, so
+/// neither local delivery nor echo can contaminate the assertions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pinned_account_dedicated_route() {
+    fn pinned_users(o: &mut Options) {
+        o.cluster_pool_size = 2;
+        o.cluster_pinned_accounts = vec!["ACC1".to_string()];
+        o.users = vec![
+            UserCred::global("gu", "gp"),
+            UserCred::in_account("ACC1", "au", "ap"),
+        ];
+    }
+    let a = spawn_node_full(CLUSTER, true, vec![], None, pinned_users).await;
+    let b = spawn_node_full(
+        CLUSTER,
+        true,
+        vec![format!("nats://127.0.0.1:{}", a.cluster_port.unwrap())],
+        None,
+        pinned_users,
+    )
+    .await;
+    // 2 pool conns + 1 dedicated ACC1 conn per side (B dials all of them;
+    // poll for the settled shape — pool churn right after meshing can
+    // transiently dip the count).
+    wait_routes_n(&a.server, 3).await;
+    wait_routes_n(&b.server, 3).await;
+    for s in [&a.server, &b.server] {
+        wait_route_pred(s, "1 dedicated + 2 pool", |snap| {
+            snap.iter()
+                .filter(|(_, _, _, d, _)| d.as_deref() == Some("ACC1"))
+                .count()
+                == 1
+                && snap.iter().filter(|(_, _, _, d, _)| d.is_none()).count() == 2
+        })
+        .await;
+    }
+
+    // A-side subs: $G and ACC1, each on its own sub-only conn.
+    let mut a_g = Raw::connect_auth(a.client_port, "gu", "gp").await;
+    a_g.send("SUB pin.gb 1\r\n").await;
+    a_g.flush().await;
+    let mut a_1 = Raw::connect_auth(a.client_port, "au", "ap").await;
+    a_1.send("SUB pin.1b 2\r\n").await;
+    a_1.flush().await;
+
+    // B sees ACC1's interest on the dedicated conn ONLY (the omitted
+    // form arrived there and the parser injected the conn's account),
+    // and $G's on a pool conn.
+    wait_route_pred(&b.server, "ACC1 on dedicated conn", |snap| {
+        snap.iter().any(|(_, _, _, d, ads)| {
+            d.as_deref() == Some("ACC1")
+                && ads.iter().any(|(acc, s)| acc == "ACC1" && s == "pin.1b")
+        })
+    })
+    .await;
+    wait_route_pred(&b.server, "$G on pool conn", |snap| {
+        snap.iter().any(|(_, _, _, d, ads)| {
+            d.is_none() && ads.iter().any(|(acc, s)| acc == "$G" && s == "pin.gb")
+        })
+    })
+    .await;
+    let snap = b.server.route_debug_snapshot();
+    assert!(
+        !snap
+            .iter()
+            .any(|(_, _, _, d, ads)| d.is_none() && ads.iter().any(|(acc, _)| acc == "ACC1")),
+        "pinned-account interest must never ride pool conns: {:?}",
+        snap
+    );
+
+    // B-side subs (A→B direction), then publishers on both sides.
+    let mut b_g = Raw::connect_auth(b.client_port, "gu", "gp").await;
+    b_g.send("SUB pin.ga 4\r\n").await;
+    b_g.flush().await;
+    let mut b_1 = Raw::connect_auth(b.client_port, "au", "ap").await;
+    b_1.send("SUB pin.1a 3\r\n").await;
+    b_1.flush().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    // B's dedicated conn must also carry B's OWN ACC1 interest toward A
+    // (omitted form both ways); A's dedicated conn shows it.
+    wait_route_pred(&a.server, "B's ACC1 interest on dedicated", |snap| {
+        snap.iter().any(|(_, _, _, d, ads)| {
+            d.as_deref() == Some("ACC1")
+                && ads.iter().any(|(acc, s)| acc == "ACC1" && s == "pin.1a")
+        })
+    })
+    .await;
+
+    let mut a_1_pub = Raw::connect_auth(a.client_port, "au", "ap").await;
+    a_1_pub.send_pub("pin.1a", b"1-a2b").await;
+    let m = b_1.next_msg().await;
+    assert_eq!(m.subject, "pin.1a");
+    assert_eq!(m.payload, b"1-a2b");
+    let mut a_g_pub = Raw::connect_auth(a.client_port, "gu", "gp").await;
+    a_g_pub.send_pub("pin.ga", b"g-a2b").await;
+    let m = b_g.next_msg().await;
+    assert_eq!(m.payload, b"g-a2b");
+    let mut b_1_pub = Raw::connect_auth(b.client_port, "au", "ap").await;
+    b_1_pub.send_pub("pin.1b", b"1-b2a").await;
+    let m = a_1.next_msg().await;
+    assert_eq!(m.payload, b"1-b2a");
+    let mut b_g_pub = Raw::connect_auth(b.client_port, "gu", "gp").await;
+    b_g_pub.send_pub("pin.gb", b"g-b2a").await;
+    let m = a_g.next_msg().await;
+    assert_eq!(m.payload, b"g-b2a");
+
+    // Single delivery: the sub-only conns must not see second copies
+    // (the selection + retraction invariants).
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    for (name, c) in [
+        ("a_1", &mut a_1),
+        ("b_1", &mut b_1),
+        ("a_g", &mut a_g),
+        ("b_g", &mut b_g),
+    ] {
+        assert!(
+            c.next_msg_timeout(Duration::from_millis(200))
+                .await
+                .is_none(),
+            "{} got a duplicate delivery",
+            name
+        );
+    }
+}
+
+/// Asymmetric pinning: the DIALING side (B) pins ACC1, the acceptor (A)
+/// does not. A's acceptor stays LENIENT (Go's rejects with 'No route for
+/// account' — a documented divergence, required for Go's own pinned-$SYS
+/// dials), registers the conn, and both sides' ACC1 traffic converges on
+/// it: B sends there by its pin rule, A by dedicated-conn preference.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pinned_account_asymmetric_still_routes() {
+    fn users(o: &mut Options) {
+        o.cluster_pool_size = 2;
+        o.users = vec![
+            UserCred::global("gu", "gp"),
+            UserCred::in_account("ACC1", "au", "ap"),
+        ];
+    }
+    let a = spawn_node_full(CLUSTER, true, vec![], None, users).await;
+    let b = spawn_node_full(
+        CLUSTER,
+        true,
+        vec![format!("nats://127.0.0.1:{}", a.cluster_port.unwrap())],
+        None,
+        |o: &mut Options| {
+            users(o);
+            o.cluster_pinned_accounts = vec!["ACC1".to_string()];
+        },
+    )
+    .await;
+    wait_routes_n(&a.server, 3).await;
+    wait_routes_n(&b.server, 3).await;
+    // B dialed the dedicated conn; A accepted it leniently.
+    for s in [&a.server, &b.server] {
+        wait_route_pred(s, "dedicated ACC1 conn", |snap| {
+            snap.iter()
+                .filter(|(_, _, _, d, _)| d.as_deref() == Some("ACC1"))
+                .count()
+                == 1
+        })
+        .await;
+    }
+
+    // Interest both sides (sub-only conns; publishers separate — echo).
+    let mut a_1 = Raw::connect_auth(a.client_port, "au", "ap").await;
+    a_1.send("SUB asym.b 1\r\n").await;
+    a_1.flush().await;
+    let mut b_1 = Raw::connect_auth(b.client_port, "au", "ap").await;
+    b_1.send("SUB asym.a 2\r\n").await;
+    b_1.flush().await;
+    // Both sides converge on the dedicated conn for ACC1: A by
+    // preference (an inbound dedicated conn exists), B by its pin rule.
+    wait_route_pred(&b.server, "A's ACC1 interest on dedicated", |snap| {
+        snap.iter().any(|(_, _, _, d, ads)| {
+            d.as_deref() == Some("ACC1")
+                && ads.iter().any(|(acc, s)| acc == "ACC1" && s == "asym.b")
+        })
+    })
+    .await;
+    wait_route_pred(&a.server, "B's ACC1 interest on dedicated", |snap| {
+        snap.iter().any(|(_, _, _, d, ads)| {
+            d.as_deref() == Some("ACC1")
+                && ads.iter().any(|(acc, s)| acc == "ACC1" && s == "asym.a")
+        })
+    })
+    .await;
+    // A never leaked ACC1 interest onto its pool conns (the dedicated
+    // conn existed before the sub, so preference picked it from the
+    // start).
+    let snap = a.server.route_debug_snapshot();
+    assert!(
+        !snap
+            .iter()
+            .any(|(_, _, _, d, ads)| d.is_none() && ads.iter().any(|(acc, _)| acc == "ACC1")),
+        "ACC1 leaked onto a pool conn: {:?}",
+        snap
+    );
+
+    // Data both ways over the dedicated conn.
+    let mut b_pub = Raw::connect_auth(b.client_port, "au", "ap").await;
+    b_pub.send_pub("asym.b", b"from-b").await;
+    let m = a_1.next_msg().await;
+    assert_eq!(m.payload, b"from-b");
+    let mut a_pub = Raw::connect_auth(a.client_port, "au", "ap").await;
+    a_pub.send_pub("asym.a", b"from-a").await;
+    let m = b_1.next_msg().await;
+    assert_eq!(m.payload, b"from-a");
+    // Single delivery.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(a_1
+        .next_msg_timeout(Duration::from_millis(200))
+        .await
+        .is_none());
+    assert!(b_1
+        .next_msg_timeout(Duration::from_millis(200))
+        .await
+        .is_none());
 }

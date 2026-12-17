@@ -12,7 +12,10 @@ use crate::client;
 use crate::gateway::{gw_hash, Gateway};
 use crate::leaf::{lmsg_frame, ls_minus_frame, ls_plus_frame, Leaf};
 use crate::opts::{Options, GLOBAL_ACCOUNT};
-use crate::route::{hmsg_frame, now_ms, rmsg_frame, rs_minus_frame, rs_plus_frame, Route};
+use crate::route::{
+    hmsg_frame, hmsg_frame_ded, now_ms, rmsg_frame, rmsg_frame_ded, rs_minus_frame,
+    rs_minus_frame_ded, rs_plus_frame, rs_plus_frame_ded, Route,
+};
 use crate::sublist::{Match, Sublist, Subscription};
 
 /// Size of the per-connection outbound queue. Clients that cannot keep up
@@ -769,6 +772,50 @@ impl Server {
         (0..effective).find(|i| !used.contains(i))
     }
 
+    /// True when a dedicated per-account conn for `account` exists toward
+    /// `remote_id` (solicited or accepted — Go's accRoutes membership).
+    pub fn route_dedicated_exists(&self, remote_id: &str, account: &str) -> bool {
+        self.routes.read().unwrap().values().any(|r| {
+            r.remote_server_id == remote_id && r.dedicated_account.as_deref() == Some(account)
+        })
+    }
+
+    /// Withdraw all aggregated interest for `account` from the pool/no-pool
+    /// conns toward `remote_id` (RS-, full form). Run when the account's
+    /// dedicated conn registers: Go keeps a pinned account's interest on
+    /// exactly one conn class (accRoutes), and interest left behind on a
+    /// pool conn would make the peer double-deliver the account's
+    /// messages. Peers ignore RS- for subs they don't hold.
+    pub(crate) fn retract_account_from_pool_conns(&self, remote_id: &str, account: &str) {
+        let conns: Vec<Arc<Route>> = self
+            .routes
+            .read()
+            .unwrap()
+            .values()
+            .filter(|r| r.remote_server_id == remote_id && r.dedicated_account.is_none())
+            .cloned()
+            .collect();
+        if conns.is_empty() {
+            return;
+        }
+        let send = |account: &str, subject: &str, queue: Option<&str>| {
+            let f = Bytes::from(crate::route::rs_minus_frame(account, subject, queue));
+            for c in &conns {
+                c.send(f.clone());
+            }
+        };
+        for (a, subject, queue, _w) in self.route_interest_snapshot() {
+            if a == account {
+                send(&a, &subject, queue.as_deref());
+            }
+        }
+        for (a, subject, queue, _w) in self.gw_interest_snapshot() {
+            if a == account {
+                send(&a, &subject, queue.as_deref());
+            }
+        }
+    }
+
     /// True while the remote's pool still has free slots (Go chains the
     /// next dial while sz != effectivePoolSize).
     pub fn route_pool_wants_more(&self, remote_id: &str) -> bool {
@@ -787,36 +834,47 @@ impl Server {
     }
 
     /// Send a route frame. `Some(account)`: the frame belongs to that
-    /// account and goes to the ONE conn per remote carrying it — the pool
-    /// conn at `FNV32a(account) % own_pool_size`, else the remote's
-    /// no-pool conn (Go's updateRouteSubscriptionMap selection incl. the
-    /// noPool fallback). Dedicated per-account conns are never send
-    /// targets (see below). `None`: remote-level INFO floods (gateway
-    /// gossip) go once per remote (Go's forEachRemote), preferring the
-    /// no-pool/idx-0 conn. A pool conn still missing (chained dial in
+    /// account and goes to the ONE conn per remote carrying it — the
+    /// dedicated per-account conn when one exists for the account (Go:
+    /// pinned accounts route via accRoutes, in the account-omitted wire
+    /// form passed as `ded_frame`), else the pool conn at
+    /// `FNV32a(account) % own_pool_size` (suppressed for accounts WE
+    /// pin — their interest must never ride pool conns, Go's
+    /// routePoolIdx < 0 invariant), else the remote's no-pool conn (Go's
+    /// updateRouteSubscriptionMap selection incl. the noPool fallback).
+    /// `None`: remote-level INFO floods (gateway gossip) go once per
+    /// remote (Go's forEachRemote iterates pool conns only), preferring
+    /// the no-pool/idx-0 conn. A pool conn still missing (chained dial in
     /// flight) simply misses the update — registration resync restores
     /// the full state, exactly like Go.
-    pub(crate) fn broadcast_route_frame(&self, account: Option<&str>, frame: String) {
+    pub(crate) fn broadcast_route_frame(
+        &self,
+        account: Option<&str>,
+        frame: String,
+        ded_frame: Option<String>,
+    ) {
         let routes = self.routes.read().unwrap();
         if routes.is_empty() {
             return;
         }
         let b = Bytes::from(frame);
+        let ded_b = ded_frame.map(Bytes::from);
         let idx = account.map(|a| crate::route::route_pool_idx(a, self.opts.cluster_pool_size));
+        let pinned = account
+            .map(|a| self.opts.cluster_pinned_accounts.iter().any(|p| p == a))
+            .unwrap_or(false);
         let mut best: HashMap<&str, (u8, &Arc<Route>)> = HashMap::new();
         for r in routes.values() {
-            // Dedicated per-account conns are RECEIVE-ONLY for us: frames
-            // on them omit the account token (Go's c.route.accName
-            // prepend), and since we never pin accounts we have no
-            // legitimate traffic to send there — the peer's dedicated
-            // conn (e.g. Go's pinned $SYS) only ever carries the peer's
-            // own interest toward us.
-            if r.dedicated_account.is_some() {
-                continue;
-            }
             let prio: u8 = match (account, idx) {
-                (Some(_), Some(i)) => {
-                    if !r.no_pool && r.pool_idx == i {
+                (Some(a), Some(i)) => {
+                    if r.dedicated_account.as_deref() == Some(a) {
+                        3
+                    } else if r.dedicated_account.is_some() {
+                        // Dedicated to another account: never a target
+                        // (frames on it would carry the wrong account,
+                        // omitted-form).
+                        0
+                    } else if !r.no_pool && r.pool_idx == i && !pinned {
                         2
                     } else if r.no_pool {
                         1
@@ -825,7 +883,9 @@ impl Server {
                     }
                 }
                 (None, _) => {
-                    if r.no_pool {
+                    if r.dedicated_account.is_some() {
+                        0 // Go's forEachRemote spans pool conns only
+                    } else if r.no_pool {
                         3
                     } else if r.pool_idx == 0 {
                         2
@@ -846,7 +906,15 @@ impl Server {
             }
         }
         for (_, r) in best.into_values() {
-            r.send(b.clone());
+            if r.dedicated_account.is_some() {
+                // Unreachable for well-formed callers: a dedicated winner
+                // implies Some(account) + a ded_frame.
+                if let Some(d) = &ded_b {
+                    r.send(d.clone());
+                }
+            } else {
+                r.send(b.clone());
+            }
         }
     }
 
@@ -897,11 +965,20 @@ impl Server {
             *count = new;
             let rf = if new == 0 {
                 ri.remove(&key);
-                Some(rs_minus_frame(account, subject, queue))
+                Some((
+                    rs_minus_frame(account, subject, queue),
+                    rs_minus_frame_ded(subject, queue),
+                ))
             } else if queue.is_some() {
-                Some(rs_plus_frame(account, subject, queue, new))
+                Some((
+                    rs_plus_frame(account, subject, queue, new),
+                    rs_plus_frame_ded(subject, queue, new),
+                ))
             } else if new == 1 {
-                Some(rs_plus_frame(account, subject, None, 1))
+                Some((
+                    rs_plus_frame(account, subject, None, 1),
+                    rs_plus_frame_ded(subject, None, 1),
+                ))
             } else {
                 None // plain interest count changed; wire state unchanged
             };
@@ -918,12 +995,12 @@ impl Server {
             };
             (rf, lf)
         };
-        if let Some(frame) = route_frame {
+        if let Some((frame, ded_frame)) = route_frame {
             // Gateway RS± uses the exact route syntax (account included)
             // and is sent for EVERY account. Sent on INBOUND connections —
             // the remote's outbound matches its sends against them.
             self.broadcast_gw_interest(account, &frame);
-            self.broadcast_route_frame(Some(account), frame);
+            self.broadcast_route_frame(Some(account), frame, Some(ded_frame));
         }
         if let Some(frame) = leaf_frame {
             self.broadcast_leaf_frame(account, frame, origin_leaf);
@@ -998,11 +1075,20 @@ impl Server {
             *count = new;
             let rf = if new == 0 {
                 gi.remove(&key);
-                Some(rs_minus_frame(account, subject, queue))
+                Some((
+                    rs_minus_frame(account, subject, queue),
+                    rs_minus_frame_ded(subject, queue),
+                ))
             } else if queue.is_some() {
-                Some(rs_plus_frame(account, subject, queue, new))
+                Some((
+                    rs_plus_frame(account, subject, queue, new),
+                    rs_plus_frame_ded(subject, queue, new),
+                ))
             } else if new == 1 {
-                Some(rs_plus_frame(account, subject, None, 1))
+                Some((
+                    rs_plus_frame(account, subject, None, 1),
+                    rs_plus_frame_ded(subject, None, 1),
+                ))
             } else {
                 None
             };
@@ -1017,8 +1103,8 @@ impl Server {
             };
             (rf, lf)
         };
-        if let Some(frame) = route_frame {
-            self.broadcast_route_frame(Some(account), frame);
+        if let Some((frame, ded_frame)) = route_frame {
+            self.broadcast_route_frame(Some(account), frame, Some(ded_frame));
         }
         if let Some(frame) = leaf_frame {
             self.broadcast_leaf_frame(account, frame, None);
@@ -1332,11 +1418,20 @@ impl Server {
             // for others they are stripped, matching Go's fallback.
             for (rid, (_, queues)) in plan.iter() {
                 if let Some(r) = routes.get(rid) {
-                    let frame = match hdrs {
-                        Some(h) if r.peer_headers => {
+                    // Dedicated per-account conns omit the account token
+                    // (Go: processMsgResults appends acc.Name only when
+                    // the target route's accName is empty). Interest on
+                    // such a conn is always for its own account, so a
+                    // match here implies account == dedicated_account.
+                    let frame = match (r.dedicated_account.is_some(), hdrs) {
+                        (true, Some(h)) if r.peer_headers => {
+                            hmsg_frame_ded(subject, reply, h, payload, queues)
+                        }
+                        (true, _) => rmsg_frame_ded(subject, reply, payload, queues),
+                        (false, Some(h)) if r.peer_headers => {
                             hmsg_frame(account, subject, reply, h, payload, queues)
                         }
-                        _ => rmsg_frame(account, subject, reply, payload, queues),
+                        (false, _) => rmsg_frame(account, subject, reply, payload, queues),
                     };
                     r.note_out(frame.len() as u64);
                     r.send(frame);
@@ -1784,9 +1879,15 @@ impl Server {
             if !ri.has_plain && qs.is_empty() {
                 continue;
             }
-            let frame = match hdrs {
-                Some(h) if r.peer_headers => hmsg_frame(account, subject, reply, h, payload, &qs),
-                _ => rmsg_frame(account, subject, reply, payload, &qs),
+            let frame = match (r.dedicated_account.is_some(), hdrs) {
+                (true, Some(h)) if r.peer_headers => {
+                    hmsg_frame_ded(subject, reply, h, payload, &qs)
+                }
+                (true, _) => rmsg_frame_ded(subject, reply, payload, &qs),
+                (false, Some(h)) if r.peer_headers => {
+                    hmsg_frame(account, subject, reply, h, payload, &qs)
+                }
+                (false, _) => rmsg_frame(account, subject, reply, payload, &qs),
             };
             r.note_out(frame.len() as u64);
             r.send(frame);
