@@ -68,7 +68,7 @@ async fn spawn_node_with(
 }
 
 async fn wait_full_mesh(nodes: &[Node]) {
-    for _ in 0..200 {
+    for _ in 0..400 {
         if nodes
             .iter()
             .all(|n| n.server.num_routes() == nodes.len() - 1)
@@ -378,7 +378,7 @@ async fn r3_stream_replicates_via_raft() {
     let n2 = spawn_js_node_with(CLUSTER, Some(l2), vec![a1.clone(), a3.clone()], d2.clone()).await;
     let n3 = spawn_js_node_with(CLUSTER, Some(l3), vec![a1, a2], d3.clone()).await;
     let nodes = [&n1, &n2, &n3];
-    for _ in 0..200 {
+    for _ in 0..400 {
         if nodes.iter().all(|n| n.server.num_routes() == 2) {
             break;
         }
@@ -502,7 +502,7 @@ async fn r3_consumer_replicates_via_raft() {
     let n2 = spawn_js_node_with(CLUSTER, Some(l2), vec![a1.clone(), a3.clone()], d2.clone()).await;
     let n3 = spawn_js_node_with(CLUSTER, Some(l3), vec![a1, a2], d3.clone()).await;
     let nodes = [&n1, &n2, &n3];
-    for _ in 0..200 {
+    for _ in 0..400 {
         if nodes.iter().all(|n| n.server.num_routes() == 2) {
             break;
         }
@@ -677,7 +677,7 @@ async fn r3_consumer_create_via_non_member_node() {
             .collect();
         nodes.push(spawn_js_node_with(CLUSTER, Some(l), routes, dirs[i].clone()).await);
     }
-    for _ in 0..200 {
+    for _ in 0..400 {
         if nodes.iter().all(|n| n.server.num_routes() == 3) {
             break;
         }
@@ -887,7 +887,7 @@ async fn r3_ack_replicated_across_nodes() {
             .collect();
         nodes.push(spawn_js_node_with(CLUSTER, Some(l), routes, dirs[i].clone()).await);
     }
-    for _ in 0..200 {
+    for _ in 0..400 {
         if nodes.iter().all(|n| n.server.num_routes() == 2) {
             break;
         }

@@ -317,21 +317,31 @@ pub fn normalize_url(url: &str) -> Option<String> {
     Some(u.to_string())
 }
 
-/// Spawn a route dial loop. A plain (non-async) wrapper so the Send
-/// inference of steady_route's future does not recurse through
-/// dial_loop → handle_route → steady_route (the chained pool dial is
-/// spawned from inside the steady loop's PONG arm).
+/// Spawn a CHAINED pool dial loop (pool slot beyond the first). A plain
+/// (non-async) wrapper so the Send inference of steady_route's future
+/// does not recurse through route_dial → handle_route → steady_route
+/// (chained dials are spawned from inside the steady loop).
 fn spawn_route_dial(server: Arc<Server>, addr: String) {
     tokio::spawn(async move {
-        dial_loop(server, addr).await;
+        route_dial(server, addr, true).await;
     });
 }
 
-/// Outbound route: connect, serve until the connection drops, retry forever.
-/// Also drives route pooling: a registered solicited conn chains the next
-/// pool dial from its first PONG (Go's startNewRoute), spawning this same
-/// loop; when the remote's pool is already full, the loop exits cleanly.
+/// Outbound route for a CONFIGURED remote: connect, serve until the
+/// connection drops, redial FOREVER. A configured loop must never exit:
+/// when both nodes dial each other, dedup can transiently leave the pair
+/// with only the inbound conn — and if that conn dies right after this
+/// loop's capacity check saw it, an exited loop would strand the pair
+/// with no dialer at all (observed on CI as a stuck [1,1,0] mesh). A
+/// full pool just means "probe again later".
 pub async fn dial_loop(server: Arc<Server>, addr: String) {
+    route_dial(server, addr, false).await;
+}
+
+/// Shared dial loop. `chained` dials (extra pool slots) exit when the
+/// remote's pool is already full — a racing chained dial or the peer's
+/// own conn holds the slot, and that conn's supervisor redials on death.
+async fn route_dial(server: Arc<Server>, addr: String, chained: bool) {
     loop {
         match TcpStream::connect(&addr).await {
             Ok(stream) => {
@@ -362,8 +372,13 @@ pub async fn dial_loop(server: Arc<Server>, addr: String) {
                 match result {
                     // The remote's pool is full — this dialer is surplus
                     // (a racing chained dial or an inbound conn already
-                    // occupies every slot). Exit without retrying.
-                    Ok(false) => break,
+                    // occupies every slot). Chained dials exit; a
+                    // configured remote keeps probing (see dial_loop).
+                    Ok(false) => {
+                        if chained {
+                            break;
+                        }
+                    }
                     Ok(true) => {}
                     // A racing chained pool dial can lose the free-slot
                     // claim and get duplicate-rejected; retry quickly so
