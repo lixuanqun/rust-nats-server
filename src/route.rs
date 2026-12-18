@@ -500,6 +500,8 @@ async fn route_dial(
     // c.route.url.User).
     let (dial_addr, url_creds) = split_route_addr(&addr);
     let creds = dial_creds(&server, url_creds);
+    // Redial attempt counter — feeds the decorrelated jitter below.
+    let mut attempt: u64 = 0;
     loop {
         match TcpStream::connect(&dial_addr).await {
             Ok(stream) => {
@@ -577,17 +579,31 @@ async fn route_dial(
                 tracing::debug!(%addr, error = %e, "route dial failed, retrying");
             }
         }
-        // Jittered redial (Go randomizes its route reconnect delays for
-        // the same reason): when both nodes dial each other, duplicate
-        // dedup can transiently drop BOTH directions, and identical retry
-        // phases would just re-collide — the jitter breaks the symmetry
-        // so the next round lands in the peer's empty-map window.
-        let jitter = SystemTime::now()
+        // Jittered redial — see redial_jitter_ms for why the jitter must
+        // be decorrelated per node (Go randomizes its reconnect delays
+        // for the same anti-phase-lock reason).
+        attempt = attempt.wrapping_add(1);
+        let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.subsec_millis() as u64 % 1500)
+            .map(|d| d.subsec_nanos() as u64)
             .unwrap_or(0);
+        let jitter = redial_jitter_ms(&server.server_id, attempt, nanos);
         tokio::time::sleep(REDIAL_DELAY + Duration::from_millis(jitter)).await;
     }
+}
+
+/// Redial jitter in 0..1500ms. A pure wall-clock jitter does NOT
+/// decorrelate two nodes: a mutual-dial annihilation closes both dials
+/// at the SAME instant, so both loops sample (nearly) the same subsec
+/// value, pick the same jitter, wake together and re-collide — observed
+/// on CI as mesh waits timing out (the B14 livelock fix mitigated but
+/// did not break the symmetry). Mixing in a per-server constant
+/// (server_id hash) and the attempt counter spreads the wake phases
+/// over the whole window by construction (Go mixes in rand.Int63n).
+fn redial_jitter_ms(server_id: &str, attempt: u64, nanos: u64) -> u64 {
+    let seed = (fnv32a(server_id.as_bytes()) as u64).rotate_left(16);
+    let mix = nanos ^ seed ^ attempt.wrapping_mul(0x9E3779B97F4A7C15);
+    (mix >> 21) % 1500
 }
 
 pub async fn accept_routes(server: Arc<Server>, listener: TcpListener) -> std::io::Result<()> {
@@ -2550,6 +2566,25 @@ mod tests {
         assert_eq!(fnv32a(b""), 0x811c9dc5);
         assert_eq!(fnv32a(b"a"), 0xe40c292c);
         assert_eq!(fnv32a(b"foobar"), 0xbf9cf968);
+    }
+
+    #[test]
+    fn redial_jitter_decorrelates_nodes() {
+        // Two nodes hitting the redial point at the SAME instant (same
+        // nanos, same attempt) must pick DIFFERENT jitters — the whole
+        // point of mixing in the per-server seed (CI livelock: identical
+        // wall-clock jitter re-collided mutual dials forever).
+        let a = redial_jitter_ms("NRSA0000000000000A", 1, 123_456_789);
+        let b = redial_jitter_ms("NRSB0000000000000B", 1, 123_456_789);
+        assert_ne!(a, b, "same-instant jitter must differ per node");
+        // Successive attempts on one node also spread out.
+        let js: Vec<u64> = (1..=32)
+            .map(|n| redial_jitter_ms("NRSA0000000000000A", n, 999))
+            .collect();
+        let distinct: std::collections::HashSet<u64> = js.iter().copied().collect();
+        assert!(distinct.len() >= 24, "attempt spread too small: {:?}", js);
+        // Always inside the documented window.
+        assert!(js.iter().all(|j| *j < 1500) && a < 1500 && b < 1500);
     }
 
     #[test]
