@@ -40,24 +40,27 @@ diagnostic):
 
 | Metric | rust-nats-server | Go nats-server v2.16-dev |
 |---|---|---|
-| Throughput, 128B pub→sub | 1.15M msgs/s | **2.44M msgs/s** |
-| Throughput, 1KB pub→sub | 663k msgs/s (647 MB/s) | 692k msgs/s (676 MB/s) |
+| Throughput, 128B pub→sub | 1.19M msgs/s | **2.27M msgs/s** |
+| Throughput, 1KB pub→sub | 625k msgs/s (611 MB/s) | 699k msgs/s (683 MB/s) |
 | Ingest diagnostic, 128B pub-only | 2.0M msgs/s | **4.2M msgs/s** |
-| Request/reply avg | **85 µs** | 93 µs |
-| Request/reply p50 | **79 µs** | 85 µs |
-| Request/reply p99 | **147 µs** | 169 µs |
-| Request/reply max | **1.2 ms** | 1.4 ms |
+| Request/reply avg | **82 µs** | 89 µs |
+| Request/reply p50 | **78 µs** | 84 µs |
+| Request/reply p99 | **130 µs** | 151 µs |
+| Request/reply max | **0.8 ms** | 1.2 ms |
 
-Takeaways: parity at 1KB payloads and ~10% lower round-trip latency
-(avg/p50/p99). Go's mature write path still leads ~2.1x on small-message
-fanout; the pub-only diagnostic shows the gap is mostly INGEST-side
-(parse-to-match before any delivery): the latest round (atomic link-count
-gates skipping empty-subsystem locks, direct sender counters without the
-clients-map lookup, thread-local match-buffer reuse) lifted ingest +25%
-(1.6→2.0M/s) and 128B pub→sub +12%; an earlier round (Arc-shared
-subscriptions + frames built directly into their final buffer) added
-16–23%. Closing the remaining gap needs architectural work (borrowed
-parse buffers to remove the per-message subject/payload allocations;
+Takeaways: near-parity at 1KB payloads, ~8–14% lower round-trip latency
+and a ~1.5x better worst case. Go's mature write path still leads ~1.9x
+on small-message fanout; the pub-only diagnostic shows the gap is mostly
+INGEST-side (parse-to-match before any delivery). Optimization history
+(all measured with this alternating best-of-N protocol): Arc-shared
+subscriptions + frames built directly into their final buffer added
+16–23%; the atomic-gate/direct-counter/match-reuse round lifted ingest
++25% (1.6→2.0M/s) and 128B pub→sub +12%; the delivery de-locking round
+(subscriptions carry their conn state — the pub→sub path went from 4
+RwLocks to 1, routes/leaves locks only when links exist) was throughput-
+flat but consistently tightened the tail (p99 −12%, best max 0.8ms).
+Closing the remaining gap needs architectural work (borrowed parse
+buffers to remove the per-message subject/payload allocations;
 same-task write batching to remove the per-delivery channel handoff).
 Numbers vary with environment — treat these as a baseline, not a verdict.
 

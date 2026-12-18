@@ -259,7 +259,10 @@ async fn run_session<S>(
                         server.unsubscribe(&account, &old.subject, cid, &sid);
                         cs.num_subs.fetch_sub(1, Ordering::Relaxed);
                     }
-                    let sub = Subscription::new(cid, sid.clone(), subject, queue);
+                    let mut sub = Subscription::new(cid, sid.clone(), subject, queue);
+                    // B24: capture the conn state so delivery never takes
+                    // the clients-map lock (this task holds the Arc).
+                    sub.client = Some(cs.clone());
                     match server.subscribe(&account, sub.clone()) {
                         Ok(()) => {
                             cs.num_subs.fetch_add(1, Ordering::Relaxed);

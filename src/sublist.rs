@@ -26,6 +26,13 @@ pub struct Subscription {
     /// Queue-group weight. Always 1 for client subscriptions; route
     /// interest entries carry the peer's advertised member count.
     pub weight: u64,
+    /// B24: the owning client's state, captured at SUB time so delivery
+    /// never touches the clients map (one less RwLock + hash lookup per
+    /// delivered message). None for remote-interest entries (route/leaf/
+    /// gateway/MQTT sublists) — those never reach the client deliver path;
+    /// deliver() falls back to a map lookup if it is ever None on a
+    /// client sub (defensive, keeps correctness independent of capture).
+    pub client: Option<Arc<crate::server::ClientState>>,
 }
 
 impl Subscription {
@@ -38,6 +45,7 @@ impl Subscription {
             max_msgs: None,
             delivered: Arc::new(AtomicU64::new(0)),
             weight: 1,
+            client: None,
         }
     }
 }

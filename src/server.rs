@@ -33,6 +33,7 @@ pub type RouteDebugRow = (String, u16, bool, Option<String>, Vec<(String, String
 
 /// Per-connection state and counters, shared between the client task,
 /// the routing core and the HTTP monitor.
+#[derive(Debug)]
 pub struct ClientState {
     pub cid: u64,
     pub addr: SocketAddr,
@@ -1583,9 +1584,15 @@ impl Server {
             self.fanout_to_mqtt(account, subject, frame_subject, payload);
             return 0;
         }
-        let routes = self.routes.read().unwrap();
-        let clients = self.clients.read().unwrap();
-        let leaves = self.leaves.read().unwrap();
+        // B24: the routes/leaves locks are taken ONLY when the atomic
+        // mirrors say the maps are non-empty, and the clients map left
+        // this path entirely — subscriptions carry their conn state
+        // (captured at SUB time), so a standalone pub→sub delivery takes
+        // exactly ONE lock (the account sublist) per message.
+        let routes =
+            (self.route_len.load(Ordering::Relaxed) > 0).then(|| self.routes.read().unwrap());
+        let leaves =
+            (self.leaf_len.load(Ordering::Relaxed) > 0).then(|| self.leaves.read().unwrap());
 
         let mut delivered = 0u64;
         let mut out_bytes = 0u64;
@@ -1595,21 +1602,12 @@ impl Server {
 
         // Local plain subscribers always get a copy.
         for s in &m.plain {
-            let n = deliver(
-                self,
-                account,
-                &clients,
-                s,
-                frame_subject,
-                reply,
-                headers,
-                payload,
-            );
+            let n = deliver(self, account, s, frame_subject, reply, headers, payload);
             delivered += (n > 0) as u64;
             out_bytes += n;
         }
 
-        if !m.queues.is_empty() || !routes.is_empty() || !leaves.is_empty() {
+        if !m.queues.is_empty() || routes.is_some() || leaves.is_some() {
             // Per-route forwarding plan: (has_plain_interest, picked_queues).
             let mut plan: HashMap<u64, (bool, Vec<String>)> = HashMap::new();
             // Remote queue interest: queue name -> [(route_id, weight)].
@@ -1618,7 +1616,7 @@ impl Server {
             let mut leaf_plain: HashMap<u64, Arc<Leaf>> = HashMap::new();
             let mut leaf_q: HashMap<String, Vec<(u64, u64)>> = HashMap::new();
             let mut qnames: Vec<String> = Vec::new();
-            for r in routes.values() {
+            for r in routes.iter().flat_map(|rm| rm.values()) {
                 let ri = r.match_interest(account, subject);
                 if ri.has_plain {
                     plan.entry(r.id).or_insert((false, Vec::new())).0 = true;
@@ -1630,7 +1628,7 @@ impl Server {
                     remote_q.entry(qname).or_default().push((r.id, w));
                 }
             }
-            for l in leaves.values() {
+            for l in leaves.iter().flat_map(|lm| lm.values()) {
                 if Some(l.id) == origin_leaf || l.account != account {
                     continue;
                 }
@@ -1670,7 +1668,6 @@ impl Server {
                     let n = deliver(
                         self,
                         account,
-                        &clients,
                         &locals[pick as usize],
                         frame_subject,
                         reply,
@@ -1715,7 +1712,7 @@ impl Server {
             // Headers only travel to peers that advertised headers:true —
             // for others they are stripped, matching Go's fallback.
             for (rid, (_, queues)) in plan.iter() {
-                if let Some(r) = routes.get(rid) {
+                if let Some(r) = routes.as_ref().and_then(|rm| rm.get(rid)) {
                     // Dedicated per-account conns omit the account token
                     // (Go: processMsgResults appends acc.Name only when
                     // the target route's accName is empty). Interest on
@@ -1751,7 +1748,7 @@ impl Server {
                 if leaf_plain.contains_key(lid) {
                     continue;
                 }
-                if let Some(l) = leaves.get(lid) {
+                if let Some(l) = leaves.as_ref().and_then(|lm| lm.get(lid)) {
                     let frame = lmsg_frame(frame_subject, reply, hdrs, payload, qs, l.peer_headers);
                     l.note_out(frame.len() as u64);
                     self.acc_note_out(account, payload.len() as u64, AccClass::Leaf);
@@ -2126,12 +2123,11 @@ impl Server {
         if m.is_empty() {
             return Vec::new();
         }
-        let clients = self.clients.read().unwrap();
         let mut delivered = 0u64;
         let mut out_bytes = 0u64;
         let mut delivered_q: Vec<String> = Vec::new();
         for s in &m.plain {
-            let n = deliver(self, account, &clients, s, subject, reply, headers, payload);
+            let n = deliver(self, account, s, subject, reply, headers, payload);
             delivered += (n > 0) as u64;
             out_bytes += n;
         }
@@ -2144,7 +2140,6 @@ impl Server {
                 let n = deliver(
                     self,
                     account,
-                    &clients,
                     &members[idx],
                     subject,
                     reply,
@@ -2861,11 +2856,13 @@ fn rfc3339_utc(t: SystemTime) -> String {
 /// Deliver one message frame. Returns the number of bytes written to the
 /// outbound queue (0 if not delivered). With headers, an HMSG frame is
 /// built (`HMSG subject sid [reply] hdrLen totalLen`), otherwise MSG.
+/// B24: the target's ClientState rides the subscription itself (captured
+/// at SUB time) — the clients map is only a defensive fallback, so the
+/// hot path takes no lock and does no hash lookup here.
 #[allow(clippy::too_many_arguments)]
 fn deliver(
     server: &Server,
     account: &str,
-    clients: &HashMap<u64, Arc<ClientState>>,
     sub: &Subscription,
     subject: &str,
     reply: Option<&str>,
@@ -2877,6 +2874,13 @@ fn deliver(
             return 0;
         }
     }
+    let cs: Arc<ClientState> = match &sub.client {
+        Some(cs) => Arc::clone(cs),
+        None => match server.clients.read().unwrap().get(&sub.client_id) {
+            Some(cs) => Arc::clone(cs),
+            None => return 0,
+        },
+    };
     // Build the frame directly into its final buffer with manual byte
     // pushes — one allocation, no formatting machinery (hot path).
     let hlen = headers.map(|h| h.len()).unwrap_or(0);
@@ -2917,28 +2921,25 @@ fn deliver(
     frame.extend_from_slice(b"\r\n");
     let n = frame.len() as u64;
 
-    match clients.get(&sub.client_id) {
-        Some(cs) => match cs.tx.try_send(Bytes::from(frame)) {
-            Ok(()) => {
-                cs.out_msgs.fetch_add(1, Ordering::Relaxed);
-                cs.out_bytes.fetch_add(n, Ordering::Relaxed);
-                if sub.max_msgs.is_some() {
-                    sub.delivered.fetch_add(1, Ordering::Relaxed);
-                }
-                // /accstatz: client deliveries feed the account totals
-                // (Go: dlvMsgs++ with no breakdown bucket for CLIENT).
-                server.acc_note_out(account, payload.len() as u64, AccClass::Client);
-                n
+    match cs.tx.try_send(Bytes::from(frame)) {
+        Ok(()) => {
+            cs.out_msgs.fetch_add(1, Ordering::Relaxed);
+            cs.out_bytes.fetch_add(n, Ordering::Relaxed);
+            if sub.max_msgs.is_some() {
+                sub.delivered.fetch_add(1, Ordering::Relaxed);
             }
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                cs.slow_consumers.fetch_add(1, Ordering::Relaxed);
-                server.acc_note_slow(account);
-                tracing::warn!(cid = sub.client_id, "slow consumer, dropping message");
-                0
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => 0,
-        },
-        None => 0,
+            // /accstatz: client deliveries feed the account totals
+            // (Go: dlvMsgs++ with no breakdown bucket for CLIENT).
+            server.acc_note_out(account, payload.len() as u64, AccClass::Client);
+            n
+        }
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            cs.slow_consumers.fetch_add(1, Ordering::Relaxed);
+            server.acc_note_slow(account);
+            tracing::warn!(cid = sub.client_id, "slow consumer, dropping message");
+            0
+        }
+        Err(mpsc::error::TrySendError::Closed(_)) => 0,
     }
 }
 
