@@ -2023,7 +2023,7 @@ async fn connect_urls_propagate_and_push_async_info() {
     let mut line = String::new();
     br.read_line(&mut line).await.unwrap();
     assert!(line.starts_with("INFO "), "{}", line);
-    let v: serde_json::Value = serde_json::from_str(line["INFO ".len()..].trim()).unwrap();
+    let v: serde_json::Value = serde_json::from_str(line.strip_prefix("INFO ").unwrap().trim()).unwrap();
     let urls: Vec<String> = v["connect_urls"]
         .as_array()
         .expect("own URL must be advertised")
@@ -2065,7 +2065,7 @@ async fn connect_urls_propagate_and_push_async_info() {
             .expect("no async INFO arrived")
             .unwrap();
         if line.starts_with("INFO ") {
-            let v: serde_json::Value = serde_json::from_str(line["INFO ".len()..].trim()).unwrap();
+            let v: serde_json::Value = serde_json::from_str(line.strip_prefix("INFO ").unwrap().trim()).unwrap();
             let n = v["connect_urls"].as_array().map(|a| a.len()).unwrap_or(0);
             if n == 2 {
                 merged = Some(v);
@@ -2094,7 +2094,7 @@ async fn connect_urls_propagate_and_push_async_info() {
     let mut br2 = BufReader::new(rd2);
     let mut l2 = String::new();
     br2.read_line(&mut l2).await.unwrap();
-    let v2: serde_json::Value = serde_json::from_str(l2["INFO ".len()..].trim()).unwrap();
+    let v2: serde_json::Value = serde_json::from_str(l2.strip_prefix("INFO ").unwrap().trim()).unwrap();
     let mut urls2: Vec<String> = v2["connect_urls"]
         .as_array()
         .unwrap()
