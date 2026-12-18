@@ -468,3 +468,292 @@ async fn gatewayz_reports_both_directions() {
         .sum();
     assert!(inb >= 1, "east in_msgs did not advance: {}", body);
 }
+
+// ---------------------------------------------------------------------------
+// B20: /accstatz + /leafz monitoring endpoints
+// ---------------------------------------------------------------------------
+
+/// Read lines until PONG (skipping any MSG/payload lines) so the server
+/// has provably processed everything sent before it.
+async fn drain_to_pong(r: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) {
+    loop {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), r.read_line(&mut line))
+            .await
+            .expect("pong timed out")
+            .unwrap();
+        if line.is_empty() || line.starts_with("PONG") {
+            return;
+        }
+    }
+}
+
+/// Read one MSG (header + payload) from a raw client stream.
+async fn read_one_msg(r: &mut BufReader<tokio::net::tcp::OwnedReadHalf>) -> (String, String) {
+    loop {
+        let mut line = String::new();
+        tokio::time::timeout(Duration::from_secs(5), r.read_line(&mut line))
+            .await
+            .expect("msg timed out")
+            .unwrap();
+        if line.starts_with("MSG ") {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            let subject = parts[1].to_string();
+            let nbytes: usize = parts.last().unwrap().trim().parse().unwrap();
+            let mut payload = vec![0u8; nbytes];
+            r.read_exact(&mut payload).await.unwrap();
+            let mut crlf = [0u8; 2];
+            r.read_exact(&mut crlf).await.unwrap();
+            return (subject, String::from_utf8(payload).unwrap());
+        }
+    }
+}
+
+/// /accstatz: Go's HandleAccountStatz shape — per-account totals with the
+/// routes/leafs/gateways breakdowns; `name` falls back to the account
+/// name; accounts without local conns/leafs are skipped unless
+/// `?unused=true`. Field set verified against a REAL Go server (golden
+/// comparison during B20 development).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn accstatz_reports_account_traffic() {
+    let (cport, mport, _srv) = spawn_mon_node("accstatz", vec![]).await;
+    let (mut r, mut w) = raw_connect(cport).await;
+    w.write_all(b"SUB acc.st 1\r\n").await.unwrap();
+    for i in 0..3 {
+        w.write_all(format!("PUB acc.st 2\r\nm{}\r\n", i).as_bytes())
+            .await
+            .unwrap();
+    }
+    w.write_all(b"PING\r\n").await.unwrap();
+    w.flush().await.unwrap();
+    drain_to_pong(&mut r).await;
+
+    for _ in 0..100 {
+        let (_, body) = http_get(mport, "/accstatz").await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(v.get("server_id").is_some() && v.get("now").is_some());
+        if let Some(g) = v["account_statz"]
+            .as_array()
+            .and_then(|a| a.iter().find(|e| e["acc"] == "$G"))
+        {
+            if g["received"]["msgs"].as_u64().unwrap_or(0) >= 3 {
+                assert_eq!(g["conns"].as_u64(), Some(1));
+                assert_eq!(g["leafnodes"].as_u64(), Some(0));
+                assert_eq!(g["total_conns"].as_u64(), Some(1));
+                assert_eq!(g["name"].as_str(), Some("$G"));
+                assert!(g["num_subscriptions"].as_u64().unwrap_or(0) >= 1);
+                assert_eq!(g["received"]["msgs"].as_u64(), Some(3));
+                assert_eq!(g["received"]["bytes"].as_u64(), Some(6));
+                // Echo deliveries back to the publishing client.
+                assert_eq!(g["sent"]["msgs"].as_u64(), Some(3));
+                assert_eq!(g["sent"]["bytes"].as_u64(), Some(6));
+                for k in ["gateways", "routes", "leafs"] {
+                    assert_eq!(g["sent"][k]["msgs"].as_u64(), Some(0), "sent.{}", k);
+                    assert_eq!(g["sent"][k]["bytes"].as_u64(), Some(0), "sent.{}.bytes", k);
+                    assert_eq!(g["received"][k]["msgs"].as_u64(), Some(0), "recv.{}", k);
+                    assert_eq!(
+                        g["received"][k]["bytes"].as_u64(),
+                        Some(0),
+                        "recv.{}.bytes",
+                        k
+                    );
+                }
+                assert_eq!(g["slow_consumers"].as_u64(), Some(0));
+                // ?unused=true is a superset (same $G entry present).
+                let (_, body2) = http_get(mport, "/accstatz?unused=true").await;
+                let v2: serde_json::Value = serde_json::from_str(&body2).unwrap();
+                assert!(v2["account_statz"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|e| e["acc"] == "$G"));
+                assert!(
+                    v2["account_statz"].as_array().unwrap().len()
+                        >= v["account_statz"].as_array().unwrap().len()
+                );
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("/accstatz never reported the expected $G counters");
+}
+
+/// /leafz: Go's HandleLeafz shape (hub + spoke), incl. `?subs=1` and
+/// `?acc=` filters, the is_spoke role flag, the "not supported"
+/// compression default, and the cross-hop leafs breakdown in /accstatz
+/// on BOTH sides of the link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn leafz_reports_leafnodes_and_cross_traffic() {
+    use rust_nats_server::leaf::{
+        accept_leaves, dial_loop as leaf_dial_loop, resolve_spoke_auth, split_leaf_url,
+    };
+
+    // Hub: clients + monitor + leafnode listener.
+    let cl = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_cport = cl.local_addr().unwrap().port();
+    let ml = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_mport = ml.local_addr().unwrap().port();
+    let ll = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hub_lport = ll.local_addr().unwrap().port();
+    let hub = Server::new(Options {
+        monitor_port: Some(hub_mport),
+        leaf_listen: Some(hub_lport),
+        // Hub and spoke MUST differ: same cluster name is rejected
+        // ("LeafNode Has Same Cluster Name", Go parity).
+        cluster_name: "b20hub".to_string(),
+        ..Default::default()
+    });
+    {
+        let s = std::sync::Arc::clone(&hub);
+        tokio::spawn(async move {
+            let _ = s.serve(cl).await;
+        });
+        let s = std::sync::Arc::clone(&hub);
+        tokio::spawn(async move {
+            let _ = serve_http(s, ml).await;
+        });
+        let s = std::sync::Arc::clone(&hub);
+        tokio::spawn(async move {
+            let _ = accept_leaves(s, ll).await;
+        });
+    }
+
+    // Spoke: clients + monitor, dials the hub.
+    let cl2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let spoke_cport = cl2.local_addr().unwrap().port();
+    let ml2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let spoke_mport = ml2.local_addr().unwrap().port();
+    let spoke = Server::new(Options {
+        monitor_port: Some(spoke_mport),
+        cluster_name: "b20spoke".to_string(),
+        leaf_remotes: vec![format!("nats-leaf://127.0.0.1:{}", hub_lport)],
+        ..Default::default()
+    });
+    {
+        let s = std::sync::Arc::clone(&spoke);
+        tokio::spawn(async move {
+            let _ = s.serve(cl2).await;
+        });
+        let s = std::sync::Arc::clone(&spoke);
+        tokio::spawn(async move {
+            let _ = serve_http(s, ml2).await;
+        });
+    }
+    for url in &spoke.opts.leaf_remotes {
+        let (addr, creds) = split_leaf_url(url).unwrap();
+        let auth = resolve_spoke_auth(&spoke.opts, creds).unwrap();
+        let s = std::sync::Arc::clone(&spoke);
+        tokio::spawn(async move {
+            leaf_dial_loop(s, addr, auth).await;
+        });
+    }
+
+    // Spoke client subscribes; its interest must show up on the hub's
+    // leaf conn.
+    let (mut sr, mut sw) = raw_connect(spoke_cport).await;
+    sw.write_all(b"SUB lz.test 1\r\nPING\r\n").await.unwrap();
+    sw.flush().await.unwrap();
+    drain_to_pong(&mut sr).await;
+
+    let mut leaf0 = serde_json::Value::Null;
+    for _ in 0..100 {
+        let (_, body) = http_get(hub_mport, "/leafz?subs=1").await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(v.get("server_id").is_some() && v.get("now").is_some());
+        if v["leafnodes"].as_u64().unwrap_or(0) == 1
+            && v["leafs"][0]["subscriptions"].as_u64().unwrap_or(0) >= 1
+        {
+            leaf0 = v["leafs"][0].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!leaf0.is_null(), "hub /leafz never showed the spoke's sub");
+    assert_eq!(leaf0["is_spoke"].as_bool(), Some(false));
+    assert_eq!(leaf0["account"].as_str(), Some("$G"));
+    assert_eq!(leaf0["ip"].as_str(), Some("127.0.0.1"));
+    assert!(leaf0["port"].as_u64().unwrap_or(0) > 0);
+    assert_eq!(leaf0["compression"].as_str(), Some("not supported"));
+    assert!(!leaf0["name"].as_str().unwrap_or("").is_empty());
+    assert!(leaf0["subscriptions_list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s.as_str() == Some("lz.test")));
+    assert!(leaf0.get("in_msgs").is_some() && leaf0.get("out_bytes").is_some());
+
+    // Filters: acc match / no match.
+    let (_, body) = http_get(hub_mport, "/leafz?acc=$G").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["leafnodes"].as_u64(), Some(1));
+    let (_, body) = http_get(hub_mport, "/leafz?acc=NOPE").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["leafnodes"].as_u64(), Some(0));
+    // Spoke side: it dialed, so is_spoke = true.
+    let (_, body) = http_get(spoke_mport, "/leafz").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["leafnodes"].as_u64(), Some(1));
+    assert_eq!(v["leafs"][0]["is_spoke"].as_bool(), Some(true));
+
+    // Hub publishes -> crosses the leaf link -> spoke client receives.
+    let (_hr, mut hw) = raw_connect(hub_cport).await;
+    hw.write_all(b"PUB lz.test 5\r\nhello\r\nPING\r\n")
+        .await
+        .unwrap();
+    hw.flush().await.unwrap();
+    let (subject, payload) = read_one_msg(&mut sr).await;
+    assert_eq!(subject, "lz.test");
+    assert_eq!(payload, "hello");
+
+    // Counters: hub leaf out_msgs + accstatz sent.leafs; spoke leaf
+    // in_msgs + accstatz received.leafs (and its own client delivery).
+    let mut ok_hub = false;
+    let mut ok_spoke = false;
+    for _ in 0..100 {
+        if !ok_hub {
+            let (_, body) = http_get(hub_mport, "/leafz").await;
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let (_, abody) = http_get(hub_mport, "/accstatz").await;
+            let a: serde_json::Value = serde_json::from_str(&abody).unwrap();
+            let g = a["account_statz"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["acc"] == "$G")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            if v["leafs"][0]["out_msgs"].as_u64().unwrap_or(0) >= 1
+                && g["sent"]["leafs"]["msgs"].as_u64().unwrap_or(0) >= 1
+                && g["sent"]["msgs"].as_u64().unwrap_or(0) >= 1
+            {
+                ok_hub = true;
+            }
+        }
+        if !ok_spoke {
+            let (_, body) = http_get(spoke_mport, "/leafz").await;
+            let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let (_, abody) = http_get(spoke_mport, "/accstatz").await;
+            let a: serde_json::Value = serde_json::from_str(&abody).unwrap();
+            let g = a["account_statz"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["acc"] == "$G")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            if v["leafs"][0]["in_msgs"].as_u64().unwrap_or(0) >= 1
+                && g["received"]["leafs"]["msgs"].as_u64().unwrap_or(0) >= 1
+                && g["received"]["msgs"].as_u64().unwrap_or(0) >= 1
+                && g["sent"]["msgs"].as_u64().unwrap_or(0) >= 1
+            {
+                ok_spoke = true;
+            }
+        }
+        if ok_hub && ok_spoke {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("cross-hop counters never reached expectations (hub={ok_hub}, spoke={ok_spoke})");
+}

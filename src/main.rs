@@ -14,7 +14,8 @@ OPTIONS:
     -p, --port <PORT>           Port to listen on (default: 4222)
     -H, --host <HOST>           Host/address to bind (default: 0.0.0.0)
     -m, --monitor <PORT>        Enable HTTP monitoring on PORT
-                                (/varz /connz /subsz /healthz)
+                                (/varz /connz /subsz /routez /gatewayz
+                                 /leafz /accstatz /healthz)
         --auth <TOKEN>          Require TOKEN in the client's CONNECT
         --user <CRED>           Add a user credential (repeatable):
                             NAME:PASS (global account $G) or

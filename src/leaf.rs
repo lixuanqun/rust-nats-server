@@ -110,6 +110,19 @@ pub struct Leaf {
     /// Loop-detection subject we advertised to this leaf. If it arrives
     /// back as an `LS+`, the topology loops and the link is closed.
     pub lds: String,
+    /// Peer TCP address for /leafz.
+    pub peer_ip: String,
+    pub peer_port: u16,
+    /// WE dialed this leaf (Go: isSpokeLeafNode — /leafz `is_spoke`).
+    pub is_spoke: bool,
+    /// Negotiated compression mode for /leafz ("" when plain).
+    pub compression: String,
+    /// Per-conn message counters (Go's c.inMsgs/outMsgs — /leafz fields;
+    /// messages only, never LS±/PING control frames).
+    pub in_msgs: std::sync::atomic::AtomicU64,
+    pub out_msgs: std::sync::atomic::AtomicU64,
+    pub in_bytes: std::sync::atomic::AtomicU64,
+    pub out_bytes: std::sync::atomic::AtomicU64,
     tx: mpsc::Sender<Bytes>,
     /// Interest advertised by the leaf for its bound account.
     interest: RwLock<Sublist>,
@@ -119,12 +132,16 @@ pub struct Leaf {
 }
 
 impl Leaf {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         id: u64,
         remote_name: String,
         peer_headers: bool,
         account: String,
         lds: String,
+        peer: std::net::SocketAddr,
+        is_spoke: bool,
+        compression: String,
         tx: mpsc::Sender<Bytes>,
     ) -> Self {
         Self {
@@ -133,10 +150,51 @@ impl Leaf {
             peer_headers,
             account,
             lds,
+            peer_ip: peer.ip().to_string(),
+            peer_port: peer.port(),
+            is_spoke,
+            compression,
+            in_msgs: std::sync::atomic::AtomicU64::new(0),
+            out_msgs: std::sync::atomic::AtomicU64::new(0),
+            in_bytes: std::sync::atomic::AtomicU64::new(0),
+            out_bytes: std::sync::atomic::AtomicU64::new(0),
             tx,
             interest: RwLock::new(Sublist::default()),
             remote_subs: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Count a received leaf message (LMSG/HMSG payload+headers bytes).
+    pub fn note_in(&self, bytes: u64) {
+        use std::sync::atomic::Ordering;
+        self.in_msgs.fetch_add(1, Ordering::Relaxed);
+        self.in_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Count a sent leaf message frame.
+    pub fn note_out(&self, bytes: u64) {
+        use std::sync::atomic::Ordering;
+        self.out_msgs.fetch_add(1, Ordering::Relaxed);
+        self.out_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// Number of subscriptions this leaf advertised (Go: len(ln.subs)).
+    pub fn sub_count(&self) -> usize {
+        self.remote_subs.read().unwrap().len()
+    }
+
+    /// The advertised subjects (for /leafz?subs=1; queue members show as
+    /// `subject queue`, mirroring the interest keys).
+    pub fn subscription_list(&self) -> Vec<String> {
+        self.remote_subs
+            .read()
+            .unwrap()
+            .values()
+            .map(|s| match &s.queue {
+                Some(q) => format!("{} {}", s.subject, q),
+                None => s.subject.clone(),
+            })
+            .collect()
     }
 
     /// Detailed interest for a concrete subject (plain + queue weights).
@@ -437,6 +495,10 @@ async fn handle_leaf_accept(
 ) -> Result<(), String> {
     let start = Instant::now();
     let leaf_id = server.next_leaf_id();
+    // Peer address for /leafz (captured before any TLS upgrade).
+    let peer = stream
+        .peer_addr()
+        .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap());
     // Fresh per-connection nonce whenever any leaf credential check could
     // apply (token/user-pass, nkey list, or JWT operators), Go parity.
     let nonce = if hub_auth_active(&server.opts) {
@@ -464,10 +526,12 @@ async fn handle_leaf_accept(
         .map_err(|e| format!("cannot flush leafnode INFO: {}", e))?;
     match &server.leaf_tls_acceptor {
         Some(acc) => match acc.accept(stream).await {
-            Ok(tls) => hub_handshake(&server, tls, leaf_id, &advertise_url, nonce, start).await,
+            Ok(tls) => {
+                hub_handshake(&server, tls, leaf_id, peer, &advertise_url, nonce, start).await
+            }
             Err(e) => Err(format!("leafnode TLS handshake failed: {}", e)),
         },
-        None => hub_handshake(&server, stream, leaf_id, &advertise_url, nonce, start).await,
+        None => hub_handshake(&server, stream, leaf_id, peer, &advertise_url, nonce, start).await,
     }
 }
 
@@ -481,6 +545,7 @@ async fn hub_handshake<S>(
     server: &Server,
     mut stream: S,
     leaf_id: u64,
+    peer: std::net::SocketAddr,
     advertise_url: &str,
     nonce: Option<String>,
     start: Instant,
@@ -512,6 +577,7 @@ where
             server,
             stream,
             leaf_id,
+            peer,
             None,
             leftover,
             SpokeAuth::None,
@@ -538,6 +604,7 @@ where
             server,
             stream,
             leaf_id,
+            peer,
             None,
             buf_leftover,
             SpokeAuth::None,
@@ -576,6 +643,7 @@ where
         server,
         cs,
         leaf_id,
+        peer,
         None,
         Vec::new(),
         SpokeAuth::None,
@@ -595,6 +663,10 @@ async fn handle_leaf_dial(
 ) -> Result<(), String> {
     let start = Instant::now();
     let leaf_id = server.next_leaf_id();
+    // Peer address for /leafz (captured before any TLS upgrade).
+    let peer = stream
+        .peer_addr()
+        .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap());
     let (rd, wr) = stream.into_split();
     let mut br = tokio::io::BufReader::new(rd);
     let mut info_line = String::new();
@@ -623,12 +695,18 @@ async fn handle_leaf_dial(
             .expect("localhost is a valid server name");
         match conn.connect(name, plain).await {
             Ok(tls) => {
-                spoke_handshake(&server, tls, leaf_id, info, leftover, auth, addr, start).await
+                spoke_handshake(
+                    &server, tls, leaf_id, peer, info, leftover, auth, addr, start,
+                )
+                .await
             }
             Err(e) => Err(format!("leafnode TLS handshake failed: {}", e)),
         }
     } else {
-        spoke_handshake(&server, plain, leaf_id, info, leftover, auth, addr, start).await
+        spoke_handshake(
+            &server, plain, leaf_id, peer, info, leftover, auth, addr, start,
+        )
+        .await
     }
 }
 
@@ -643,6 +721,7 @@ async fn spoke_handshake<S>(
     server: &Server,
     stream: S,
     leaf_id: u64,
+    peer: std::net::SocketAddr,
     info: serde_json::Value,
     leftover: Vec<u8>,
     auth: SpokeAuth,
@@ -667,6 +746,7 @@ where
             server,
             stream,
             leaf_id,
+            peer,
             Some(info),
             leftover,
             auth,
@@ -715,6 +795,7 @@ where
         server,
         CompressedStream { rd: cr, wr: cw },
         leaf_id,
+        peer,
         Some(hub2),
         leftover2,
         auth,
@@ -734,6 +815,7 @@ async fn steady_leaf<S>(
     server: &Server,
     stream: S,
     leaf_id: u64,
+    peer: std::net::SocketAddr,
     hub_info: Option<serde_json::Value>,
     leftover: Vec<u8>,
     spoke_auth: SpokeAuth,
@@ -784,6 +866,9 @@ where
             name,
             v["headers"].as_bool().unwrap_or(false),
             GLOBAL_ACCOUNT.to_string(),
+            peer,
+            true, // we dialed the hub (Go: isSpokeLeafNode)
+            compress_mode.clone(),
             &tx,
             &heartbeat_tx,
             Arc::clone(&shutdown),
@@ -886,6 +971,9 @@ where
                             name,
                             v["headers"].as_bool().unwrap_or(false),
                             account,
+                            peer,
+                            false, // accepted conn: the spoke dialed US
+                            compress_mode.clone(),
                             &tx,
                             &heartbeat_tx,
                             Arc::clone(&shutdown),
@@ -939,6 +1027,7 @@ where
                         payload,
                     } => {
                         let l = leaf.as_ref().ok_or("LMSG before leafnode handshake")?;
+                        l.note_in(payload.len() as u64);
                         server.leaf_publish(
                             l.id,
                             &l.account,
@@ -957,6 +1046,7 @@ where
                         payload,
                     } => {
                         let l = leaf.as_ref().ok_or("HMSG before leafnode handshake")?;
+                        l.note_in(headers.len() as u64 + payload.len() as u64);
                         server.leaf_publish(
                             l.id,
                             &l.account,
@@ -1006,6 +1096,9 @@ fn register_leaf(
     remote_name: String,
     peer_headers: bool,
     account: String,
+    peer: std::net::SocketAddr,
+    is_spoke: bool,
+    compression: Option<String>,
     tx: &mpsc::Sender<Bytes>,
     heartbeat_tx: &mpsc::Sender<Bytes>,
     shutdown: Arc<Notify>,
@@ -1026,6 +1119,13 @@ fn register_leaf(
         peer_headers,
         account.clone(),
         lds.clone(),
+        peer,
+        is_spoke,
+        // Go's default for a link without compression negotiation is the
+        // literal "not supported" (CompressionNotSupported) — /leafz
+        // always shows the field. (A hub-side negotiated-OFF link also
+        // lands here; Go would show "off" — cosmetic, monitoring only.)
+        compression.unwrap_or_else(|| "not supported".to_string()),
         tx.clone(),
     ));
     server.register_leaf(Arc::clone(&l));

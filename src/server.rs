@@ -49,6 +49,42 @@ pub struct ClientState {
     pub slow_consumers: AtomicU64,
 }
 
+/// Per-account traffic counters — the data source of `/accstatz` (Go's
+/// `acc.stats`: top-level in/out count EVERY delivered/received message
+/// copy, with routes/leafs/gateways breakdowns; client deliveries have
+/// no breakdown bucket, exactly like Go's dlvClientMsgs which feeds only
+/// the totals). Bytes follow Go's convention: message payload bytes.
+#[derive(Default)]
+pub struct AccountCounters {
+    pub in_msgs: AtomicU64,
+    pub in_bytes: AtomicU64,
+    pub out_msgs: AtomicU64,
+    pub out_bytes: AtomicU64,
+    pub rt_in_msgs: AtomicU64,
+    pub rt_in_bytes: AtomicU64,
+    pub rt_out_msgs: AtomicU64,
+    pub rt_out_bytes: AtomicU64,
+    pub ln_in_msgs: AtomicU64,
+    pub ln_in_bytes: AtomicU64,
+    pub ln_out_msgs: AtomicU64,
+    pub ln_out_bytes: AtomicU64,
+    pub gw_in_msgs: AtomicU64,
+    pub gw_in_bytes: AtomicU64,
+    pub gw_out_msgs: AtomicU64,
+    pub gw_out_bytes: AtomicU64,
+    pub slow_consumers: AtomicU64,
+}
+
+/// Which ingress/egress class a message copy traveled (drives the
+/// routes/leafs/gateways breakdown of [`AccountCounters`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum AccClass {
+    Client,
+    Route,
+    Leaf,
+    Gateway,
+}
+
 pub struct Server {
     pub opts: Options,
     pub server_id: String,
@@ -98,6 +134,10 @@ pub struct Server {
     /// originator told every peer directly) nor to leaves (leaf delivery
     /// matches the leaf conn's own advertised interest).
     route_gw_interest: RwLock<HashMap<InterestKey, u64>>,
+    /// Per-account traffic counters for /accstatz (Go's acc.stats).
+    /// Entries are created lazily on first activity and never removed —
+    /// `?unused=true` reports exactly this accumulated set.
+    account_stats: RwLock<HashMap<String, Arc<AccountCounters>>>,
     /// Established routes by route id.
     routes: RwLock<HashMap<u64, Arc<Route>>>,
     /// Route peers' advertised pool sizes by server id (Go's
@@ -276,6 +316,7 @@ impl Server {
             route_interest: RwLock::new(HashMap::new()),
             gw_interest: RwLock::new(HashMap::new()),
             route_gw_interest: RwLock::new(HashMap::new()),
+            account_stats: RwLock::new(HashMap::new()),
             routes: RwLock::new(HashMap::new()),
             remote_pool_sizes: RwLock::new(HashMap::new()),
             leaves: RwLock::new(HashMap::new()),
@@ -826,6 +867,72 @@ impl Server {
             .any(|r| r.remote_server_id == remote_id)
     }
 
+    /// Get-or-create the per-account counter block (Go's acc.stats).
+    pub fn acc_counters(&self, account: &str) -> Arc<AccountCounters> {
+        if let Some(c) = self.account_stats.read().unwrap().get(account) {
+            return Arc::clone(c);
+        }
+        let mut w = self.account_stats.write().unwrap();
+        Arc::clone(
+            w.entry(account.to_string())
+                .or_insert_with(|| Arc::new(AccountCounters::default())),
+        )
+    }
+
+    /// Count one RECEIVED message copy for `account` (Go: top-level
+    /// stats.inMsgs increments for EVERY class; routes/leafs/gateways
+    /// additionally feed their breakdown bucket; client PUBs have none).
+    pub(crate) fn acc_note_in(&self, account: &str, bytes: u64, cls: AccClass) {
+        let c = self.acc_counters(account);
+        c.in_msgs.fetch_add(1, Ordering::Relaxed);
+        c.in_bytes.fetch_add(bytes, Ordering::Relaxed);
+        match cls {
+            AccClass::Client => {}
+            AccClass::Route => {
+                c.rt_in_msgs.fetch_add(1, Ordering::Relaxed);
+                c.rt_in_bytes.fetch_add(bytes, Ordering::Relaxed);
+            }
+            AccClass::Leaf => {
+                c.ln_in_msgs.fetch_add(1, Ordering::Relaxed);
+                c.ln_in_bytes.fetch_add(bytes, Ordering::Relaxed);
+            }
+            AccClass::Gateway => {
+                c.gw_in_msgs.fetch_add(1, Ordering::Relaxed);
+                c.gw_in_bytes.fetch_add(bytes, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Count one SENT delivery copy (Go's dlvMsgs totals + the rt/ln/gw
+    /// breakdowns; client deliveries feed only the totals).
+    pub(crate) fn acc_note_out(&self, account: &str, bytes: u64, cls: AccClass) {
+        let c = self.acc_counters(account);
+        c.out_msgs.fetch_add(1, Ordering::Relaxed);
+        c.out_bytes.fetch_add(bytes, Ordering::Relaxed);
+        match cls {
+            AccClass::Client => {}
+            AccClass::Route => {
+                c.rt_out_msgs.fetch_add(1, Ordering::Relaxed);
+                c.rt_out_bytes.fetch_add(bytes, Ordering::Relaxed);
+            }
+            AccClass::Leaf => {
+                c.ln_out_msgs.fetch_add(1, Ordering::Relaxed);
+                c.ln_out_bytes.fetch_add(bytes, Ordering::Relaxed);
+            }
+            AccClass::Gateway => {
+                c.gw_out_msgs.fetch_add(1, Ordering::Relaxed);
+                c.gw_out_bytes.fetch_add(bytes, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Per-account slow-consumer drop (Go: acc.stats.slowConsumers).
+    pub(crate) fn acc_note_slow(&self, account: &str) {
+        self.acc_counters(account)
+            .slow_consumers
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Go's hasThisRouteConfigured: the flooded INFO describes a remote
     /// whose host:port (info.host, or the `ip` URL's hostname, both
     /// paired with info.port) matches one of OUR configured route URLs.
@@ -1364,6 +1471,7 @@ impl Server {
                 .in_bytes
                 .fetch_add(payload.len() as u64, Ordering::Relaxed);
         }
+        self.acc_note_in(account, payload.len() as u64, AccClass::Client);
 
         // JetStream interception: API requests and acks are internal.
         // v0: JetStream lives in the global account only.
@@ -1447,7 +1555,16 @@ impl Server {
 
         // Local plain subscribers always get a copy.
         for s in &m.plain {
-            let n = deliver(&clients, s, frame_subject, reply, headers, payload);
+            let n = deliver(
+                self,
+                account,
+                &clients,
+                s,
+                frame_subject,
+                reply,
+                headers,
+                payload,
+            );
             delivered += (n > 0) as u64;
             out_bytes += n;
         }
@@ -1511,6 +1628,8 @@ impl Server {
                 let pick = self.rr.fetch_add(1, Ordering::Relaxed) % total;
                 if (pick as usize) < locals.len() {
                     let n = deliver(
+                        self,
+                        account,
                         &clients,
                         &locals[pick as usize],
                         frame_subject,
@@ -1573,6 +1692,7 @@ impl Server {
                         (false, _) => rmsg_frame(account, subject, reply, payload, queues),
                     };
                     r.note_out(frame.len() as u64);
+                    self.acc_note_out(account, payload.len() as u64, AccClass::Route);
                     r.send(frame);
                 }
             }
@@ -1582,28 +1702,20 @@ impl Server {
             // (Go delivers the stored subject across leaf links too).
             for (lid, l) in leaf_plain.iter() {
                 let qs = leaf_plan.get(lid).cloned().unwrap_or_default();
-                l.send(lmsg_frame(
-                    frame_subject,
-                    reply,
-                    hdrs,
-                    payload,
-                    &qs,
-                    l.peer_headers,
-                ));
+                let frame = lmsg_frame(frame_subject, reply, hdrs, payload, &qs, l.peer_headers);
+                l.note_out(frame.len() as u64);
+                self.acc_note_out(account, payload.len() as u64, AccClass::Leaf);
+                l.send(frame);
             }
             for (lid, qs) in leaf_plan.iter() {
                 if leaf_plain.contains_key(lid) {
                     continue;
                 }
                 if let Some(l) = leaves.get(lid) {
-                    l.send(lmsg_frame(
-                        frame_subject,
-                        reply,
-                        hdrs,
-                        payload,
-                        qs,
-                        l.peer_headers,
-                    ));
+                    let frame = lmsg_frame(frame_subject, reply, hdrs, payload, qs, l.peer_headers);
+                    l.note_out(frame.len() as u64);
+                    self.acc_note_out(account, payload.len() as u64, AccClass::Leaf);
+                    l.send(frame);
                 }
             }
         }
@@ -1676,6 +1788,14 @@ impl Server {
         self.in_msgs.fetch_add(1, Ordering::Relaxed);
         self.in_bytes
             .fetch_add(payload.len() as u64, Ordering::Relaxed);
+        // /accstatz: routed receives count toward the account totals AND
+        // the routes breakdown (Go: processInboundRoutedMsg; size covers
+        // headers+payload for HMSG).
+        self.acc_note_in(
+            account,
+            headers.map_or(0, |h| h.len()) as u64 + payload.len() as u64,
+            AccClass::Route,
+        );
 
         // Flow-control replies from clients on peer nodes (the FC subject
         // interest is advertised cluster-wide for FC-enabled consumers).
@@ -1753,6 +1873,13 @@ impl Server {
         self.in_msgs.fetch_add(1, Ordering::Relaxed);
         self.in_bytes
             .fetch_add(payload.len() as u64, Ordering::Relaxed);
+        // /accstatz: leaf receives count toward the totals AND the leafs
+        // breakdown (Go's parser-level batch: kind == LEAF → ln bucket).
+        self.acc_note_in(
+            account,
+            headers.map_or(0, |h| h.len()) as u64 + payload.len() as u64,
+            AccClass::Leaf,
+        );
 
         // Flow-control replies from clients behind a leaf.
         if subject.starts_with("$JS.FC.") {
@@ -1843,14 +1970,10 @@ impl Server {
             if !li.has_plain && qs.is_empty() {
                 continue;
             }
-            l.send(lmsg_frame(
-                subject,
-                reply,
-                headers,
-                payload,
-                &qs,
-                l.peer_headers,
-            ));
+            let frame = lmsg_frame(subject, reply, headers, payload, &qs, l.peer_headers);
+            l.note_out(frame.len() as u64);
+            self.acc_note_out(account, payload.len() as u64, AccClass::Leaf);
+            l.send(frame);
         }
     }
 
@@ -1895,6 +2018,7 @@ impl Server {
                         _ => rmsg_frame(account, subject, reply, payload, &[]),
                     };
                     g.note_out(frame.len() as u64);
+                    self.acc_note_out(account, payload.len() as u64, AccClass::Gateway);
                     g.send(frame);
                     return;
                 }
@@ -1924,6 +2048,7 @@ impl Server {
                 _ => rmsg_frame(account, subject, mapped.as_deref(), payload, &qs),
             };
             g.note_out(frame.len() as u64);
+            self.acc_note_out(account, payload.len() as u64, AccClass::Gateway);
             g.send(frame);
         }
     }
@@ -1962,7 +2087,7 @@ impl Server {
         let mut out_bytes = 0u64;
         let mut delivered_q: Vec<String> = Vec::new();
         for s in &m.plain {
-            let n = deliver(&clients, s, subject, reply, headers, payload);
+            let n = deliver(self, account, &clients, s, subject, reply, headers, payload);
             delivered += (n > 0) as u64;
             out_bytes += n;
         }
@@ -1972,7 +2097,16 @@ impl Server {
                     continue;
                 }
                 let idx = (self.rr.fetch_add(1, Ordering::Relaxed) as usize) % members.len();
-                let n = deliver(&clients, &members[idx], subject, reply, headers, payload);
+                let n = deliver(
+                    self,
+                    account,
+                    &clients,
+                    &members[idx],
+                    subject,
+                    reply,
+                    headers,
+                    payload,
+                );
                 delivered += (n > 0) as u64;
                 out_bytes += n;
                 delivered_q.push(qname.clone());
@@ -2029,6 +2163,7 @@ impl Server {
                 (false, _) => rmsg_frame(account, subject, reply, payload, &qs),
             };
             r.note_out(frame.len() as u64);
+            self.acc_note_out(account, payload.len() as u64, AccClass::Route);
             r.send(frame);
         }
     }
@@ -2053,6 +2188,13 @@ impl Server {
         self.in_msgs.fetch_add(1, Ordering::Relaxed);
         self.in_bytes
             .fetch_add(payload.len() as u64, Ordering::Relaxed);
+        // /accstatz: gateway receives count toward the totals AND the
+        // gateways breakdown (Go: processInboundGatewayMsg).
+        self.acc_note_in(
+            account,
+            headers.map_or(0, |h| h.len()) as u64 + payload.len() as u64,
+            AccClass::Gateway,
+        );
 
         // Mapped gateway reply: parse _GR_.<cluster hash>.<server hash>.<rest>
         if let Some((chash, shash, rest)) = crate::gateway::split_gw_reply(subject) {
@@ -2077,6 +2219,7 @@ impl Server {
                             _ => rmsg_frame(account, subject, reply, payload, &[]),
                         };
                         g.note_out(frame.len() as u64);
+                        self.acc_note_out(account, payload.len() as u64, AccClass::Gateway);
                         g.send(frame);
                         break;
                     }
@@ -2233,6 +2376,9 @@ impl Server {
                 false,
                 pid,
             ));
+            // Go counts MQTT deliveries in the account totals (dlvMsgs)
+            // with no breakdown bucket (kind MQTT matches no rt/ln/gw).
+            self.acc_note_out(account, payload.len() as u64, AccClass::Client);
         }
     }
 
@@ -2458,6 +2604,163 @@ impl Server {
         })
         .to_string()
     }
+
+    /// `/accstatz` — per-account traffic summary (Go's HandleAccountStatz
+    /// shape: {server_id, now, account_statz: [AccountStat]}). Accounts
+    /// with no local conns AND no local leafnodes are skipped unless
+    /// `unused` (Go: `?unused=true`). Bytes follow Go's convention:
+    /// message payload bytes; `name` mirrors Go's name-tag fallback (the
+    /// account name); num_subscriptions aggregates local subs plus the
+    /// remote interest advertised over leaf/route conns, matching Go's
+    /// account-sublist count.
+    pub fn accstatz_json(&self, unused: bool) -> String {
+        let mut conns: HashMap<String, usize> = HashMap::new();
+        for c in self.clients.read().unwrap().values() {
+            *conns.entry(c.account.read().unwrap().clone()).or_default() += 1;
+        }
+        let mut leafs: HashMap<String, usize> = HashMap::new();
+        for l in self.leaves.read().unwrap().values() {
+            *leafs.entry(l.account.clone()).or_default() += 1;
+        }
+        let stats = self.account_stats.read().unwrap();
+        let mut names: Vec<String> = stats.keys().cloned().collect();
+        for n in conns.keys().chain(leafs.keys()) {
+            if !names.iter().any(|x| x == n) {
+                names.push(n.clone());
+            }
+        }
+        names.sort();
+        let subs = self.subs.read().unwrap();
+        // Go's account sublist aggregates LOCAL subs plus the remote
+        // interest advertised over leaf and route conns; ours keeps
+        // remote interest in per-conn tables, so sum them per account
+        // to match Go's num_subscriptions.
+        let mut remote_subs: HashMap<String, u64> = HashMap::new();
+        for l in self.leaves.read().unwrap().values() {
+            *remote_subs.entry(l.account.clone()).or_default() += l.sub_count() as u64;
+        }
+        for r in self.routes.read().unwrap().values() {
+            for (acc, _, _, _) in r.advertised() {
+                *remote_subs.entry(acc).or_default() += 1;
+            }
+        }
+        let data_stats = |st: &AccountCounters, out: bool| {
+            let (m, b, gm, gb, rm, rb, lm, lb) = if out {
+                (
+                    &st.out_msgs,
+                    &st.out_bytes,
+                    &st.gw_out_msgs,
+                    &st.gw_out_bytes,
+                    &st.rt_out_msgs,
+                    &st.rt_out_bytes,
+                    &st.ln_out_msgs,
+                    &st.ln_out_bytes,
+                )
+            } else {
+                (
+                    &st.in_msgs,
+                    &st.in_bytes,
+                    &st.gw_in_msgs,
+                    &st.gw_in_bytes,
+                    &st.rt_in_msgs,
+                    &st.rt_in_bytes,
+                    &st.ln_in_msgs,
+                    &st.ln_in_bytes,
+                )
+            };
+            serde_json::json!({
+                "msgs": m.load(Ordering::Relaxed),
+                "bytes": b.load(Ordering::Relaxed),
+                "gateways": {
+                    "msgs": gm.load(Ordering::Relaxed),
+                    "bytes": gb.load(Ordering::Relaxed),
+                },
+                "routes": {
+                    "msgs": rm.load(Ordering::Relaxed),
+                    "bytes": rb.load(Ordering::Relaxed),
+                },
+                "leafs": {
+                    "msgs": lm.load(Ordering::Relaxed),
+                    "bytes": lb.load(Ordering::Relaxed),
+                },
+            })
+        };
+        let mut arr: Vec<serde_json::Value> = Vec::new();
+        let zero = AccountCounters::default();
+        for name in names {
+            let c = conns.get(&name).copied().unwrap_or(0);
+            let lf = leafs.get(&name).copied().unwrap_or(0);
+            if !unused && c == 0 && lf == 0 {
+                continue;
+            }
+            let st: &AccountCounters = stats.get(&name).map(|a| a.as_ref()).unwrap_or(&zero);
+            arr.push(serde_json::json!({
+                "acc": name,
+                // Go's name tag falls back to the account name itself.
+                "name": name,
+                "conns": c,
+                "leafnodes": lf,
+                "total_conns": c + lf,
+                "num_subscriptions": subs
+                    .get(&name)
+                    .map(|sl| sl.num_subs())
+                    .unwrap_or(0)
+                    + remote_subs.get(&name).copied().unwrap_or(0),
+                "sent": data_stats(st, true),
+                "received": data_stats(st, false),
+                "slow_consumers": st.slow_consumers.load(Ordering::Relaxed),
+            }));
+        }
+        serde_json::json!({
+            "server_id": self.server_id,
+            "now": rfc3339_utc(SystemTime::now()),
+            "account_statz": arr,
+        })
+        .to_string()
+    }
+
+    /// `/leafz` — leafnode connections (Go's HandleLeafz shape:
+    /// {server_id, now, leafnodes, leafs: [LeafInfo]}). `subs` includes
+    /// the subscriptions_list (Go: `?subs=1`), `acc` filters by the bound
+    /// account (Go: `?acc=NAME`). rtt/is_isolated/websocket/proxy are
+    /// omitted (Go marks them omitempty; we track none of them).
+    pub fn leafz_json(&self, subs: bool, acc: Option<&str>) -> String {
+        let leaves = self.leaves.read().unwrap();
+        let mut arr: Vec<serde_json::Value> = Vec::new();
+        for l in leaves.values() {
+            if let Some(a) = acc {
+                if l.account != a {
+                    continue;
+                }
+            }
+            let mut o = serde_json::json!({
+                "id": l.id,
+                "name": l.remote_name,
+                "is_spoke": l.is_spoke,
+                "account": l.account,
+                "ip": l.peer_ip,
+                "port": l.peer_port,
+                "in_msgs": l.in_msgs.load(Ordering::Relaxed),
+                "out_msgs": l.out_msgs.load(Ordering::Relaxed),
+                "in_bytes": l.in_bytes.load(Ordering::Relaxed),
+                "out_bytes": l.out_bytes.load(Ordering::Relaxed),
+                "subscriptions": l.sub_count(),
+                // Go always emits compression ("not supported" default).
+                "compression": l.compression,
+            });
+            if subs {
+                o["subscriptions_list"] = serde_json::json!(l.subscription_list());
+            }
+            arr.push(o);
+        }
+        serde_json::json!({
+            "server_id": self.server_id,
+            "now": rfc3339_utc(SystemTime::now()),
+            "leafnodes": arr.len(),
+            "leafs": arr,
+        })
+        .to_string()
+    }
 }
 
 /// RFC3339 UTC timestamp with nanosecond precision (Go's monitoring
@@ -2495,7 +2798,10 @@ fn rfc3339_utc(t: SystemTime) -> String {
 /// Deliver one message frame. Returns the number of bytes written to the
 /// outbound queue (0 if not delivered). With headers, an HMSG frame is
 /// built (`HMSG subject sid [reply] hdrLen totalLen`), otherwise MSG.
+#[allow(clippy::too_many_arguments)]
 fn deliver(
+    server: &Server,
+    account: &str,
     clients: &HashMap<u64, Arc<ClientState>>,
     sub: &Subscription,
     subject: &str,
@@ -2556,10 +2862,14 @@ fn deliver(
                 if sub.max_msgs.is_some() {
                     sub.delivered.fetch_add(1, Ordering::Relaxed);
                 }
+                // /accstatz: client deliveries feed the account totals
+                // (Go: dlvMsgs++ with no breakdown bucket for CLIENT).
+                server.acc_note_out(account, payload.len() as u64, AccClass::Client);
                 n
             }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 cs.slow_consumers.fetch_add(1, Ordering::Relaxed);
+                server.acc_note_slow(account);
                 tracing::warn!(cid = sub.client_id, "slow consumer, dropping message");
                 0
             }

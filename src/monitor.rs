@@ -1,5 +1,6 @@
 //! Minimal HTTP monitoring server, mirroring the Go server's endpoints:
-//! `/varz`, `/connz`, `/subsz`, `/healthz`.
+//! `/varz`, `/connz`, `/subsz`, `/routez`, `/gatewayz`, `/leafz`,
+//! `/accstatz`, `/healthz`.
 //!
 //! Hand-rolled HTTP/1.1 (single request per connection, `Connection: close`)
 //! to keep the dependency footprint at zero — the same philosophy as Core
@@ -14,9 +15,26 @@ use crate::server::Server;
 
 const MAX_REQ: usize = 8192;
 
+/// One query parameter's value from a raw request path.
+fn query_param<'a>(raw_path: &'a str, key: &str) -> Option<&'a str> {
+    let q = raw_path.split_once('?')?.1;
+    q.split('&').find_map(|kv| {
+        let (k, v) = kv.split_once('=').unwrap_or((kv, ""));
+        (k == key).then_some(v)
+    })
+}
+
+/// Go's decodeBool (strconv.ParseBool) for a query parameter.
+fn query_bool(raw_path: &str, key: &str) -> bool {
+    matches!(
+        query_param(raw_path, key),
+        Some("1") | Some("t") | Some("T") | Some("true") | Some("TRUE") | Some("True")
+    )
+}
+
 pub async fn serve_http(server: Arc<Server>, listener: TcpListener) -> std::io::Result<()> {
     let local = listener.local_addr()?;
-    tracing::info!(%local, "HTTP monitor listening (/varz /connz /subsz /routez /gatewayz /healthz)");
+    tracing::info!(%local, "HTTP monitor listening (/varz /connz /subsz /routez /gatewayz /leafz /accstatz /healthz)");
     loop {
         let (stream, _) = listener.accept().await?;
         let srv = Arc::clone(&server);
@@ -53,6 +71,23 @@ async fn handle_http(server: Arc<Server>, mut stream: TcpStream) -> std::io::Res
             "/subsz" => ("200 OK", "application/json", server.subsz_json()),
             "/routez" => ("200 OK", "application/json", server.routez_json()),
             "/gatewayz" => ("200 OK", "application/json", server.gatewayz_json()),
+            // Go: /leafz?subs=1 includes subscriptions_list, ?acc=NAME
+            // filters by the bound account.
+            "/leafz" => (
+                "200 OK",
+                "application/json",
+                server.leafz_json(
+                    query_bool(raw_path, "subs"),
+                    query_param(raw_path, "acc").filter(|a| !a.is_empty()),
+                ),
+            ),
+            // Go: /accstatz?unused=true includes accounts with no local
+            // conns/leafs.
+            "/accstatz" => (
+                "200 OK",
+                "application/json",
+                server.accstatz_json(query_bool(raw_path, "unused")),
+            ),
             "/healthz" => ("200 OK", "text/plain", "ok\n".to_string()),
             "/" => (
                 "200 OK",
@@ -85,6 +120,8 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   <li><a href="/subsz">/subsz</a> — subscription information</li>
   <li><a href="/routez">/routez</a> — route (cluster) connections</li>
   <li><a href="/gatewayz">/gatewayz</a> — gateway connections</li>
+  <li><a href="/leafz">/leafz</a> — leafnode connections</li>
+  <li><a href="/accstatz">/accstatz</a> — per-account traffic statistics</li>
   <li><a href="/healthz">/healthz</a> — health check</li>
 </ul>
 </body>

@@ -68,7 +68,7 @@ with environment — treat these as a baseline, not a verdict.
 | Verbose / silent modes, `-ERR` handling | ✅ |
 | Slow consumer protection (bounded outbound queue) | ✅ |
 | Max payload enforcement | ✅ |
-| Monitoring (`/varz`, `/connz`, `/subsz`, `/routez`, `/gatewayz`, `/healthz` — Go-shaped JSON) | ✅ |
+| Monitoring (`/varz`, `/connz`, `/subsz`, `/routez`, `/gatewayz`, `/leafz`, `/accstatz`, `/healthz` — Go-shaped JSON) | ✅ |
 | Auth: connection token (`--auth`) + users (`--user`, constant-time compare) | ✅ |
 | Auth: NKey challenge-response (`--nkey`, Ed25519, cross-verified vs Go nkeys) | ✅ |
 | Accounts: per-account subject isolation (config users, `$G` default, route-aware) | ✅ |
@@ -128,7 +128,8 @@ client.publish("foo.bar", "hello".into()).await?;
 -p, --port <PORT>           Port to listen on (default: 4222)
 -H, --host <HOST>           Bind address (default: 0.0.0.0)
 -m, --monitor <PORT>        Enable HTTP monitoring on PORT
-                            (/varz /connz /subsz /routez /gatewayz /healthz)
+                            (/varz /connz /subsz /routez /gatewayz /leafz
+                             /accstatz /healthz)
     --auth <TOKEN>          Require TOKEN in the client's CONNECT
                             (auth_token or token field)
     --user <CRED>           Add a user credential (repeatable):
@@ -425,6 +426,13 @@ curl localhost:8222/routez    # every route conn (pool idx, did_solicit,
 curl localhost:8222/gatewayz  # outbound_gateways by name + inbound_gateways
                               #   (array per name), each with a Go-shaped
                               #   connection object (kind=Gateway, ...)
+curl localhost:8222/leafz     # every leafnode conn (name, is_spoke, account,
+                              #   ip/port, in/out msgs+bytes, subscriptions;
+                              #   ?subs=1 lists them, ?acc=NAME filters)
+curl localhost:8222/accstatz  # per-account traffic (conns/leafnodes/subs,
+                              #   sent+received totals with routes/leafs/
+                              #   gateways breakdowns; ?unused=true includes
+                              #   accounts with no local conns)
 curl localhost:8222/healthz   # liveness probe → "ok"
 ```
 
@@ -436,6 +444,20 @@ keyed by remote gateway NAME with one array element per remote server,
 and the counters are real per-connection message/byte totals (inbound
 gateway conns count received RMSG/HMSG; outbound conns count what the
 server forwarded through them).
+
+`/leafz` and `/accstatz` mirror Go's `Leafz`/`AccountStatz` (field sets
+verified against live Go output): leaf entries always carry
+`compression` ("not supported" when the link never negotiated one, like
+Go) and omit only what Go's `omitempty` allows us to lack (`rtt`,
+`is_isolated`, `websocket`, `proxy`); account entries follow Go's
+`acc.stats` semantics — top-level `sent`/`received` count EVERY delivered
+or received copy (clients, routes, leafs, gateways; bytes = payload
+bytes, Go's convention), with the `routes`/`leafs`/`gateways` breakdowns
+fed at the same protocol boundaries Go uses (routed receives count on
+arrival before interest checks, MQTT deliveries count in the totals with
+no breakdown bucket), `num_subscriptions` aggregates local subs plus the
+remote interest advertised over leaf/route conns (Go's account-sublist
+count), and `name` mirrors Go's name-tag fallback to the account name.
 
 ## Clustering
 
@@ -886,7 +908,7 @@ src/
 ├── s2frame.rs      s2/snappy stream framing codec (CRC-32C, REPEAT decode)
 ├── gateway.rs      super-cluster gateways: InterestOnly, _GR_ reply mapping
 ├── mqtt.rs         MQTT 3.1.1 adapter: codec, sessions, retained, wills
-├── monitor.rs      hand-rolled HTTP server for /varz /connz /subsz /routez /gatewayz /healthz
+├── monitor.rs      hand-rolled HTTP server for /varz /connz /subsz /routez /gatewayz /leafz /accstatz /healthz
 ├── nkeys.rs        strkey codec, nonce, Ed25519 verification
 ├── jwt.rs          NATS JWT v2 decode/verify, account chains, permissions
 └── jetstream/
