@@ -50,6 +50,17 @@ OPTIONS:
                                 it on inbound routes and send it when
                                 dialing (both flags required together;
                                 nats://user:pass@host route URLs override)
+        --cluster-tls-pinned-cert <HEX>
+                                Pin route peers by leaf-cert SPKI sha256
+                                (repeatable; both handshake sides, Go's
+                                cluster tls pinned_certs)
+        --cluster-tls-map       Authenticate route peers by cert subject
+                                (candidates must equal --cluster-user;
+                                Go's cluster tls map)
+        --cluster-tls-check-known-urls
+                                Accept route peers whose cert DNS SAN
+                                matches a configured route host (Go's
+                                verify_cert_and_check_known_urls)
         --cluster-compression <M>
                                 Route compression mode (Go parity): off |
                                 accept | s2_auto | s2_uncompressed | s2_fast
@@ -125,7 +136,13 @@ async fn main() -> Result<()> {
     if opts.cluster_tls_cert.is_some() != opts.cluster_tls_key.is_some() {
         bail!("--cluster-tls-cert and --cluster-tls-key must be specified together");
     }
-    if opts.cluster_user.is_some() != opts.cluster_pass.is_some() {
+    // Cert-subject auth (map/known-urls) matches candidates against
+    // --cluster-user alone (Go's isRouterAuthorized compares
+    // Cluster.Username and never consults the password there), so the
+    // pair requirement only applies to plain user/pass route auth.
+    if opts.cluster_user.is_some() != opts.cluster_pass.is_some()
+        && !(opts.cluster_tls_map || opts.cluster_tls_check_known_urls)
+    {
         bail!("--cluster-user and --cluster-pass must be specified together");
     }
     if opts.leaf_tls_cert.is_some() != opts.leaf_tls_key.is_some() {
@@ -310,6 +327,27 @@ fn parse_args() -> Result<Options> {
             }
             "--cluster-pass" => {
                 o.cluster_pass = Some(args.next().context("--cluster-pass requires a value")?);
+            }
+            "--cluster-tls-pinned-cert" => {
+                // Go's validatePinnedCerts: hex-encoded sha256 of the DER
+                // SubjectPublicKeyInfo (64 hex chars); stored lower-case.
+                let v = args
+                    .next()
+                    .context("--cluster-tls-pinned-cert requires a value")?;
+                let v = v.trim().to_lowercase();
+                if v.len() != 64 || !v.chars().all(|c| c.is_ascii_hexdigit()) {
+                    bail!(
+                        "--cluster-tls-pinned-cert wants hex-encoded sha256 of DER SubjectPublicKeyInfo, got {}",
+                        v
+                    );
+                }
+                o.cluster_tls_pinned_certs.push(v);
+            }
+            "--cluster-tls-map" => {
+                o.cluster_tls_map = true;
+            }
+            "--cluster-tls-check-known-urls" => {
+                o.cluster_tls_check_known_urls = true;
             }
             "--cluster-compression" => {
                 let v = args

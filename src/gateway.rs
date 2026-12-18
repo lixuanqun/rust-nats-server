@@ -504,8 +504,9 @@ pub async fn accept_gateways(
 }
 
 /// The peer's leaf certificate DER from the handshake state's peer
-/// certificate chain (Go: tlsState.PeerCertificates[0].Raw).
-fn tls_peer_cert_der(
+/// certificate chain (Go: tlsState.PeerCertificates[0].Raw). Shared by
+/// the gateway and route TLS auth paths.
+pub(crate) fn tls_peer_cert_der(
     certs: Option<&[rustls::pki_types::CertificateDer<'static>]>,
 ) -> Option<Vec<u8>> {
     certs.and_then(|cs| cs.first()).map(|c| c.to_vec())
@@ -517,48 +518,53 @@ fn tls_peer_cert_der(
 /// remotes (any userinfo and the port are stripped, like Go's
 /// url.Hostname()).
 fn dns_alt_name_matches(dns: &str, remotes: &[(String, String)]) -> bool {
-    let labels: Vec<String> = dns.to_lowercase().split('.').map(String::from).collect();
     remotes.iter().any(|(_, addr)| {
         let hostport = addr.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(addr);
         let host = hostport
             .rsplit_once(':')
             .map(|(h, _)| h)
             .unwrap_or(hostport);
-        let hl: Vec<String> = host.to_lowercase().split('.').map(String::from).collect();
-        if hl.len() != labels.len() {
-            return false;
-        }
-        let start = usize::from(labels[0] == "*");
-        labels[start..] == hl[start..]
+        crate::x509lite::dns_labels_match(dns, host)
     })
 }
 
-/// Go: matchesPinnedCert — enforced on BOTH sides of the gateway TLS
-/// handshake (createGateway passes opts.Gateway.TLSPinnedCerts to
-/// doTLSHandshake for solicited and accepted conns). The fingerprint is
-/// the lower-hex sha256 of the peer leaf's DER SubjectPublicKeyInfo; an
-/// empty set disables the check, a missing/unparseable cert fails closed.
-fn pinned_certs_ok(server: &Server, peer_der: Option<&[u8]>) -> bool {
-    if server.opts.gw_tls_pinned_certs.is_empty() {
+/// Go: matchesPinnedCert — the fingerprint is the lower-hex sha256 of
+/// the peer leaf's DER SubjectPublicKeyInfo; an empty set disables the
+/// check, a missing/unparseable cert fails closed. Shared by the
+/// gateway and route pinned-cert enforcement (both sides of the
+/// handshake, Go's doTLSHandshake pCerts parameter).
+pub(crate) fn pinned_set_ok(set: &[String], peer_der: Option<&[u8]>, what: &str) -> bool {
+    if set.is_empty() {
         return true;
     }
     let Some(der) = peer_der else {
-        tracing::warn!("gateway pinned-cert check failed: peer provided no certificate");
+        tracing::warn!(
+            "{} pinned-cert check failed: peer provided no certificate",
+            what
+        );
         return false;
     };
     match crate::x509lite::spki_sha256_hex(der) {
         Some(fp) => {
-            let ok = server.opts.gw_tls_pinned_certs.contains(&fp);
+            let ok = set.contains(&fp);
             if !ok {
-                tracing::warn!(fingerprint = %fp, "gateway pinned-cert check failed: key id not pinned");
+                tracing::warn!(fingerprint = %fp, "{} pinned-cert check failed: key id not pinned", what);
             }
             ok
         }
         None => {
-            tracing::warn!("gateway pinned-cert check failed: unparseable peer certificate");
+            tracing::warn!(
+                "{} pinned-cert check failed: unparseable peer certificate",
+                what
+            );
             false
         }
     }
+}
+
+/// Gateway-side pinned-cert check (opts.gw_tls_pinned_certs).
+fn pinned_certs_ok(server: &Server, peer_der: Option<&[u8]>) -> bool {
+    pinned_set_ok(&server.opts.gw_tls_pinned_certs, peer_der, "gateway")
 }
 
 /// Outbound side: read the remote's INFO, validate it, then speak

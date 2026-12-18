@@ -1,6 +1,6 @@
 """Mixed-cluster compatibility test: real Go nats-server <-> rust-nats-server.
 
-Thirteen scenarios are run (A-H, M-Q):
+Fifteen scenarios are run (A-S):
   A: rust-nats-server dials the Go server   (rust --route)
   B: Go server dials rust-nats-server       (go routes + rust --cluster-port)
   C: like A, with cluster TLS on both sides (requires openssl)
@@ -35,6 +35,12 @@ Thirteen scenarios are run (A-H, M-Q):
   Q: ROUTE AUTH (B21), Go dials rust — rust requires the pair; Go's
      route URL userinfo (nats://ru:rp@host:port, Go's sendRouteConnect)
      must satisfy rust's acceptor check
+  R: CLUSTER TLS CERT AUTH (B22), rust dials Go — Go accepts with
+     authorization.user="CN=localhost" + tls.map:true and verifies the
+     rust client cert's subject (isRouterAuthorized TLSMap branch)
+  S: CLUSTER TLS CERT AUTH (B22), Go dials rust — rust accepts with
+     --cluster-tls-map --cluster-user "CN=localhost" and verifies Go's
+     client cert
 
 Each scenario verifies: wildcard pub/sub in both directions, a cross-route
 queue group (members on each side), request/reply across the route, and
@@ -730,6 +736,78 @@ cluster {{
         os.unlink(conf.name)
 
 
+def run_route_auth_scenario(label: str, go_bin: str, rust_bin: str, base: int,
+                            tls, go_dials: bool):
+    """B22: cluster TLS cert-subject auth (Go's isRouterAuthorized
+    TLSMap branch). Both sides share the CA-signed leaf (CN=localhost,
+    make_cluster_certs). R (go_dials=False): rust dials; Go accepts with
+    authorization.user = "CN=localhost" + tls.map:true and verifies the
+    rust client cert's subject candidates. S (go_dials=True): Go dials;
+    rust accepts with --cluster-tls-map --cluster-user "CN=localhost"
+    and verifies Go's client cert. CONNECT user/pass is not consulted on
+    either side (map replaces it, Go parity)."""
+    go_port, go_cluster = base, base + 2000
+    rust_port, rust_cluster, rust_mon = base + 1, base + 2001, base + 4001
+    leaf_c, leaf_k, ca_c = (p.replace(os.sep, "/") for p in tls)
+    routes = f'\n  routes: ["nats://127.0.0.1:{rust_cluster}"]' if go_dials else ""
+    if go_dials:
+        auth_block, map_line = "", ""
+    else:
+        auth_block = ('\n  authorization {\n    user: "CN=localhost"'
+                      '\n    password: "p"\n  }')
+        # Go's tls-config key for Cluster.TLSMap is verify_and_map
+        # (opts.go getTLSConfig; plain "map" is an unknown field).
+        map_line = "\n    verify_and_map: true"
+
+    conf = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)
+    conf.write(
+        f"""
+port: {go_port}
+cluster {{
+  name: "{CLUSTER_NAME}"
+  listen: 127.0.0.1:{go_cluster}
+  tls {{
+    cert_file: "{leaf_c}"
+    key_file: "{leaf_k}"
+    ca_file: "{ca_c}"
+    timeout: 5{map_line}
+  }}{auth_block}{routes}
+}}
+"""
+    )
+    conf.close()
+
+    go = subprocess.Popen([go_bin, "-c", conf.name],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    rust_cmd = [rust_bin, "--port", str(rust_port),
+                "--cluster-name", CLUSTER_NAME, "-m", str(rust_mon),
+                "--cluster-tls-cert", tls[0],
+                "--cluster-tls-key", tls[1],
+                "--cluster-tls-ca", tls[2]]
+    if go_dials:
+        rust_cmd += ["--cluster-port", str(rust_cluster),
+                     "--cluster-tls-map", "--cluster-user", "CN=localhost"]
+    else:
+        rust_cmd += ["--route", f"nats://127.0.0.1:{go_cluster}"]
+    rust = subprocess.Popen(rust_cmd,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    try:
+        assert wait_port(go_port), "go nats-server did not start"
+        assert wait_port(rust_port), "rust-nats-server did not start"
+        assert wait_route(rust_mon), (
+            "cert-authenticated route not established (rust /varz routes==0)")
+        time.sleep(SETTLE)
+        checks = asyncio.run(scenario_tests(go_port, rust_port, label))
+        checks.append(f"{label}: cluster TLS map auth handshake")
+        return checks
+    finally:
+        go.terminate()
+        rust.terminate()
+        go.wait(timeout=10)
+        rust.wait(timeout=10)
+        os.unlink(conf.name)
+
+
 def main() -> int:
     here = os.path.dirname(os.path.abspath(__file__))
     default_rust = os.path.join(
@@ -825,6 +903,21 @@ def main() -> int:
         except Exception as e:  # noqa: BLE001 - report and continue
             failures += 1
             print(f"FAIL  {label}: {type(e).__name__}: {e}", flush=True)
+
+    # B22: cluster TLS cert-subject (map) auth, both dial directions
+    # (needs the openssl-generated certs; skipped without openssl).
+    if tls:
+        for label, base, go_dials in (
+            ("R(rust-dials-go+tls-map)", 26990, False),
+            ("S(go-dials-rust+tls-map)", 27110, True),
+        ):
+            print(f"--- Scenario {label} ---", flush=True)
+            try:
+                all_ok += run_route_auth_scenario(label, args.go, args.rust,
+                                                  base, tls, go_dials)
+            except Exception as e:  # noqa: BLE001 - report and continue
+                failures += 1
+                print(f"FAIL  {label}: {type(e).__name__}: {e}", flush=True)
 
     print()
     for line in all_ok:

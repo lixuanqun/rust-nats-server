@@ -522,17 +522,33 @@ async fn route_dial(
                             .expect("localhost is a valid server name");
                         match conn.connect(name, stream).await {
                             Ok(tls) => {
-                                handle_route(
-                                    Arc::clone(&server),
-                                    tls,
-                                    true,
-                                    Some(addr.clone()),
-                                    peer,
-                                    acc.clone(),
-                                    implicit,
-                                    creds.clone(),
-                                )
-                                .await
+                                // Go's doTLSHandshake enforces the pinned
+                                // set on the solicit side too. Subject
+                                // auth runs only where CONNECT is received
+                                // (the acceptor), so no candidates here.
+                                let der = crate::gateway::tls_peer_cert_der(
+                                    tls.get_ref().1.peer_certificates(),
+                                );
+                                if !crate::gateway::pinned_set_ok(
+                                    &server.opts.cluster_tls_pinned_certs,
+                                    der.as_deref(),
+                                    "route",
+                                ) {
+                                    Err("route peer certificate not pinned".to_string())
+                                } else {
+                                    handle_route(
+                                        Arc::clone(&server),
+                                        tls,
+                                        true,
+                                        Some(addr.clone()),
+                                        peer,
+                                        acc.clone(),
+                                        implicit,
+                                        creds.clone(),
+                                        Vec::new(),
+                                    )
+                                    .await
+                                }
                             }
                             Err(e) => Err(format!("route TLS handshake failed: {}", e)),
                         }
@@ -547,6 +563,7 @@ async fn route_dial(
                             acc.clone(),
                             implicit,
                             creds.clone(),
+                            Vec::new(),
                         )
                         .await
                     }
@@ -618,10 +635,35 @@ pub async fn accept_routes(server: Arc<Server>, listener: TcpListener) -> std::i
             // Cluster TLS: handshake first, route protocol inside the tunnel.
             let result = match &srv.route_tls_acceptor {
                 Some(acc) => match acc.accept(stream).await {
-                    Ok(tls) => handle_route(srv, tls, false, None, peer, None, None, None).await,
+                    Ok(tls) => {
+                        // Go's doTLSHandshake enforces Cluster.TLSPinnedCerts
+                        // on the accept side too, and the cert-subject auth
+                        // (isRouterAuthorized) needs the leaf's candidates
+                        // at CONNECT time — extract both from the handshake
+                        // state while it is at hand (gateway B15/B17
+                        // pattern).
+                        let der =
+                            crate::gateway::tls_peer_cert_der(tls.get_ref().1.peer_certificates());
+                        if !crate::gateway::pinned_set_ok(
+                            &srv.opts.cluster_tls_pinned_certs,
+                            der.as_deref(),
+                            "route",
+                        ) {
+                            Err("route peer certificate not pinned".to_string())
+                        } else {
+                            let candidates = der
+                                .as_deref()
+                                .and_then(crate::x509lite::tls_map_candidates)
+                                .unwrap_or_default();
+                            handle_route(srv, tls, false, None, peer, None, None, None, candidates)
+                                .await
+                        }
+                    }
                     Err(e) => Err(format!("route TLS handshake failed: {}", e)),
                 },
-                None => handle_route(srv, stream, false, None, peer, None, None, None).await,
+                None => {
+                    handle_route(srv, stream, false, None, peer, None, None, None, Vec::new()).await
+                }
             };
             if let Err(e) = result {
                 tracing::debug!(%peer, error = %e, "route closed");
@@ -646,6 +688,7 @@ async fn handle_route<S>(
     acc: Option<String>,
     implicit: Option<u8>,
     creds: Option<(String, String)>,
+    tls_candidates: Vec<(String, bool)>,
 ) -> Result<bool, String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -786,6 +829,7 @@ where
                             initial_dedicated: acc.clone(),
                             acc_name: acc,
                             implicit_mode: implicit,
+                            tls_candidates: Vec::new(),
                             peer,
                             is_configured,
                             compression: resolved.to_string(),
@@ -817,6 +861,7 @@ where
                         initial_dedicated: acc.clone(),
                         acc_name: acc,
                         implicit_mode: implicit,
+                        tls_candidates: Vec::new(),
                         peer,
                         is_configured,
                         compression: "off".to_string(),
@@ -854,6 +899,7 @@ where
                     initial_dedicated: acc.clone(),
                     acc_name: acc,
                     implicit_mode: implicit,
+                    tls_candidates: Vec::new(),
                     peer,
                     is_configured,
                     compression: "off".to_string(),
@@ -888,6 +934,7 @@ where
                 initial_dedicated: acc.clone(),
                 acc_name: acc,
                 implicit_mode: implicit,
+                tls_candidates: Vec::new(),
                 peer,
                 is_configured,
                 compression: "off".to_string(),
@@ -1031,6 +1078,7 @@ where
                         initial_dedicated: initial_dedicated.or(ded3),
                         acc_name: None,
                         implicit_mode: None,
+                        tls_candidates,
                         peer,
                         is_configured: false,
                         compression: resolved.to_string(),
@@ -1059,6 +1107,7 @@ where
             initial_dedicated,
             acc_name: None,
             implicit_mode: None,
+            tls_candidates,
             peer,
             is_configured: false,
             compression: "off".to_string(),
@@ -1121,6 +1170,13 @@ struct RouteCtx {
     /// INFO (Go: routeType Implicit + c.route.gossipMode); drives the
     /// re-forward decision at registration.
     implicit_mode: Option<u8>,
+    /// Cert-subject username candidates from the peer leaf cert (Go's
+    /// checkClientTLSCertSubject chain), extracted at the TLS handshake
+    /// on the ACCEPTOR side — consumed by the CONNECT-time auth check
+    /// when cluster tls map / check-known-urls is configured. Empty for
+    /// plain conns and on the dialer side (Go authorizes only where the
+    /// CONNECT is received).
+    tls_candidates: Vec<(String, bool)>,
     /// Peer TCP address for /routez.
     peer: std::net::SocketAddr,
     /// The dial address is a configured `--route` URL (Go: is_configured).
@@ -1257,13 +1313,43 @@ where
                     }
                     RouteCommand::Connect(json) => {
                         got_connect = true;
-                        // B21: route auth (Go: processConnect runs
-                        // checkAuthentication BEFORE processRouteConnect —
-                        // the auth violation precedes the cluster-name
-                        // check). Constant-time compares; no auth
-                        // configured = open (Go: Cluster.Username == ""
-                        // authorizes everyone).
-                        if let Some(want_user) = &server.opts.cluster_user {
+                        // B21/B22: Go's isRouterAuthorized order — when
+                        // cluster tls map / check-known-urls is set, auth
+                        // runs through the peer cert's username candidates
+                        // and the CONNECT user/pass is NOT consulted;
+                        // otherwise the user/pass pair (Go: processConnect
+                        // runs checkAuthentication BEFORE
+                        // processRouteConnect — the auth violation precedes
+                        // the cluster-name check); nothing configured =
+                        // open (Go: Cluster.Username == "" authorizes
+                        // everyone).
+                        if server.opts.cluster_tls_map || server.opts.cluster_tls_check_known_urls {
+                            let mut ok = false;
+                            for (cand, is_dns) in &ctx.tls_candidates {
+                                if cand.is_empty() {
+                                    continue;
+                                }
+                                if server.opts.cluster_tls_check_known_urls
+                                    && *is_dns
+                                    && route_dns_matches(cand, &server.opts.routes)
+                                {
+                                    ok = true;
+                                    break;
+                                }
+                                if server.opts.cluster_tls_map {
+                                    if let Some(u) = &server.opts.cluster_user {
+                                        if crate::client::ct_eq(cand, u) {
+                                            ok = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if !ok {
+                                send_err(&tx, "Authorization Violation");
+                                return Err("route authorization violation (cert subject)".into());
+                            }
+                        } else if let Some(want_user) = &server.opts.cluster_user {
                             let want_pass = server.opts.cluster_pass.as_deref().unwrap_or("");
                             let (got_user, got_pass) =
                                 serde_json::from_str::<serde_json::Value>(&json)
@@ -1821,6 +1907,21 @@ pub fn sub_key(cid: u64, sid: &str) -> String {
 /// Queue a `-ERR '<msg>'` frame (Go's sendErr shape).
 fn send_err(tx: &mpsc::Sender<Bytes>, msg: &str) {
     let _ = tx.try_send(Bytes::from(format!("-ERR '{}'\r\n", msg)));
+}
+
+/// Go's dnsAltNameMatches over OUR configured route URLs (cluster tls
+/// `verify_cert_and_check_known_urls`): scheme, userinfo and port are
+/// stripped like url.Hostname(), then RFC 6125 label matching
+/// (leftmost-only single-label wildcard, case-insensitive).
+fn route_dns_matches(dns: &str, routes: &[String]) -> bool {
+    routes.iter().filter_map(|u| normalize_url(u)).any(|hp| {
+        let hostport = hp.rsplit_once('@').map(|(_, h)| h).unwrap_or(&hp);
+        let host = hostport
+            .rsplit_once(':')
+            .map(|(h, _)| h)
+            .unwrap_or(hostport);
+        crate::x509lite::dns_labels_match(dns, host)
+    })
 }
 
 pub fn rs_plus_frame(account: &str, subject: &str, queue: Option<&str>, weight: u64) -> String {

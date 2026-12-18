@@ -1769,3 +1769,228 @@ async fn implicit_discovery_with_auth_forms_mesh() {
     let m = sub_c.next_msg().await;
     assert_eq!(m.payload, b"authed-implicit");
 }
+
+// ---------------------------------------------------------------------------
+// B22: route cert-subject auth (cluster tls map / check-known-urls / pinned)
+// ---------------------------------------------------------------------------
+
+/// Self-signed cluster cert with an explicit CN (write_cluster_certs has
+/// an empty DN); returns (cert_path, key_path, spki_fp, rdn_string) —
+/// the fp/rdn come from the same x509lite paths the server uses.
+fn write_route_cert(cn: &str) -> (String, String, String, String) {
+    let n = CERT_DIR_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "rust-nats-rtls-{}-{}-{}",
+        std::process::id(),
+        nanos,
+        n
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+    params.subject_alt_names = vec![
+        rcgen::SanType::DnsName("localhost".try_into().unwrap()),
+        rcgen::SanType::IpAddress(std::net::IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 1))),
+    ];
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, cn);
+    let key_pair = rcgen::KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key_pair).unwrap();
+    let fp = rust_nats_server::x509lite::spki_sha256_hex(cert.der()).unwrap();
+    let rdn = rust_nats_server::x509lite::subject_rdn_string(cert.der()).unwrap();
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    std::fs::write(&cert_path, cert.pem()).unwrap();
+    std::fs::write(&key_path, key_pair.serialize_pem()).unwrap();
+    (
+        cert_path.to_string_lossy().to_string(),
+        key_path.to_string_lossy().to_string(),
+        fp,
+        rdn,
+    )
+}
+
+/// Cluster TLS map auth (Go's isRouterAuthorized TLSMap branch): the
+/// acceptor matches the dialer cert's subject candidates against
+/// --cluster-user; CONNECT user/pass is NOT consulted. A non-matching
+/// expectation rejects the route.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn route_tls_map_auth() {
+    let (cert, key, _fp, rdn) = write_route_cert("routeMapLeaf");
+    assert_eq!(rdn, "CN=routeMapLeaf");
+    let tls = (cert.clone(), key.clone(), Some(cert.clone()));
+    let a = spawn_node_full(
+        CLUSTER,
+        true,
+        vec![],
+        Some(tls.clone()),
+        |o: &mut Options| {
+            o.cluster_tls_map = true;
+            o.cluster_user = Some(rdn.clone());
+        },
+    )
+    .await;
+    let b = spawn_node_full(
+        CLUSTER,
+        true,
+        vec![format!("nats://127.0.0.1:{}", a.cluster_port.unwrap())],
+        Some(tls.clone()),
+        |_| {},
+    )
+    .await;
+    wait_routes(&a.server, &b.server).await;
+    // Data flows over the cert-authenticated route.
+    let mut sub_a = Raw::connect(a.client_port).await;
+    sub_a.send("SUB map.auth 1\r\n").await;
+    sub_a.flush().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut pub_b = Raw::connect(b.client_port).await;
+    pub_b.send_pub("map.auth", b"cert-ok").await;
+    let m = sub_a.next_msg().await;
+    assert_eq!(m.payload, b"cert-ok");
+
+    // Negative: an acceptor expecting a different subject rejects the
+    // very same dialer (route never registers; the dialer gets -ERR +
+    // close and keeps redialing).
+    let a2 = spawn_node_full(
+        CLUSTER,
+        true,
+        vec![],
+        Some(tls.clone()),
+        |o: &mut Options| {
+            o.cluster_tls_map = true;
+            o.cluster_user = Some("CN=wrongLeaf".to_string());
+        },
+    )
+    .await;
+    let _b2 = spawn_node_full(
+        CLUSTER,
+        true,
+        vec![format!("nats://127.0.0.1:{}", a2.cluster_port.unwrap())],
+        Some(tls),
+        |_| {},
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        a2.server.num_routes(),
+        0,
+        "mismatched map expectation must reject"
+    );
+}
+
+/// Cluster TLS check-known-urls (Go's TLSCheckKnownURLs branch): the
+/// acceptor authorizes a dialer whose cert carries a DNS SAN matching
+/// one of the acceptor's configured route hosts (RFC 6125 labels).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn route_tls_check_known_urls_auth() {
+    let (cert, key, _fp, rdn) = write_route_cert("routeUrlsLeaf");
+    assert_eq!(rdn, "CN=routeUrlsLeaf");
+    let tls = (cert.clone(), key.clone(), Some(cert.clone()));
+    // B is the acceptor with check-known-urls; its configured route host
+    // "localhost" matches the dialer cert's DNS SAN. The route URL itself
+    // points at a dead port — only its HOST takes part in matching (Go
+    // compares url.Hostname() labels), and B never needs to dial it.
+    let b = spawn_node_full(
+        CLUSTER,
+        true,
+        vec![],
+        Some(tls.clone()),
+        |o: &mut Options| {
+            o.cluster_tls_check_known_urls = true;
+            o.routes = vec!["nats://localhost:9".to_string()];
+        },
+    )
+    .await;
+    let a = spawn_node_full(
+        CLUSTER,
+        true,
+        vec![format!("nats://127.0.0.1:{}", b.cluster_port.unwrap())],
+        Some(tls),
+        |_| {},
+    )
+    .await;
+    // B's dead-route dial loop never connects; the A->B route is the
+    // only one that can form — wait on A first, then B.
+    wait_routes_n(&a.server, 1).await;
+    wait_routes_n(&b.server, 1).await;
+    let mut sub_b = Raw::connect(b.client_port).await;
+    sub_b.send("SUB known.urls 1\r\n").await;
+    sub_b.flush().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut pub_a = Raw::connect(a.client_port).await;
+    pub_a.send_pub("known.urls", b"urls-ok").await;
+    let m = sub_b.next_msg().await;
+    assert_eq!(m.payload, b"urls-ok");
+}
+
+/// Cluster TLS pinned certs (Go passes Cluster.TLSPinnedCerts to
+/// doTLSHandshake on BOTH sides): a matching SPKI fingerprint is
+/// accepted, a mismatch closes the conn after the TLS handshake —
+/// before any protocol bytes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn route_tls_pinned_certs_accept_and_reject() {
+    let (cert1, key1, fp1, _rdn1) = write_route_cert("pinOkLeaf");
+    let (_cert2, _key2, fp2, _rdn2) = write_route_cert("pinOtherLeaf");
+    assert_ne!(fp1, fp2);
+    // Positive: hub pins the spoke's fingerprint.
+    let a = spawn_node_full(
+        CLUSTER,
+        true,
+        vec![],
+        Some((cert1.clone(), key1.clone(), Some(cert1.clone()))),
+        |o: &mut Options| {
+            o.cluster_tls_pinned_certs = vec![fp1.clone()];
+        },
+    )
+    .await;
+    let b = spawn_node_full(
+        CLUSTER,
+        true,
+        vec![format!("nats://127.0.0.1:{}", a.cluster_port.unwrap())],
+        Some((cert1.clone(), key1.clone(), Some(cert1.clone()))),
+        |_| {},
+    )
+    .await;
+    wait_routes(&a.server, &b.server).await;
+
+    // Negative: hub pins a DIFFERENT cert's fingerprint — the spoke's
+    // conn is closed after the (CA-valid) TLS handshake, before any
+    // protocol bytes; nothing registers on either side. b2 keeps
+    // ca=cert1 so the handshake itself succeeds and the PIN check is
+    // what rejects (b2 also pins fp2, exercising the dialer side).
+    let a2 = spawn_node_full(
+        CLUSTER,
+        true,
+        vec![],
+        Some((cert1.clone(), key1.clone(), Some(cert1.clone()))),
+        |o: &mut Options| {
+            o.cluster_tls_pinned_certs = vec![fp2.clone()];
+        },
+    )
+    .await;
+    let _b2 = spawn_node_full(
+        CLUSTER,
+        true,
+        vec![format!("nats://127.0.0.1:{}", a2.cluster_port.unwrap())],
+        Some((cert1.clone(), key1, Some(cert1))),
+        |o: &mut Options| {
+            o.cluster_tls_pinned_certs = vec![fp2];
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        a2.server.num_routes(),
+        0,
+        "unpinned peer cert must be rejected"
+    );
+    // Dialer-side pinning too: b2 pinned fp2 but the hub serves cert1 —
+    // b2's dial loop never establishes either.
+    assert_eq!(_b2.server.num_routes(), 0, "dialer-side pin must reject");
+}

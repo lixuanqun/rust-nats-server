@@ -75,7 +75,7 @@ with environment — treat these as a baseline, not a verdict.
 | Clustering (full-mesh routes, interest propagation, resync on reconnect) | ✅ |
 | Route wire-compat with Go `nats-server` (mixed clusters, HMSG headers, CI-verified) | ✅ |
 | Route compression (`--cluster-compression`, Go's s2 framing + delayed-INFO handshake, asymmetric levels Go-interop both directions) | ✅ |
-| Route authentication (`--cluster-user/--cluster-pass`, Go's cluster authorization + per-URL userinfo creds, Go-interop both directions) | ✅ |
+| Route authentication (`--cluster-user/--cluster-pass` + cert-subject auth `--cluster-tls-map/--cluster-tls-check-known-urls/--cluster-tls-pinned-cert`, Go's cluster authorization/tls verify_and_map/verify_cert_and_check_known_urls/pinned_certs, Go-interop both directions) | ✅ |
 | Route pooling (`--cluster-pool-size`, Go 2.10+: FNV per-account conn split, chained dials, mixed-size rolling upgrades) + pinned accounts (`--cluster-pinned-account`, dedicated `route_account` conns dialed AND accepted) | ✅ |
 | Implicit route discovery (route-INFO gossip: `ip` fill-in, `gossip_mode` override/disabled loop rules, implicit + per-account redials — full mesh from partial config, Go-interop both directions) | ✅ |
 | Gateways / Super Cluster (`--gateway-name/--gateway-listen/--gateway-remote`, multi-account, gossip mesh discovery, user/pass + pinned-cert + cert-subject + known-URLs auth, reject-unknown, Go-interop both directions) | ✅ |
@@ -157,6 +157,16 @@ client.publish("foo.bar", "hello".into()).await?;
     --cluster-user <U>      Route auth (Go's cluster authorization):
     --cluster-pass <P>      require + send user/pass (pair required;
                             nats://user:pass@host route URLs override)
+    --cluster-tls-pinned-cert <HEX>
+                            Pin route peers by leaf SPKI sha256
+                            (repeatable; both handshake sides)
+    --cluster-tls-map       Auth route peers by cert subject: candidates
+                            must equal --cluster-user (Go's cluster tls
+                            verify_and_map)
+    --cluster-tls-check-known-urls
+                            Accept route peers whose cert DNS SAN matches
+                            a configured route host (Go's
+                            verify_cert_and_check_known_urls)
 -J, --jetstream             Enable JetStream (persistent streams)
     --store-dir <DIR>       JetStream storage directory
                             (default: rust-nats-jetstream)
@@ -570,9 +580,20 @@ like Go: the route URL's own userinfo (`nats://user:pass@host:port`,
 Go's `sendRouteConnect` reads `url.User`) wins over the global pair,
 which also rides implicit dials to `auth_required` remotes. Verified
 against the real Go server in both directions (compat scenarios P/Q).
-Go additionally supports cert-subject auth for routes
-(`Cluster.TLSMap`/`TLSCheckKnownURLs` — the gateway mechanism reused);
-that route-side variant is not implemented yet.
+Cert-subject auth completes Go's `isRouterAuthorized` chain: with
+`--cluster-tls-map` the peer certificate's username candidates (the B17
+chain: email/DNS/URI SANs → rdn+DCs → rdn) must equal `--cluster-user`
+(Go's `cluster { tls { verify_and_map: true } }` + `authorization {
+user }`); with `--cluster-tls-check-known-urls` a DNS-SAN candidate
+matching one of OUR configured route hosts authorizes the peer (Go's
+`verify_cert_and_check_known_urls`, same RFC 6125 matcher as the
+gateways); either flag REPLACES user/pass (CONNECT credentials are then
+ignored, exactly like Go); and `--cluster-tls-pinned-cert <HEX>`
+(repeatable) enforces SPKI-sha256 pins on BOTH handshake sides (Go
+passes `Cluster.TLSPinnedCerts` to `doTLSHandshake` for solicited and
+accepted conns). Subject auth runs where the CONNECT is received (the
+acceptor), Go's split. Verified against the real Go server in both
+directions (compat scenarios R/S).
 
 ### Mixed clusters with the real Go nats-server
 
@@ -600,7 +621,7 @@ accounts in both dial shapes (rust-dials and mutual-dial, incl. Go's
 auto-pinned `$SYS` dedicated conn), and a 3-node implicit-discovery
 chain (Go A ↔ rust B ↔ Go C with only two configured links — rust
 dials the third hop from Go's flooded route INFO), with the official
-`nats-py` client (13 scenarios, 117 checks — run against both Go 2.15.x
+`nats-py` client (15 scenarios, 135 checks — run against both Go 2.15.x
 and 2.16.x):
 
 ```
@@ -621,6 +642,8 @@ PASS  O(implicit-discovery-chain):B-C-implicit: ... (8 checks over the GOSSIPED 
 PASS  O(implicit-discovery-chain): implicit mesh formed (all nodes >=6 conns)
 PASS  P(rust-dials-go+route-auth): ... (8 checks, Go's cluster authorization)
 PASS  Q(go-dials-rust+route-auth): ... (8 checks, Go's route URL userinfo creds)
+PASS  R(rust-dials-go+tls-map): ... (8 checks, Go's verify_and_map cert auth)
+PASS  S(go-dials-rust+tls-map): ... (8 checks, rust --cluster-tls-map cert auth)
 ```
 
 ```bash
@@ -834,10 +857,8 @@ against both Go 2.15.x and 2.16.x.
 
 Current v0 limits: an implicit gateway's dial loop sticks to the first
 address gossiped for it (later URLs are merged for re-gossiping only);
-cert-subject auth skips Go's LDAP-DN candidate (the gateway auth fn
-rejects it anyway); routes support user/pass auth but not Go's
-cert-subject route auth (`Cluster.TLSMap`/`TLSCheckKnownURLs` — the
-gateway mechanism exists, the route-side variant is not wired up);
+cert-subject auth skips Go's LDAP-DN candidate (the gateway/route auth
+fns reject it anyway);
 `connect_urls` in flooded route INFOs are not propagated to clients (no
 client-side cluster discovery); and unlike Go we never auto-pin `$SYS`
 (no system account) and we accept incoming dedicated conns for accounts

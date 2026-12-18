@@ -125,6 +125,25 @@ pub struct Options {
     pub cluster_user: Option<String>,
     /// Password for `cluster_user`.
     pub cluster_pass: Option<String>,
+    /// Pinned peer certificate fingerprints for route TLS (Go's
+    /// `cluster { tls { pinned_certs } }` → opts.Cluster.TLSPinnedCerts,
+    /// enforced in doTLSHandshake on BOTH sides): lower-hex SHA-256 of
+    /// the DER SubjectPublicKeyInfo; non-empty = required match, failure
+    /// closes the connection.
+    pub cluster_tls_pinned_certs: Vec<String>,
+    /// Route cert-subject auth (Go's `cluster { tls { map: true } }` →
+    /// opts.Cluster.TLSMap): the peer certificate's username candidates
+    /// (B17 chain: email/DNS/URI SANs → rdn+DCs → rdn) are matched
+    /// against `cluster_user`; CONNECT user/pass are not consulted.
+    /// Acceptor-side only, like Go's isRouterAuthorized.
+    pub cluster_tls_map: bool,
+    /// Authorize route peers whose cert carries a DNS SAN matching one
+    /// of OUR configured route URL hosts (Go's
+    /// `cluster { tls { verify_cert_and_check_known_urls: true } }` →
+    /// opts.Cluster.TLSCheckKnownURLs; RFC 6125 label matching). Either
+    /// flag routes auth through the cert candidates, exactly like Go —
+    /// and like Go it then IGNORES user/pass on the CONNECT.
+    pub cluster_tls_check_known_urls: bool,
     /// Cluster (route) compression mode — the same s2/snappy negotiation
     /// as leafnodes (Go's `cluster { compression { mode } }`): off |
     /// accept | s2_auto | s2_uncompressed | s2_fast | s2_better | s2_best.
@@ -241,6 +260,9 @@ impl Default for Options {
             cluster_tls_ca: None,
             cluster_user: None,
             cluster_pass: None,
+            cluster_tls_pinned_certs: Vec::new(),
+            cluster_tls_map: false,
+            cluster_tls_check_known_urls: false,
             cluster_compression: None,
             leaf_listen: None,
             leaf_remotes: Vec::new(),

@@ -392,6 +392,23 @@ pub fn tls_map_candidates(der: &[u8]) -> Option<Vec<(String, bool)>> {
     Some(out)
 }
 
+/// Go's dnsAltNameMatches + dnsAltNameLabels core (RFC 6125 §6.4.3):
+/// a DNS-altname certificate candidate matches one configured host when
+/// the label counts are equal, comparison is case-insensitive, and a
+/// leftmost `*` matches exactly one label (wildcards nowhere else).
+/// Shared by the gateway (`tls_check_known_urls` vs gateway remotes)
+/// and route (`cluster tls verify_cert_and_check_known_urls` vs
+/// configured routes) known-URLs checks.
+pub fn dns_labels_match(dns: &str, host: &str) -> bool {
+    let labels: Vec<String> = dns.to_lowercase().split('.').map(String::from).collect();
+    let hl: Vec<String> = host.to_lowercase().split('.').map(String::from).collect();
+    if hl.len() != labels.len() {
+        return false;
+    }
+    let start = usize::from(labels.first().map(|l| l == "*").unwrap_or(false));
+    labels[start..] == hl[start..]
+}
+
 fn decode_oid(oid: &[u8]) -> Vec<u64> {
     let mut arcs = Vec::new();
     let first = match oid.first() {
