@@ -85,6 +85,22 @@ struct Inner {
     state: State,
     line: Vec<u8>,
     payload: Vec<u8>,
+    /// B26: allocation caches (pure allocator reuse — no semantic
+    /// change). `pool_strings` backs PUB/HPUB subject+reply Strings;
+    /// `pool_vecs` re-arms `payload` after it is taken by a completed
+    /// command. Bounded so a burst of large frames cannot pin memory.
+    pool_strings: Vec<String>,
+    pool_vecs: Vec<Vec<u8>>,
+}
+
+/// Cap for each parser allocation cache.
+const POOL_MAX: usize = 8;
+
+/// A String carrying `s`, reusing a pooled allocation when available.
+fn pooled_string(pool: &mut Vec<String>, s: &str) -> String {
+    let mut v = pool.pop().unwrap_or_default();
+    v.push_str(s);
+    v
 }
 
 /// Streaming protocol parser. Feed it raw bytes as they arrive.
@@ -96,6 +112,47 @@ pub struct Parser {
 impl Parser {
     pub fn parse(&mut self, data: &[u8], max_payload: usize) -> Result<Vec<Command>, ProtoError> {
         self.inner.parse(data, max_payload)
+    }
+
+    /// B26: recycle the buffers of a PROCESSED Pub/Hpub command back into
+    /// the parser's allocation caches (pure allocator reuse — commands
+    /// are semantically unchanged). Call after the server is done with
+    /// the command's data. `headers`: the HPUB header block, if any.
+    pub fn recycle_pub(
+        &mut self,
+        subject: String,
+        reply: Option<String>,
+        payload: Vec<u8>,
+        headers: Option<Vec<u8>>,
+    ) {
+        let i = &mut self.inner;
+        if i.pool_strings.len() < POOL_MAX {
+            let mut s = subject;
+            s.clear();
+            i.pool_strings.push(s);
+        }
+        if let Some(mut r) = reply {
+            if i.pool_strings.len() < POOL_MAX {
+                r.clear();
+                i.pool_strings.push(r);
+            }
+        }
+        let mut p = payload;
+        p.clear();
+        if p.capacity() > i.payload.capacity() {
+            let old = std::mem::replace(&mut i.payload, p);
+            if old.capacity() > 0 && i.pool_vecs.len() < POOL_MAX {
+                i.pool_vecs.push(old);
+            }
+        } else if i.pool_vecs.len() < POOL_MAX {
+            i.pool_vecs.push(p);
+        }
+        if let Some(mut h) = headers {
+            h.clear();
+            if h.capacity() > 0 && i.pool_vecs.len() < POOL_MAX {
+                i.pool_vecs.push(h);
+            }
+        }
     }
 }
 
@@ -145,8 +202,14 @@ impl Inner {
                     Some(pos) => {
                         self.line.extend_from_slice(&data[i..i + pos]);
                         i += pos + 1;
-                        let raw = std::mem::take(&mut self.line);
-                        match process_line(&raw, max_payload)? {
+                        // B26: hand the line buffer to process_line and
+                        // PUT IT BACK afterwards — steady-state line
+                        // processing allocates nothing.
+                        let mut raw = std::mem::take(&mut self.line);
+                        let action = process_line(&raw, max_payload, &mut self.pool_strings);
+                        raw.clear();
+                        self.line = raw;
+                        match action? {
                             LineAction::None => State::Op,
                             LineAction::Cmd(c) => {
                                 out.push(c);
@@ -158,6 +221,14 @@ impl Inner {
                                 total,
                                 hdr_len,
                             } => {
+                                // Re-arm the payload buffer from the pool
+                                // (the completed command took the previous
+                                // one; recycle_pub returns it later).
+                                if self.payload.capacity() == 0 {
+                                    if let Some(v) = self.pool_vecs.pop() {
+                                        self.payload = v;
+                                    }
+                                }
                                 self.payload.reserve(total);
                                 State::Payload {
                                     subject,
@@ -213,7 +284,11 @@ impl Inner {
     }
 }
 
-fn process_line(raw: &[u8], max_payload: usize) -> Result<LineAction, ProtoError> {
+fn process_line(
+    raw: &[u8],
+    max_payload: usize,
+    strings: &mut Vec<String>,
+) -> Result<LineAction, ProtoError> {
     let text = String::from_utf8_lossy(raw);
     let text = text.trim_end_matches('\r').trim();
     if text.is_empty() {
@@ -221,98 +296,99 @@ fn process_line(raw: &[u8], max_payload: usize) -> Result<LineAction, ProtoError
     }
     let mut it = text.split_whitespace();
     let op = it.next().unwrap();
-    let action = match op.to_ascii_uppercase().as_str() {
-        "PING" => LineAction::Cmd(Command::Ping),
-        "PONG" => LineAction::Cmd(Command::Pong),
-        "CONNECT" => LineAction::Cmd(Command::Connect(text[op.len()..].trim().to_string())),
-        "SUB" => {
-            let args: Vec<&str> = it.collect();
-            match args.len() {
-                2 => LineAction::Cmd(Command::Sub {
-                    subject: args[0].to_string(),
-                    queue: None,
-                    sid: args[1].to_string(),
-                }),
-                3 => LineAction::Cmd(Command::Sub {
-                    subject: args[0].to_string(),
-                    queue: Some(args[1].to_string()),
-                    sid: args[2].to_string(),
-                }),
-                _ => return Err(ProtoError::BadArgs("SUB takes subject [queue] sid")),
-            }
+    // B26: case-insensitive compares instead of `to_ascii_uppercase()` —
+    // the per-line String allocation is gone from the hot path.
+    let action = if op.eq_ignore_ascii_case("PING") {
+        LineAction::Cmd(Command::Ping)
+    } else if op.eq_ignore_ascii_case("PONG") {
+        LineAction::Cmd(Command::Pong)
+    } else if op.eq_ignore_ascii_case("CONNECT") {
+        LineAction::Cmd(Command::Connect(text[op.len()..].trim().to_string()))
+    } else if op.eq_ignore_ascii_case("SUB") {
+        let args: Vec<&str> = it.collect();
+        match args.len() {
+            2 => LineAction::Cmd(Command::Sub {
+                subject: args[0].to_string(),
+                queue: None,
+                sid: args[1].to_string(),
+            }),
+            3 => LineAction::Cmd(Command::Sub {
+                subject: args[0].to_string(),
+                queue: Some(args[1].to_string()),
+                sid: args[2].to_string(),
+            }),
+            _ => return Err(ProtoError::BadArgs("SUB takes subject [queue] sid")),
         }
-        "UNSUB" => {
-            let args: Vec<&str> = it.collect();
-            match args.len() {
-                1 => LineAction::Cmd(Command::Unsub {
+    } else if op.eq_ignore_ascii_case("UNSUB") {
+        let args: Vec<&str> = it.collect();
+        match args.len() {
+            1 => LineAction::Cmd(Command::Unsub {
+                sid: args[0].to_string(),
+                max_msgs: None,
+            }),
+            2 => {
+                let m: u64 = args[1]
+                    .parse()
+                    .map_err(|_| ProtoError::BadArgs("UNSUB max_msgs must be a number"))?;
+                LineAction::Cmd(Command::Unsub {
                     sid: args[0].to_string(),
-                    max_msgs: None,
-                }),
-                2 => {
-                    let m: u64 = args[1]
-                        .parse()
-                        .map_err(|_| ProtoError::BadArgs("UNSUB max_msgs must be a number"))?;
-                    LineAction::Cmd(Command::Unsub {
-                        sid: args[0].to_string(),
-                        max_msgs: Some(m),
-                    })
-                }
-                _ => return Err(ProtoError::BadArgs("UNSUB takes sid [max_msgs]")),
+                    max_msgs: Some(m),
+                })
             }
+            _ => return Err(ProtoError::BadArgs("UNSUB takes sid [max_msgs]")),
         }
-        "PUB" => {
-            let args: Vec<&str> = it.collect();
-            let (subject, reply, nbytes) = match args.len() {
-                2 => (args[0], None, args[1]),
-                3 => (args[0], Some(args[1]), args[2]),
-                _ => return Err(ProtoError::BadArgs("PUB takes subject [reply] bytes")),
-            };
-            let total: usize = nbytes
-                .parse()
-                .map_err(|_| ProtoError::BadArgs("PUB byte count must be a number"))?;
-            if total > max_payload {
-                return Err(ProtoError::MaxPayload);
-            }
-            LineAction::Payload {
-                subject: subject.to_string(),
-                reply: reply.map(|s| s.to_string()),
-                total,
-                hdr_len: 0,
-            }
+    } else if op.eq_ignore_ascii_case("PUB") {
+        let args: Vec<&str> = it.collect();
+        let (subject, reply, nbytes) = match args.len() {
+            2 => (args[0], None, args[1]),
+            3 => (args[0], Some(args[1]), args[2]),
+            _ => return Err(ProtoError::BadArgs("PUB takes subject [reply] bytes")),
+        };
+        let total: usize = nbytes
+            .parse()
+            .map_err(|_| ProtoError::BadArgs("PUB byte count must be a number"))?;
+        if total > max_payload {
+            return Err(ProtoError::MaxPayload);
         }
-        "HPUB" => {
-            // HPUB <subject> [reply] <hdrLen> <totalLen>; totalLen includes
-            // the header block, payload = totalLen - hdrLen bytes after it.
-            let args: Vec<&str> = it.collect();
-            let (subject, reply, hdrs, nbytes) = match args.len() {
-                3 => (args[0], None, args[1], args[2]),
-                4 => (args[0], Some(args[1]), args[2], args[3]),
-                _ => {
-                    return Err(ProtoError::BadArgs(
-                        "HPUB takes subject [reply] hdrLen totalLen",
-                    ))
-                }
-            };
-            let hdr_len: usize = hdrs
-                .parse()
-                .map_err(|_| ProtoError::BadArgs("HPUB header length must be a number"))?;
-            let total: usize = nbytes
-                .parse()
-                .map_err(|_| ProtoError::BadArgs("HPUB byte count must be a number"))?;
-            if total > max_payload {
-                return Err(ProtoError::MaxPayload);
-            }
-            if hdr_len > total {
-                return Err(ProtoError::BadArgs("HPUB header length exceeds total"));
-            }
-            LineAction::Payload {
-                subject: subject.to_string(),
-                reply: reply.map(|s| s.to_string()),
-                total,
-                hdr_len,
-            }
+        LineAction::Payload {
+            subject: pooled_string(strings, subject),
+            reply: reply.map(|s| pooled_string(strings, s)),
+            total,
+            hdr_len: 0,
         }
-        other => return Err(ProtoError::InvalidOp(other.to_string())),
+    } else if op.eq_ignore_ascii_case("HPUB") {
+        // HPUB <subject> [reply] <hdrLen> <totalLen>; totalLen includes
+        // the header block, payload = totalLen - hdrLen bytes after it.
+        let args: Vec<&str> = it.collect();
+        let (subject, reply, hdrs, nbytes) = match args.len() {
+            3 => (args[0], None, args[1], args[2]),
+            4 => (args[0], Some(args[1]), args[2], args[3]),
+            _ => {
+                return Err(ProtoError::BadArgs(
+                    "HPUB takes subject [reply] hdrLen totalLen",
+                ))
+            }
+        };
+        let hdr_len: usize = hdrs
+            .parse()
+            .map_err(|_| ProtoError::BadArgs("HPUB header length must be a number"))?;
+        let total: usize = nbytes
+            .parse()
+            .map_err(|_| ProtoError::BadArgs("HPUB byte count must be a number"))?;
+        if total > max_payload {
+            return Err(ProtoError::MaxPayload);
+        }
+        if hdr_len > total {
+            return Err(ProtoError::BadArgs("HPUB header length exceeds total"));
+        }
+        LineAction::Payload {
+            subject: pooled_string(strings, subject),
+            reply: reply.map(|s| pooled_string(strings, s)),
+            total,
+            hdr_len,
+        }
+    } else {
+        return Err(ProtoError::InvalidOp(op.to_ascii_uppercase()));
     };
     Ok(action)
 }

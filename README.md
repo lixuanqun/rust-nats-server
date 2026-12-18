@@ -42,7 +42,7 @@ diagnostic):
 |---|---|---|
 | Throughput, 128B pub→sub | 1.19M msgs/s | **2.27M msgs/s** |
 | Throughput, 1KB pub→sub | 625k msgs/s (611 MB/s) | 699k msgs/s (683 MB/s) |
-| Ingest diagnostic, 128B pub-only | 2.0M msgs/s | **4.2M msgs/s** |
+| Ingest diagnostic, 128B pub-only | 2.35M msgs/s | **4.2M msgs/s** |
 | Request/reply avg | **82 µs** | 89 µs |
 | Request/reply p50 | **78 µs** | 84 µs |
 | Request/reply p99 | **130 µs** | 151 µs |
@@ -58,10 +58,14 @@ subscriptions + frames built directly into their final buffer added
 +25% (1.6→2.0M/s) and 128B pub→sub +12%; the delivery de-locking round
 (subscriptions carry their conn state — the pub→sub path went from 4
 RwLocks to 1, routes/leaves locks only when links exist) was throughput-
-flat but consistently tightened the tail (p99 −12%, best max 0.8ms).
+flat but consistently tightened the tail (p99 −12%, best max 0.8ms); the
+parser pooling round made steady-state client parsing allocation-free
+(line/payload buffers recycled, subject/reply string pool, allocation-
+free opcode dispatch) for another +17% ingest (2.0→2.35M/s — +47% over
+the original 1.6M/s).
 Closing the remaining gap needs architectural work (borrowed parse
-buffers to remove the per-message subject/payload allocations;
-same-task write batching to remove the per-delivery channel handoff).
+buffers to remove the last per-message payload copy; same-task write
+batching to remove the per-delivery channel handoff).
 Numbers vary with environment — treat these as a baseline, not a verdict.
 
 ## Status: Phase 1 — Core NATS ✅ (basic)

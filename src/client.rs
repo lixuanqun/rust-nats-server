@@ -343,6 +343,9 @@ async fn run_session<S>(
                         &payload,
                     );
                     send_ok(&tx, verbose);
+                    // B26: the command's buffers are dead now — hand them
+                    // back to the parser's allocation caches.
+                    parser.recycle_pub(subject, reply, payload, None);
                 }
                 Command::Hpub {
                     subject,
@@ -392,6 +395,7 @@ async fn run_session<S>(
                         &payload,
                     );
                     send_ok(&tx, verbose);
+                    parser.recycle_pub(subject, reply, payload, Some(headers));
                 }
                 Command::Ping => {
                     let _ = tx.try_send(Bytes::from_static(b"PONG\r\n"));
