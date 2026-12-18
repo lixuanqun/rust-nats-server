@@ -103,6 +103,59 @@ impl Match {
     pub fn num_subs(&self) -> usize {
         self.plain.len() + self.queues.values().map(|v| v.len()).sum::<usize>()
     }
+
+    /// Empty the buffers but KEEP their allocations (thread-local reuse).
+    pub fn clear(&mut self) {
+        self.plain.clear();
+        self.queues.clear();
+    }
+}
+
+// B23: thread-local Match reuse for the publish hot path. take/put (not
+// a held RefCell borrow) so nested matching — e.g. fanout_to_mqtt inside
+// route_message — degrades to a fresh Match instead of panicking; the
+// Drop guard returns the buffers on every exit path (early returns and
+// unwinding included).
+thread_local! {
+    static MATCH_POOL: std::cell::RefCell<Option<Match>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// A Match whose buffers came from (and return to) the thread-local pool.
+pub struct MatchGuard(Option<Match>);
+
+impl std::ops::Deref for MatchGuard {
+    type Target = Match;
+    fn deref(&self) -> &Match {
+        self.0.as_ref().expect("MatchGuard already taken")
+    }
+}
+
+impl Drop for MatchGuard {
+    fn drop(&mut self) {
+        if let Some(mut m) = self.0.take() {
+            m.clear();
+            MATCH_POOL.with(|p| {
+                let mut p = p.borrow_mut();
+                if p.is_none() {
+                    *p = Some(m);
+                }
+            });
+        }
+    }
+}
+
+/// match_subject with thread-local buffer reuse (hot path: every
+/// publish); `None` sublist yields an empty match. The guard derefs to
+/// [`Match`].
+pub fn match_subject_scoped(sl: Option<&Sublist>, subject: &str) -> MatchGuard {
+    let mut m = MATCH_POOL
+        .with(|p| p.borrow_mut().take())
+        .unwrap_or_default();
+    if let Some(sl) = sl {
+        match_str(&sl.root, subject, &mut m);
+    }
+    MatchGuard(Some(m))
 }
 
 #[derive(Debug, Default)]

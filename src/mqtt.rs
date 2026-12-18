@@ -594,7 +594,7 @@ fn save_session(server: &Server, client_id: &str, subs: &[(String, u8)]) {
         };
         if let Ok(body) = serde_json::to_vec(&rec) {
             server.publish(
-                0,
+                None,
                 GLOBAL_ACCOUNT,
                 &format!("{}{}", MQTT_SESS_PREFIX, session_key(client_id)),
                 None,
@@ -621,7 +621,7 @@ fn delete_session(server: &Server, client_id: &str) {
         };
         if let Ok(body) = serde_json::to_vec(&rec) {
             server.publish(
-                0,
+                None,
                 GLOBAL_ACCOUNT,
                 &format!("{}{}", MQTT_SESS_PREFIX, session_key(client_id)),
                 None,
@@ -919,7 +919,7 @@ async fn handle_conn(server: Arc<Server>, stream: TcpStream) -> Result<(), Strin
                     let pid = u16::from_be_bytes([pkt.body[0], pkt.body[1]]);
                     if let Some((subject, payload, retain)) = qos2_pending.remove(&pid) {
                         apply_retained(&server, &subject, 2, &payload, retain);
-                        server.publish(0, GLOBAL_ACCOUNT, &subject, None, None, &payload);
+                        server.publish(None, GLOBAL_ACCOUNT, &subject, None, None, &payload);
                     }
                     send(ack_frame(PKT_PUBCOMP, pid));
                 }
@@ -997,7 +997,14 @@ async fn handle_conn(server: Arc<Server>, stream: TcpStream) -> Result<(), Strin
     if !clean_disconnect && !sess.was_taken_over() {
         if let Some(will) = info.will {
             apply_retained(&server, &will.subject, will.qos, &will.payload, will.retain);
-            server.publish(0, GLOBAL_ACCOUNT, &will.subject, None, None, &will.payload);
+            server.publish(
+                None,
+                GLOBAL_ACCOUNT,
+                &will.subject,
+                None,
+                None,
+                &will.payload,
+            );
         }
     }
     drop(send);
@@ -1031,7 +1038,7 @@ fn apply_retained(server: &Server, subject: &str, qos: u8, payload: &[u8], retai
         });
         if let Ok(body) = serde_json::to_vec(&rec) {
             server.publish(
-                0,
+                None,
                 GLOBAL_ACCOUNT,
                 &format!("{}{}", MQTT_RMSG_PREFIX, subject),
                 None,
@@ -1129,11 +1136,11 @@ fn handle_publish<F: Fn(Bytes)>(
     match qos {
         0 => {
             apply_retained(server, &subject, 0, payload, retain);
-            server.publish(0, GLOBAL_ACCOUNT, &subject, None, None, payload);
+            server.publish(None, GLOBAL_ACCOUNT, &subject, None, None, payload);
         }
         1 => {
             apply_retained(server, &subject, 1, payload, retain);
-            server.publish(0, GLOBAL_ACCOUNT, &subject, None, None, payload);
+            server.publish(None, GLOBAL_ACCOUNT, &subject, None, None, payload);
             send(ack_frame(PKT_PUBACK, pid));
         }
         _ => {

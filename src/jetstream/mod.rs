@@ -1421,7 +1421,7 @@ impl JetStream {
         // (proposes if it IS the leader) and route interest carries it to
         // the other members — exactly one proposal, by the leader.
         server.publish(
-            0,
+            None,
             crate::opts::GLOBAL_ACCOUNT,
             &format!("{}{}", CAPI_PREFIX, stream_name),
             None,
@@ -1752,7 +1752,7 @@ impl JetStream {
                 serde_json::to_vec(&serde_json::json!({ "op": "ack", "name": cname, "sseq": sseq }))
             {
                 server.publish(
-                    0,
+                    None,
                     crate::opts::GLOBAL_ACCOUNT,
                     &format!("{}{}", CAPI_PREFIX, sname),
                     None,

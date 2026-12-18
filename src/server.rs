@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -16,7 +16,7 @@ use crate::route::{
     hmsg_frame, hmsg_frame_ded, now_ms, rmsg_frame, rmsg_frame_ded, rs_minus_frame,
     rs_minus_frame_ded, rs_plus_frame, rs_plus_frame_ded, Route,
 };
-use crate::sublist::{Match, Sublist, Subscription};
+use crate::sublist::{Sublist, Subscription};
 
 /// Size of the per-connection outbound queue. Clients that cannot keep up
 /// are treated as slow consumers (messages are dropped, matching Core NATS
@@ -217,6 +217,13 @@ pub struct Server {
     pub in_bytes: AtomicU64,
     pub out_bytes: AtomicU64,
     pub slow_consumers: AtomicU64,
+    /// Live-count mirrors of the link maps (B23): the publish fast path
+    /// reads these instead of taking RwLocks on maps that are empty on a
+    /// standalone server. Maintained at the register/unregister sites.
+    route_len: AtomicUsize,
+    leaf_len: AtomicUsize,
+    gw_out_len: AtomicUsize,
+    mqtt_clients_len: AtomicUsize,
 }
 
 impl Server {
@@ -351,6 +358,10 @@ impl Server {
             in_bytes: AtomicU64::new(0),
             out_bytes: AtomicU64::new(0),
             slow_consumers: AtomicU64::new(0),
+            route_len: AtomicUsize::new(0),
+            leaf_len: AtomicUsize::new(0),
+            gw_out_len: AtomicUsize::new(0),
+            mqtt_clients_len: AtomicUsize::new(0),
         });
         // Advertise route interest for startup-restored streams so peers
         // route matching publishes to this node for capture (JS is $G-only;
@@ -484,11 +495,16 @@ impl Server {
     /// Returns false when a gateway with the same name is already
     /// registered (Go rejects the duplicate; the caller closes the conn).
     pub fn register_gateway_out(&self, gw: Arc<Gateway>) -> bool {
-        self.gateways_out
+        let inserted = self
+            .gateways_out
             .write()
             .unwrap()
             .insert(gw.name.clone(), gw)
-            .is_none()
+            .is_none();
+        if inserted {
+            self.gw_out_len.fetch_add(1, Ordering::Relaxed);
+        }
+        inserted
     }
 
     /// Register an INBOUND gateway (the remote sends messages through it;
@@ -503,6 +519,7 @@ impl Server {
         let mut out = self.gateways_out.write().unwrap();
         if out.get(name).map(|g| g.id) == Some(id) {
             out.remove(name);
+            self.gw_out_len.fetch_sub(1, Ordering::Relaxed);
         }
     }
 
@@ -673,12 +690,16 @@ impl Server {
 
     pub fn register_leaf(&self, leaf: Arc<Leaf>) {
         self.leaves.write().unwrap().insert(leaf.id, leaf);
+        self.leaf_len.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Remove a leaf connection and withdraw the interest it advertised
     /// (routes and other leaves get the resulting RS-/LS- updates).
     pub fn unregister_leaf(&self, leaf_id: u64) {
         let leaf = self.leaves.write().unwrap().remove(&leaf_id);
+        if leaf.is_some() {
+            self.leaf_len.fetch_sub(1, Ordering::Relaxed);
+        }
         if let Some(l) = leaf {
             for (subject, queue, weight) in l.advertised() {
                 self.update_cluster_interest(
@@ -739,11 +760,15 @@ impl Server {
             }
         }
         routes.insert(route.id, route);
+        self.route_len.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
     pub fn unregister_route(&self, route_id: u64) {
         let r = self.routes.write().unwrap().remove(&route_id);
+        if r.is_some() {
+            self.route_len.fetch_sub(1, Ordering::Relaxed);
+        }
         // The dying route's advertised interest fed the gateway
         // aggregation (route_gw_interest); withdraw exactly what it added.
         if let Some(r) = r {
@@ -1453,9 +1478,13 @@ impl Server {
     /// API/ack subjects are intercepted first; otherwise deliver locally +
     /// to routes, then capture into matching streams. Returns local
     /// deliveries.
+    /// Client-originated publish. `sender`: the publishing connection's
+    /// state when it has one (B23: the session task holds the Arc
+    /// directly — no clients-map lock per message); MQTT-originated
+    /// publishes pass None.
     pub fn publish(
         &self,
-        from: u64,
+        sender: Option<&ClientState>,
         account: &str,
         subject: &str,
         reply: Option<&str>,
@@ -1465,7 +1494,7 @@ impl Server {
         self.in_msgs.fetch_add(1, Ordering::Relaxed);
         self.in_bytes
             .fetch_add(payload.len() as u64, Ordering::Relaxed);
-        if let Some(sender) = self.clients.read().unwrap().get(&from) {
+        if let Some(sender) = sender {
             sender.in_msgs.fetch_add(1, Ordering::Relaxed);
             sender
                 .in_bytes
@@ -1539,10 +1568,21 @@ impl Server {
         origin_leaf: Option<u64>,
     ) -> u64 {
         let frame_subject = display_subject.unwrap_or(subject);
-        let m: Match = match self.subs.read().unwrap().get(account) {
-            Some(sl) => sl.match_subject(subject),
-            None => Match::default(),
-        };
+        let m =
+            crate::sublist::match_subject_scoped(self.subs.read().unwrap().get(account), subject);
+        // B23 fast path: no local interest and no cluster links — skip
+        // the routes/clients/leaves lock acquisitions entirely (the
+        // atomic mirrors are maintained at the register/unregister
+        // sites). Gateways and MQTT keep their own atomically-gated
+        // fanouts below.
+        if m.is_empty()
+            && self.route_len.load(Ordering::Relaxed) == 0
+            && self.leaf_len.load(Ordering::Relaxed) == 0
+        {
+            self.fanout_to_gateways(account, subject, reply, headers, payload, &[]);
+            self.fanout_to_mqtt(account, subject, frame_subject, payload);
+            return 0;
+        }
         let routes = self.routes.read().unwrap();
         let clients = self.clients.read().unwrap();
         let leaves = self.leaves.read().unwrap();
@@ -1995,6 +2035,12 @@ impl Server {
         payload: &[u8],
         delivered_queues: &[String],
     ) {
+        // B23: atomic pre-gate — the common standalone case never takes
+        // the map lock (same early-out as the is_empty check below, minus
+        // the RwLock acquisition).
+        if self.gw_out_len.load(Ordering::Relaxed) == 0 {
+            return;
+        }
         let gws = self.gateways_out.read().unwrap();
         // All accounts ride gateways (B11); the remote's per-account
         // interest (RS± with account tokens, A- markers) decides
@@ -2075,10 +2121,8 @@ impl Server {
         payload: &[u8],
         queue_filter: &[String],
     ) -> Vec<String> {
-        let m: Match = match self.subs.read().unwrap().get(account) {
-            Some(sl) => sl.match_subject(subject),
-            None => return Vec::new(),
-        };
+        let m =
+            crate::sublist::match_subject_scoped(self.subs.read().unwrap().get(account), subject);
         if m.is_empty() {
             return Vec::new();
         }
@@ -2324,13 +2368,26 @@ impl Server {
             .insert(sess.client_id.clone(), sess.id)
             .and_then(|old_id| sessions.remove(&old_id));
         sessions.insert(sess.id, sess);
+        // Net count: +1 for the new session, -1 when a takeover displaced
+        // an old one.
+        if old.is_none() {
+            self.mqtt_clients_len.fetch_add(1, Ordering::Relaxed);
+        }
         old
     }
 
     /// Remove the session and all of its subscriptions. Idempotent: safe
     /// for sessions displaced by a takeover (already out of the maps).
     pub fn unregister_mqtt_session(&self, sess: &crate::mqtt::MqttSession) {
-        self.mqtt_sessions.write().unwrap().remove(&sess.id);
+        if self
+            .mqtt_sessions
+            .write()
+            .unwrap()
+            .remove(&sess.id)
+            .is_some()
+        {
+            self.mqtt_clients_len.fetch_sub(1, Ordering::Relaxed);
+        }
         {
             let mut byc = self.mqtt_by_client.write().unwrap();
             if byc.get(&sess.client_id) == Some(&sess.id) {
@@ -2357,7 +2414,13 @@ impl Server {
         if account != GLOBAL_ACCOUNT {
             return;
         }
-        let m = self.mqtt_subs.read().unwrap().match_subject(subject);
+        // B23: atomic pre-gate — no MQTT clients means no MQTT subs;
+        // skips the sublist lock AND its match walk per publish.
+        if self.mqtt_clients_len.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let m =
+            crate::sublist::match_subject_scoped(Some(&self.mqtt_subs.read().unwrap()), subject);
         if m.plain.is_empty() {
             return;
         }

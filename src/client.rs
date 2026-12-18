@@ -326,7 +326,14 @@ async fn run_session<S>(
                             }
                         }
                     }
-                    server.publish(cid, &account, &subject, reply.as_deref(), None, &payload);
+                    server.publish(
+                        Some(&cs),
+                        &account,
+                        &subject,
+                        reply.as_deref(),
+                        None,
+                        &payload,
+                    );
                     send_ok(&tx, verbose);
                 }
                 Command::Hpub {
@@ -369,7 +376,7 @@ async fn run_session<S>(
                         }
                     }
                     server.publish(
-                        cid,
+                        Some(&cs),
                         &account,
                         &subject,
                         reply.as_deref(),

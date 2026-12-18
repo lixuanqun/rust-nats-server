@@ -23,9 +23,44 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|| "nats://127.0.0.1:4222".to_string());
     println!("benchmarking {}", url);
 
+    // Diagnostic mode: publish to a subject with NO subscribers —
+    // isolates the server's parse + subject-match + interest-check path
+    // from the delivery/write path (same official client both servers).
+    if std::env::args().nth(2).as_deref() == Some("pubonly") {
+        pub_only("bench.noint", THROUGHPUT_SMALL.0, THROUGHPUT_SMALL.1, &url).await?;
+        return Ok(());
+    }
+
     throughput("bench.t128", THROUGHPUT_SMALL.0, THROUGHPUT_SMALL.1, &url).await?;
     throughput("bench.t1k", THROUGHPUT_LARGE.0, THROUGHPUT_LARGE.1, &url).await?;
     latency(&url).await?;
+    Ok(())
+}
+
+async fn pub_only(
+    subject: &str,
+    size: usize,
+    count: usize,
+    url: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let pub_conn = async_nats::connect(url).await?;
+    let payload = vec![b'x'; size];
+    let t0 = Instant::now();
+    for _ in 0..count {
+        pub_conn
+            .publish(subject.to_string(), payload.clone().into())
+            .await?;
+    }
+    pub_conn.flush().await?;
+    let elapsed = t0.elapsed();
+    let msgs = count as f64 / elapsed.as_secs_f64();
+    println!(
+        "pub-only {:>5}B x {:>7}: {:>12.0} msgs/s  (total {:.2}s)",
+        size,
+        count,
+        msgs,
+        elapsed.as_secs_f64()
+    );
     Ok(())
 }
 

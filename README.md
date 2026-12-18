@@ -32,27 +32,34 @@ python tests/compat/nats_py_compat.py   # terminal 2
 
 ## Benchmarks
 
-Same machine, same official `async-nats` client, back-to-back runs
-(Windows 11, localhost TCP; reproduce with
-`cargo run --release --example bench -- nats://host:port`):
+Same machine, same official `async-nats` client, ALTERNATING rust/Go runs
+in the same quiet window, best-of-3 per side (Windows 11, localhost TCP;
+reproduce with `cargo run --release --example bench -- nats://host:port`;
+add `pubonly` as a second argument for the no-subscriber ingest
+diagnostic):
 
 | Metric | rust-nats-server | Go nats-server v2.16-dev |
 |---|---|---|
-| Throughput, 128B pub→sub | 1.10M msgs/s | **2.02M msgs/s** |
-| Throughput, 1KB pub→sub | 583k msgs/s (570 MB/s) | 593k msgs/s (579 MB/s) |
-| Request/reply avg | **89 µs** | 99 µs |
-| Request/reply p50 | **82 µs** | 91 µs |
-| Request/reply p99 | **172 µs** | 198 µs |
-| Request/reply max | **1.2 ms** | 3.3 ms |
+| Throughput, 128B pub→sub | 1.15M msgs/s | **2.44M msgs/s** |
+| Throughput, 1KB pub→sub | 663k msgs/s (647 MB/s) | 692k msgs/s (676 MB/s) |
+| Ingest diagnostic, 128B pub-only | 2.0M msgs/s | **4.2M msgs/s** |
+| Request/reply avg | **85 µs** | 93 µs |
+| Request/reply p50 | **79 µs** | 85 µs |
+| Request/reply p99 | **147 µs** | 169 µs |
+| Request/reply max | **1.2 ms** | 1.4 ms |
 
-Takeaways: parity at 1KB payloads, ~10% lower round-trip latency, and a
-2.7x better worst-case RTT — the zero-GC tail-latency argument showing up
-in practice. Go's mature write path still leads ~1.8x on small-message
-fanout; the remaining gap is per-delivery channel handoff and frame
-allocation (roadmap: frame pooling, vectored writes). An earlier round of
-optimizations (Arc-shared subscriptions in the match path + building frames
-directly into their final buffer) lifted throughput 16–23%. Numbers vary
-with environment — treat these as a baseline, not a verdict.
+Takeaways: parity at 1KB payloads and ~10% lower round-trip latency
+(avg/p50/p99). Go's mature write path still leads ~2.1x on small-message
+fanout; the pub-only diagnostic shows the gap is mostly INGEST-side
+(parse-to-match before any delivery): the latest round (atomic link-count
+gates skipping empty-subsystem locks, direct sender counters without the
+clients-map lookup, thread-local match-buffer reuse) lifted ingest +25%
+(1.6→2.0M/s) and 128B pub→sub +12%; an earlier round (Arc-shared
+subscriptions + frames built directly into their final buffer) added
+16–23%. Closing the remaining gap needs architectural work (borrowed
+parse buffers to remove the per-message subject/payload allocations;
+same-task write batching to remove the per-delivery channel handoff).
+Numbers vary with environment — treat these as a baseline, not a verdict.
 
 ## Status: Phase 1 — Core NATS ✅ (basic)
 
