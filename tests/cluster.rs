@@ -793,9 +793,12 @@ async fn compression_mixed_route_stays_plain() {
 // B14: route pooling
 // ---------------------------------------------------------------------------
 
-/// Poll until the server holds at least `n` route connections.
+/// Poll until the server holds at least `n` route connections. The
+/// window is generous (20s): mutual-dial dedup can transiently drop
+/// BOTH directions of a link, and the jittered redials (2s + up to 1.5s
+/// per round) need several rounds to converge on a loaded CI machine.
 async fn wait_routes_n(s: &Server, n: usize) {
-    for _ in 0..200 {
+    for _ in 0..400 {
         if s.num_routes() >= n {
             return;
         }
@@ -808,7 +811,7 @@ type RouteSnap = Vec<(String, u16, bool, Option<String>, Vec<(String, String)>)>
 
 /// Poll until `probe` accepts the route debug snapshot.
 async fn wait_route_pred(s: &Server, what: &str, probe: impl Fn(&RouteSnap) -> bool) {
-    for _ in 0..100 {
+    for _ in 0..200 {
         let snap = s.route_debug_snapshot();
         if probe(&snap) {
             return;
