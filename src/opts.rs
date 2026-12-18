@@ -112,6 +112,19 @@ pub struct Options {
     /// mutual-TLS behavior Go forces on cluster connections. Without it,
     /// route TLS is encryption-only (any peer certificate is accepted).
     pub cluster_tls_ca: Option<String>,
+    /// Route (cluster) user/pass authentication — Go's
+    /// `cluster { authorization { user, password } }`. When set, our
+    /// route INFO advertises `auth_required: true`, the acceptor
+    /// validates every route CONNECT's user/pass (constant-time compare;
+    /// failure = `-ERR 'Authorization Violation'` + close, checked
+    /// BEFORE the cluster-name check like Go's), and our dialers send
+    /// these credentials unless a route URL carries its own userinfo
+    /// (`nats://user:pass@host:port` — Go injects the global pair into
+    /// configured URLs at config-parse time; URL userinfo wins). Both
+    /// must be set together.
+    pub cluster_user: Option<String>,
+    /// Password for `cluster_user`.
+    pub cluster_pass: Option<String>,
     /// Cluster (route) compression mode — the same s2/snappy negotiation
     /// as leafnodes (Go's `cluster { compression { mode } }`): off |
     /// accept | s2_auto | s2_uncompressed | s2_fast | s2_better | s2_best.
@@ -226,6 +239,8 @@ impl Default for Options {
             cluster_tls_cert: None,
             cluster_tls_key: None,
             cluster_tls_ca: None,
+            cluster_user: None,
+            cluster_pass: None,
             cluster_compression: None,
             leaf_listen: None,
             leaf_remotes: Vec::new(),

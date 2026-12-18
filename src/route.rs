@@ -413,6 +413,33 @@ pub fn normalize_url(url: &str) -> Option<String> {
     Some(u.to_string())
 }
 
+/// Split `user:pass@host:port` into the dial address and per-URL route
+/// credentials (Go: sendRouteConnect reads c.route.url.User; configured
+/// URLs may carry userinfo, and it wins over the global cluster pair).
+fn split_route_addr(addr: &str) -> (String, Option<(String, String)>) {
+    match addr.rsplit_once('@') {
+        Some((userinfo, hostport)) if userinfo.contains(':') => {
+            let (u, p) = userinfo.split_once(':').expect("checked above");
+            (hostport.to_string(), Some((u.to_string(), p.to_string())))
+        }
+        _ => (addr.to_string(), None),
+    }
+}
+
+/// The credentials a dialer sends in CONNECT: the route URL's own
+/// userinfo when present, else the global --cluster-user/--cluster-pass
+/// pair (Go injects the global pair into configured URLs at config-parse
+/// time and attaches it to implicit dials toward `auth_required`
+/// remotes — same resolution, different plumbing).
+fn dial_creds(server: &Server, url_creds: Option<(String, String)>) -> Option<(String, String)> {
+    url_creds.or_else(
+        || match (&server.opts.cluster_user, &server.opts.cluster_pass) {
+            (Some(u), Some(p)) => Some((u.clone(), p.clone())),
+            _ => None,
+        },
+    )
+}
+
 /// Spawn a CHAINED pool dial loop (pool slot beyond the first). A plain
 /// (non-async) wrapper so the Send inference of steady_route's future
 /// does not recurse through route_dial → handle_route → steady_route
@@ -468,8 +495,13 @@ async fn route_dial(
     acc: Option<String>,
     implicit: Option<u8>,
 ) {
+    // Route URL userinfo (per-URL creds) is stripped before connecting
+    // and wins over the global cluster pair (Go: sendRouteConnect reads
+    // c.route.url.User).
+    let (dial_addr, url_creds) = split_route_addr(&addr);
+    let creds = dial_creds(&server, url_creds);
     loop {
-        match TcpStream::connect(&addr).await {
+        match TcpStream::connect(&dial_addr).await {
             Ok(stream) => {
                 let _ = stream.set_nodelay(true);
                 let peer = stream
@@ -480,7 +512,7 @@ async fn route_dial(
                 // (same as Go — INFO/CONNECT travel inside the tunnel).
                 let result = match &server.route_tls_connector {
                     Some(conn) => {
-                        let host = addr.split(':').next().unwrap_or("localhost");
+                        let host = dial_addr.split(':').next().unwrap_or("localhost");
                         let name = rustls::pki_types::ServerName::try_from(host.to_string())
                             .or_else(|_| {
                                 rustls::pki_types::ServerName::try_from("localhost".to_string())
@@ -496,6 +528,7 @@ async fn route_dial(
                                     peer,
                                     acc.clone(),
                                     implicit,
+                                    creds.clone(),
                                 )
                                 .await
                             }
@@ -511,6 +544,7 @@ async fn route_dial(
                             peer,
                             acc.clone(),
                             implicit,
+                            creds.clone(),
                         )
                         .await
                     }
@@ -568,10 +602,10 @@ pub async fn accept_routes(server: Arc<Server>, listener: TcpListener) -> std::i
             // Cluster TLS: handshake first, route protocol inside the tunnel.
             let result = match &srv.route_tls_acceptor {
                 Some(acc) => match acc.accept(stream).await {
-                    Ok(tls) => handle_route(srv, tls, false, None, peer, None, None).await,
+                    Ok(tls) => handle_route(srv, tls, false, None, peer, None, None, None).await,
                     Err(e) => Err(format!("route TLS handshake failed: {}", e)),
                 },
-                None => handle_route(srv, stream, false, None, peer, None, None).await,
+                None => handle_route(srv, stream, false, None, peer, None, None, None).await,
             };
             if let Err(e) = result {
                 tracing::debug!(%peer, error = %e, "route closed");
@@ -586,6 +620,7 @@ pub async fn accept_routes(server: Arc<Server>, listener: TcpListener) -> std::i
 /// spawned from the first PONG (Go's startNewRoute chaining).
 /// Returns Ok(false) when the remote's pool is already full and the
 /// dialer must NOT retry; Ok(true)/Err follow the normal redial rules.
+#[allow(clippy::too_many_arguments)]
 async fn handle_route<S>(
     server: Arc<Server>,
     stream: S,
@@ -594,6 +629,7 @@ async fn handle_route<S>(
     peer: std::net::SocketAddr,
     acc: Option<String>,
     implicit: Option<u8>,
+    creds: Option<(String, String)>,
 ) -> Result<bool, String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -633,7 +669,10 @@ where
 
     if did_solicit {
         if delay_info {
-            let connect = format!("CONNECT {}\r\n", route_connect_json(&server));
+            let connect = format!(
+                "CONNECT {}\r\n",
+                route_connect_json(&server, creds.as_ref())
+            );
             wr.write_all(connect.as_bytes())
                 .await
                 .map_err(|e| format!("cannot send route CONNECT: {}", e))?;
@@ -813,7 +852,7 @@ where
         // for both shapes).
         let handshake = format!(
             "CONNECT {}\r\nINFO {}\r\n",
-            route_connect_json(&server),
+            route_connect_json(&server, creds.as_ref()),
             route_info_json(&server, None, None, acc.as_deref())
         );
         return steady_route(
@@ -1202,6 +1241,37 @@ where
                     }
                     RouteCommand::Connect(json) => {
                         got_connect = true;
+                        // B21: route auth (Go: processConnect runs
+                        // checkAuthentication BEFORE processRouteConnect —
+                        // the auth violation precedes the cluster-name
+                        // check). Constant-time compares; no auth
+                        // configured = open (Go: Cluster.Username == ""
+                        // authorizes everyone).
+                        if let Some(want_user) = &server.opts.cluster_user {
+                            let want_pass = server.opts.cluster_pass.as_deref().unwrap_or("");
+                            let (got_user, got_pass) =
+                                serde_json::from_str::<serde_json::Value>(&json)
+                                    .ok()
+                                    .map(|v| {
+                                        (
+                                            v.get("user")
+                                                .and_then(|u| u.as_str())
+                                                .unwrap_or("")
+                                                .to_string(),
+                                            v.get("pass")
+                                                .and_then(|p| p.as_str())
+                                                .unwrap_or("")
+                                                .to_string(),
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                            if !crate::client::ct_eq(&got_user, want_user)
+                                || !crate::client::ct_eq(&got_pass, want_pass)
+                            {
+                                send_err(&tx, "Authorization Violation");
+                                return Err("route authorization violation".into());
+                            }
+                        }
                         // Validate the cluster name early, like the Go server.
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) {
                             if let Some(c) = v.get("cluster").and_then(|c| c.as_str()) {
@@ -1399,11 +1469,14 @@ fn process_implicit_route(server: &Arc<Server>, v: &serde_json::Value) {
         return;
     }
     // Go reuses the cluster user/pass for implicit dials when the INFO
-    // says auth_required; we have no route credentials — skip instead of
-    // hot-looping auth failures (documented divergence).
+    // says auth_required (processImplicitRoute: r.User =
+    // UserPassword(opts.Cluster.Username, opts.Cluster.Password)); we
+    // can only dial when we have that global pair configured — URL
+    // userinfo cannot exist on a gossiped `ip` address.
     if v.get("auth_required")
         .and_then(|a| a.as_bool())
         .unwrap_or(false)
+        && server.opts.cluster_user.is_none()
     {
         return;
     }
@@ -1729,6 +1802,11 @@ pub fn sub_key(cid: u64, sid: &str) -> String {
     format!("{}:{}", cid, sid)
 }
 
+/// Queue a `-ERR '<msg>'` frame (Go's sendErr shape).
+fn send_err(tx: &mpsc::Sender<Bytes>, msg: &str) {
+    let _ = tx.try_send(Bytes::from(format!("-ERR '{}'\r\n", msg)));
+}
+
 pub fn rs_plus_frame(account: &str, subject: &str, queue: Option<&str>, weight: u64) -> String {
     match queue {
         Some(q) => format!("RS+ {} {} {} {}\r\n", account, subject, q, weight),
@@ -1967,7 +2045,10 @@ fn route_info_json(
         "host": server.opts.host,
         "port": server.opts.cluster_port.unwrap_or(0),
         "headers": true,
-        "auth_required": false,
+        // Go: info.AuthRequired = opts.Cluster.Username != "" — the route
+        // INFO advertises OUR OWN auth requirement; dialers answer with
+        // credentials in CONNECT.
+        "auth_required": server.opts.cluster_user.is_some(),
         "tls_required": server.route_tls_acceptor.is_some(),
         "max_payload": server.opts.max_payload,
         "cluster": server.opts.cluster_name,
@@ -1990,10 +2071,15 @@ fn route_info_json(
     v.to_string()
 }
 
-fn route_connect_json(server: &Server) -> String {
+/// Build the route CONNECT. `creds`: user/pass for route authentication
+/// (Go's sendRouteConnect takes them from the route URL's userinfo — the
+/// global cluster authorization pair rides configured URLs there, and
+/// implicit dials to `auth_required` remotes get it attached; both
+/// omitted from the JSON when absent, Go's omitempty).
+fn route_connect_json(server: &Server, creds: Option<&(String, String)>) -> String {
     // Must NOT contain "lang" (Go uses that to detect clients hitting the
     // route port) and must not advertise lnoc/ln (leafnode origin support).
-    serde_json::json!({
+    let mut v = serde_json::json!({
         "echo": true,
         "verbose": false,
         "pedantic": false,
@@ -2001,8 +2087,12 @@ fn route_connect_json(server: &Server) -> String {
         "headers": true,
         "name": server.server_id,
         "cluster": server.opts.cluster_name,
-    })
-    .to_string()
+    });
+    if let Some((u, p)) = creds {
+        v["user"] = serde_json::json!(u);
+        v["pass"] = serde_json::json!(p);
+    }
+    v.to_string()
 }
 
 // ---------------------------------------------------------------------------

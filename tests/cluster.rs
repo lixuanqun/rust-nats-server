@@ -1595,3 +1595,174 @@ async fn implicit_discovery_four_node_chain_converges() {
     let m = sub_d.next_msg().await;
     assert_eq!(m.payload, b"a-to-d");
 }
+
+// ---------------------------------------------------------------------------
+// B21: route user/pass authentication (cluster authorization)
+// ---------------------------------------------------------------------------
+
+fn route_auth_patch(o: &mut Options) {
+    o.cluster_user = Some("ru".to_string());
+    o.cluster_pass = Some("rp".to_string());
+}
+
+/// Acceptor-side auth (Go: checkAuthentication BEFORE processRouteConnect):
+/// the route INFO advertises auth_required, wrong or missing creds get the
+/// exact `-ERR 'Authorization Violation'` + close, valid creds register.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_auth_rejects_bad_and_accepts_valid() {
+    let a = spawn_node_full(CLUSTER, true, vec![], None, route_auth_patch).await;
+    let port = a.cluster_port.unwrap();
+    let dialer_info = r#"{"server_id":"RAWAUTH1","cluster":"test-cluster","headers":true}"#;
+
+    // (a) wrong password -> exact Go error, conn closed, nothing registers.
+    for (label, connect) in [
+        (
+            "wrong-pass",
+            r#"{"verbose":false,"pedantic":false,"name":"RAWAUTH1","cluster":"test-cluster","user":"ru","pass":"WRONG"}"#,
+        ),
+        (
+            "wrong-user",
+            r#"{"verbose":false,"pedantic":false,"name":"RAWAUTH1","cluster":"test-cluster","user":"nope","pass":"rp"}"#,
+        ),
+        (
+            "no-creds",
+            r#"{"verbose":false,"pedantic":false,"name":"RAWAUTH1","cluster":"test-cluster"}"#,
+        ),
+    ] {
+        let st = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let (rd, mut wr) = st.into_split();
+        let mut br = BufReader::new(rd);
+        let mut info1 = String::new();
+        tokio::time::timeout(Duration::from_secs(5), br.read_line(&mut info1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(info1.starts_with("INFO "), "{}: {}", label, info1);
+        assert!(
+            info1.contains("\"auth_required\":true"),
+            "{}: INFO must advertise auth_required: {}",
+            label,
+            info1
+        );
+        wr.write_all(format!("CONNECT {}\r\nINFO {}\r\n", connect, dialer_info).as_bytes())
+            .await
+            .unwrap();
+        wr.flush().await.unwrap();
+        let mut resp = String::new();
+        tokio::time::timeout(Duration::from_secs(5), br.read_line(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp.trim(), "-ERR 'Authorization Violation'", "{}", label);
+        // And the conn is gone (read hits EOF).
+        let mut rest = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(5), br.read_line(&mut rest))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 0, "{}: conn must close after -ERR", label);
+    }
+    assert_eq!(a.server.num_routes(), 0, "no rejected conn may register");
+
+    // (b) valid creds -> registers and PING/PONG flows.
+    let st = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let (rd, mut wr) = st.into_split();
+    let mut br = BufReader::new(rd);
+    let mut info1 = String::new();
+    br.read_line(&mut info1).await.unwrap();
+    let connect = r#"{"verbose":false,"pedantic":false,"name":"RAWAUTH1","cluster":"test-cluster","user":"ru","pass":"rp"}"#;
+    wr.write_all(format!("CONNECT {}\r\nINFO {}\r\n", connect, dialer_info).as_bytes())
+        .await
+        .unwrap();
+    wr.flush().await.unwrap();
+    wait_routes_n(&a.server, 1).await;
+    wr.write_all(b"PING\r\n").await.unwrap();
+    wr.flush().await.unwrap();
+    let mut resp = String::new();
+    tokio::time::timeout(Duration::from_secs(5), br.read_line(&mut resp))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp.trim(), "PONG");
+}
+
+/// Per-URL userinfo creds (Go: sendRouteConnect reads c.route.url.User):
+/// `nats://user:pass@host:port` authenticates the dial WITHOUT the global
+/// --cluster-user/--cluster-pass pair.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_auth_url_userinfo_credentials() {
+    let a = spawn_node_full(CLUSTER, true, vec![], None, route_auth_patch).await;
+    // B has NO global cluster creds — only the URL userinfo.
+    let b = spawn_node(
+        CLUSTER,
+        true,
+        vec![format!(
+            "nats://ru:rp@127.0.0.1:{}",
+            a.cluster_port.unwrap()
+        )],
+    )
+    .await;
+    wait_routes(&a.server, &b.server).await;
+    // Data still flows across the authenticated route.
+    let mut sub_a = Raw::connect(a.client_port).await;
+    sub_a.send("SUB auth.url 1\r\n").await;
+    sub_a.flush().await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let mut pub_b = Raw::connect(b.client_port).await;
+    pub_b.send_pub("auth.url", b"creds-ok").await;
+    let m = sub_a.next_msg().await;
+    assert_eq!(m.payload, b"creds-ok");
+}
+
+/// B19 gap closure: implicit dials toward `auth_required` remotes reuse
+/// the global cluster creds (Go: processImplicitRoute attaches
+/// opts.Cluster.Username/Password). Chain A-B configured, A-C configured;
+/// A floods C's auth_required INFO to B and B dials C with its creds —
+/// full mesh, data over the authenticated implicit link.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn implicit_discovery_with_auth_forms_mesh() {
+    let b = spawn_node_full(CLUSTER, true, vec![], None, route_auth_patch).await;
+    let a = spawn_node_full(
+        CLUSTER,
+        true,
+        vec![format!("nats://127.0.0.1:{}", b.cluster_port.unwrap())],
+        None,
+        route_auth_patch,
+    )
+    .await;
+    let c = spawn_node_full(
+        CLUSTER,
+        true,
+        vec![format!("nats://127.0.0.1:{}", b.cluster_port.unwrap())],
+        None,
+        route_auth_patch,
+    )
+    .await;
+    wait_routes_n(&a.server, 2).await;
+    wait_routes_n(&c.server, 2).await;
+    wait_route_pred(&a.server, "A knows B and C", |snap| {
+        snap.iter()
+            .map(|(id, _, _, _, _)| id)
+            .collect::<std::collections::HashSet<_>>()
+            .len()
+            == 2
+            && snap.iter().any(|(id, ..)| *id == c.server.server_id)
+    })
+    .await;
+    // The flooded INFOs carried auth_required and B/A/C all hold the
+    // global pair, so the implicit A<->C link authenticated fine.
+    // Data across it: sub on C, pub on A.
+    let mut sub_c = Raw::connect(c.client_port).await;
+    sub_c.send("SUB auth.impl 1\r\n").await;
+    sub_c.flush().await;
+    wait_route_pred(&a.server, "C interest on implicit route", |snap| {
+        snap.iter().any(|(id, _, _, _, ads)| {
+            *id == c.server.server_id && ads.iter().any(|(acc, s)| acc == "$G" && s == "auth.impl")
+        })
+    })
+    .await;
+    let mut pub_a = Raw::connect(a.client_port).await;
+    pub_a.send_pub("auth.impl", b"authed-implicit").await;
+    let m = sub_c.next_msg().await;
+    assert_eq!(m.payload, b"authed-implicit");
+}

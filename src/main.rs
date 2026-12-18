@@ -45,6 +45,11 @@ OPTIONS:
         --cluster-tls-key <F>   route traffic; both flags required together)
         --cluster-tls-ca <F>    PEM trust anchors for route peers: enables
                                 mutual cert validation (Go's cluster ca_file)
+        --cluster-user <U>      Route authentication (Go's cluster
+        --cluster-pass <P>      authorization { user, password }): require
+                                it on inbound routes and send it when
+                                dialing (both flags required together;
+                                nats://user:pass@host route URLs override)
         --cluster-compression <M>
                                 Route compression mode (Go parity): off |
                                 accept | s2_auto | s2_uncompressed | s2_fast
@@ -119,6 +124,9 @@ async fn main() -> Result<()> {
     }
     if opts.cluster_tls_cert.is_some() != opts.cluster_tls_key.is_some() {
         bail!("--cluster-tls-cert and --cluster-tls-key must be specified together");
+    }
+    if opts.cluster_user.is_some() != opts.cluster_pass.is_some() {
+        bail!("--cluster-user and --cluster-pass must be specified together");
     }
     if opts.leaf_tls_cert.is_some() != opts.leaf_tls_key.is_some() {
         bail!("--leaf-tls-cert and --leaf-tls-key must be specified together");
@@ -296,6 +304,12 @@ fn parse_args() -> Result<Options> {
             }
             "--cluster-tls-ca" => {
                 o.cluster_tls_ca = Some(args.next().context("--cluster-tls-ca requires a value")?);
+            }
+            "--cluster-user" => {
+                o.cluster_user = Some(args.next().context("--cluster-user requires a value")?);
+            }
+            "--cluster-pass" => {
+                o.cluster_pass = Some(args.next().context("--cluster-pass requires a value")?);
             }
             "--cluster-compression" => {
                 let v = args

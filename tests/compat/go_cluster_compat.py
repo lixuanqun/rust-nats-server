@@ -1,6 +1,6 @@
 """Mixed-cluster compatibility test: real Go nats-server <-> rust-nats-server.
 
-Eleven scenarios are run (A-H, M-O):
+Thirteen scenarios are run (A-H, M-Q):
   A: rust-nats-server dials the Go server   (rust --route)
   B: Go server dials rust-nats-server       (go routes + rust --cluster-port)
   C: like A, with cluster TLS on both sides (requires openssl)
@@ -28,6 +28,13 @@ Eleven scenarios are run (A-H, M-O):
      override, Go's forwardNewRouteInfoToKnownServers) and rust B must
      dial C implicitly (processImplicitRoute parity), completing the
      A-B-C mesh; full data checks then run over the B<->C implicit link
+  P: ROUTE AUTH (B21), rust dials Go — Go's cluster authorization
+     requires user/pass; rust must authenticate with its global
+     --cluster-user/--cluster-pass pair (INFO auth_required, CONNECT
+     user/pass, Go's isRouterAuthorized)
+  Q: ROUTE AUTH (B21), Go dials rust — rust requires the pair; Go's
+     route URL userinfo (nats://ru:rp@host:port, Go's sendRouteConnect)
+     must satisfy rust's acceptor check
 
 Each scenario verifies: wildcard pub/sub in both directions, a cross-route
 queue group (members on each side), request/reply across the route, and
@@ -665,6 +672,64 @@ cluster {{
         os.unlink(conf_c.name)
 
 
+def run_auth_scenario(label: str, go_bin: str, rust_bin: str, base: int,
+                      go_dials: bool):
+    """B21: route user/pass auth. Both servers require ru/rp. Rust uses
+    its global --cluster-user/--cluster-pass pair (dialing AND
+    accepting); Go gets the creds via its route URL userinfo when it
+    dials (sendRouteConnect reads url.User), and enforces them via
+    cluster.authorization when it accepts (isRouterAuthorized)."""
+    go_port, go_cluster = base, base + 2000
+    rust_port, rust_cluster, rust_mon = base + 1, base + 2001, base + 4001
+    # Go dials with userinfo creds; rust dials with its global pair.
+    routes = ""
+    if go_dials:
+        routes = (f'\n  routes: ["nats://ru:rp@127.0.0.1:{rust_cluster}"]')
+
+    conf = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)
+    conf.write(
+        f"""
+port: {go_port}
+cluster {{
+  name: "{CLUSTER_NAME}"
+  listen: 127.0.0.1:{go_cluster}
+  authorization {{
+    user: "ru"
+    password: "rp"
+  }}{routes}
+}}
+"""
+    )
+    conf.close()
+
+    go = subprocess.Popen([go_bin, "-c", conf.name],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    rust_cmd = [rust_bin, "--port", str(rust_port),
+                "--cluster-name", CLUSTER_NAME, "-m", str(rust_mon),
+                "--cluster-user", "ru", "--cluster-pass", "rp"]
+    if go_dials:
+        rust_cmd += ["--cluster-port", str(rust_cluster)]
+    else:
+        rust_cmd += ["--route", f"nats://127.0.0.1:{go_cluster}"]
+    rust = subprocess.Popen(rust_cmd,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    try:
+        assert wait_port(go_port), "go nats-server did not start"
+        assert wait_port(rust_port), "rust-nats-server did not start"
+        assert wait_route(rust_mon), (
+            "authenticated route not established (rust /varz routes==0)")
+        time.sleep(SETTLE)
+        checks = asyncio.run(scenario_tests(go_port, rust_port, label))
+        checks.append(f"{label}: route auth handshake (ru/rp both ways)")
+        return checks
+    finally:
+        go.terminate()
+        rust.terminate()
+        go.wait(timeout=10)
+        rust.wait(timeout=10)
+        os.unlink(conf.name)
+
+
 def main() -> int:
     here = os.path.dirname(os.path.abspath(__file__))
     default_rust = os.path.join(
@@ -744,6 +809,19 @@ def main() -> int:
         print(f"--- Scenario {label} ---", flush=True)
         try:
             all_ok += run_implicit_scenario(label, args.go, args.rust, base)
+        except Exception as e:  # noqa: BLE001 - report and continue
+            failures += 1
+            print(f"FAIL  {label}: {type(e).__name__}: {e}", flush=True)
+
+    # B21: route user/pass auth, both dial directions.
+    for label, base, go_dials in (
+        ("P(rust-dials-go+route-auth)", 26550, False),
+        ("Q(go-dials-rust+route-auth)", 26770, True),
+    ):
+        print(f"--- Scenario {label} ---", flush=True)
+        try:
+            all_ok += run_auth_scenario(label, args.go, args.rust, base,
+                                        go_dials)
         except Exception as e:  # noqa: BLE001 - report and continue
             failures += 1
             print(f"FAIL  {label}: {type(e).__name__}: {e}", flush=True)
