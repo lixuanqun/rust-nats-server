@@ -126,6 +126,11 @@ async fn run_session<S>(
                     let v = serde_json::from_str::<serde_json::Value>(&json).ok();
                     if let Some(v) = &v {
                         verbose = v.get("verbose").and_then(|b| b.as_bool()).unwrap_or(true);
+                        // B25: proto >= 1 clients accept async INFO updates
+                        // (Go: ClientProtoInfo gate in sendAsyncInfoToClients).
+                        let proto = v.get("proto").and_then(|p| p.as_u64()).unwrap_or(0);
+                        cs.proto
+                            .store(proto.min(255) as u8, std::sync::atomic::Ordering::Relaxed);
                     }
                     if auth_required {
                         // A CONNECT carrying a user JWT takes precedence

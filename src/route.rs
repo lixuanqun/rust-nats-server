@@ -114,6 +114,11 @@ pub struct Route {
     /// INFO, e.g. its pinned $SYS): carries only that account's traffic
     /// and never counts toward the pool.
     pub dedicated_account: Option<String>,
+    /// B25: the client `connect_urls` this conn's INFO contributed to the
+    /// cluster-wide discovery set — kept per-conn so its death withdraws
+    /// exactly what it added (Go's refcounted removal). Empty on
+    /// dedicated conns (their registration never adds any, Go parity).
+    pub connect_urls: Vec<String>,
     /// Monitoring counters (Go's per-route in/out stats).
     pub start: std::time::Instant,
     pub start_wall: std::time::SystemTime,
@@ -143,6 +148,7 @@ impl Route {
         pool_idx: u16,
         no_pool: bool,
         dedicated_account: Option<String>,
+        connect_urls: Vec<String>,
         pending_bytes: Arc<AtomicI64>,
         tx: mpsc::Sender<Bytes>,
     ) -> Self {
@@ -154,6 +160,7 @@ impl Route {
             pool_idx,
             no_pool,
             dedicated_account,
+            connect_urls,
             start: std::time::Instant::now(),
             start_wall: std::time::SystemTime::now(),
             last_activity_ms: AtomicU64::new(now_ms()),
@@ -1708,6 +1715,23 @@ fn register_route(
         peer_ip: ctx.peer.ip().to_string(),
         peer_port: ctx.peer.port(),
     };
+    // B25: the client URLs this INFO contributes to cluster discovery
+    // (Go: info.ClientConnectURLs; dedicated conns contribute none —
+    // Go's dedicated addRoute branch never runs the URL doOnce).
+    let connect_urls: Vec<String> = if dedicated.is_some() {
+        Vec::new()
+    } else {
+        v.get("connect_urls")
+            .and_then(|u| u.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|u| u.as_str())
+                    .filter(|u| !u.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     let r = Arc::new(Route::new(
         route_id,
         remote_id.clone(),
@@ -1716,6 +1740,7 @@ fn register_route(
         pool_idx,
         no_pool,
         dedicated.clone(),
+        connect_urls,
         pending_bytes,
         tx.clone(),
     ));
@@ -1739,6 +1764,11 @@ fn register_route(
     // conn (Go's addRoute doOnce block): gateway configs and JetStream
     // metadata sync ride the idx-0 (or no-pool) connection only.
     if dedicated.is_none() && pool_idx == 0 {
+        // B25: merge the peer's contributed client URLs into the
+        // cluster-wide discovery set and push async INFOs to our clients
+        // when the set changed (Go: addRoute doOnce →
+        // addConnectURLsAndSendINFOToClients unless no_advertise).
+        server.add_client_urls(&r.connect_urls);
         // Go: sendGatewayConfigsToRoute — a freshly joined cluster peer
         // must learn every gateway we have an actual outbound connection
         // to, so it can dial them itself (the super-cluster mesh spans
@@ -2184,6 +2214,16 @@ fn route_info_json(
     }
     if let Some(a) = acc_name.filter(|a| !a.is_empty()) {
         v["route_account"] = serde_json::json!(a);
+    }
+    // B25: cluster discovery — our full client-URL set (own + learned)
+    // rides every route INFO unless suppressed (Go: generateRouteInfo
+    // includes ClientConnectURLs unless Cluster.NoAdvertise), which is
+    // how URLs propagate transitively across the mesh.
+    if !server.opts.cluster_no_advertise {
+        let urls = server.client_connect_urls();
+        if !urls.is_empty() {
+            v["connect_urls"] = serde_json::json!(urls);
+        }
     }
     v.to_string()
 }
@@ -3151,6 +3191,7 @@ mod tests {
             0,
             true,
             None,
+            Vec::new(),
             Arc::new(std::sync::atomic::AtomicI64::new(0)),
             tx,
         );

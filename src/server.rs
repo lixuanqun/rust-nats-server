@@ -41,6 +41,10 @@ pub struct ClientState {
     /// Account this connection belongs to; set on successful CONNECT auth
     /// (`$G` before/without accounts).
     pub account: RwLock<String>,
+    /// Client protocol level from its CONNECT (`proto`); >= 1 means the
+    /// client accepts asynchronous INFO updates (Go: ClientProtoInfo —
+    /// the gate for connect_urls pushes).
+    pub proto: std::sync::atomic::AtomicU8,
     pub tx: mpsc::Sender<Bytes>,
     pub in_msgs: AtomicU64,
     pub out_msgs: AtomicU64,
@@ -139,6 +143,14 @@ pub struct Server {
     /// Entries are created lazily on first activity and never removed —
     /// `?unused=true` reports exactly this accumulated set.
     account_stats: RwLock<HashMap<String, Arc<AccountCounters>>>,
+    /// B25: this server's own client-facing URL(s) (Go:
+    /// s.clientConnectURLs — from client_advertise, else the resolved
+    /// host:port). Always listed first in advertised connect_urls.
+    own_client_urls: Vec<String>,
+    /// Refcounted set of REMOTE client URLs learned from route INFOs
+    /// (Go: s.clientConnectURLsMap — several routes can contribute the
+    /// same URL, so removals only drop it at refcount zero).
+    remote_client_urls: RwLock<HashMap<String, u32>>,
     /// Established routes by route id.
     routes: RwLock<HashMap<u64, Arc<Route>>>,
     /// Route peers' advertised pool sizes by server id (Go's
@@ -236,6 +248,8 @@ impl Server {
         let tls_acceptor = build_tls_acceptor(&opts);
         let (route_tls_acceptor, route_tls_connector) = build_route_tls(&opts);
         let (leaf_tls_acceptor, leaf_tls_connector) = build_leaf_tls(&opts);
+        // B25: computed before `opts` moves into the struct.
+        let own_urls = own_client_urls(&opts);
         let jwt_accounts = load_jwt_accounts(&opts);
         // Configured remotes seed the known-gateway URL map (Go's
         // gateway.remotes): gossip advertises them to new peers — with
@@ -325,6 +339,8 @@ impl Server {
             gw_interest: RwLock::new(HashMap::new()),
             route_gw_interest: RwLock::new(HashMap::new()),
             account_stats: RwLock::new(HashMap::new()),
+            own_client_urls: own_urls,
+            remote_client_urls: RwLock::new(HashMap::new()),
             routes: RwLock::new(HashMap::new()),
             remote_pool_sizes: RwLock::new(HashMap::new()),
             leaves: RwLock::new(HashMap::new()),
@@ -439,6 +455,12 @@ impl Server {
         // Fresh per-connection challenge for NKey auth (like the Go server).
         if let Some(n) = nonce {
             v["nonce"] = serde_json::Value::String(n.to_string());
+        }
+        // B25: cluster discovery — the client may add these to its server
+        // pool (Go: info.ClientConnectURLs, omitempty; own URL first).
+        let urls = self.client_connect_urls();
+        if !urls.is_empty() {
+            v["connect_urls"] = serde_json::json!(urls);
         }
         v.to_string()
     }
@@ -727,6 +749,7 @@ impl Server {
             addr,
             start: Instant::now(),
             account: RwLock::new(GLOBAL_ACCOUNT.to_string()),
+            proto: std::sync::atomic::AtomicU8::new(0),
             tx,
             in_msgs: AtomicU64::new(0),
             out_msgs: AtomicU64::new(0),
@@ -788,6 +811,12 @@ impl Server {
                     .unwrap()
                     .remove(&r.remote_server_id);
             }
+            // B25: withdraw the client URLs this conn contributed (Go:
+            // removeRoute → removeConnectURLsAndSendINFOToClients; the
+            // refcount keeps URLs other live conns also advertised).
+            // Dedicated conns carry an empty list (their registration
+            // never added any), mirroring Go's early return.
+            self.remove_client_urls(&r.connect_urls);
         }
     }
 
@@ -891,6 +920,89 @@ impl Server {
             .unwrap()
             .values()
             .any(|r| r.remote_server_id == remote_id)
+    }
+
+    /// B25: the cluster-wide client connect_urls (own URL(s) first, then
+    /// the learned remotes, sorted for stable INFO bytes) — Go builds
+    /// info.ClientConnectURLs the same way (s.clientConnectURLs then the
+    /// refcounted map).
+    pub fn client_connect_urls(&self) -> Vec<String> {
+        let mut urls = self.own_client_urls.clone();
+        let mut rem: Vec<String> = self
+            .remote_client_urls
+            .read()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        rem.sort_unstable();
+        urls.extend(rem);
+        urls
+    }
+
+    /// Go's addConnectURLsAndSendINFOToClients: refcount-add the URLs a
+    /// freshly registered route contributed; when the SET changes, push
+    /// an async INFO to the proto>=1 clients. No-op under
+    /// --cluster-no-advertise.
+    pub(crate) fn add_client_urls(&self, urls: &[String]) {
+        if urls.is_empty() || self.opts.cluster_no_advertise {
+            return;
+        }
+        let mut changed = false;
+        {
+            let mut m = self.remote_client_urls.write().unwrap();
+            for u in urls {
+                if u.is_empty() || self.own_client_urls.iter().any(|o| o == u) {
+                    continue;
+                }
+                let e = m.entry(u.clone()).or_insert(0);
+                if *e == 0 {
+                    changed = true;
+                }
+                *e += 1;
+            }
+        }
+        if changed {
+            self.send_async_info_to_clients();
+        }
+    }
+
+    /// Go's removeConnectURLsAndSendINFOToClients: drop one refcount per
+    /// URL the dying route had contributed; a URL leaves the set (and an
+    /// async INFO goes out) only when its last contributor is gone.
+    pub(crate) fn remove_client_urls(&self, urls: &[String]) {
+        if urls.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        {
+            let mut m = self.remote_client_urls.write().unwrap();
+            for u in urls {
+                if let Some(c) = m.get_mut(u) {
+                    *c -= 1;
+                    if *c == 0 {
+                        m.remove(u);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.send_async_info_to_clients();
+        }
+    }
+
+    /// Go's sendAsyncInfoToClients: push the current INFO to every
+    /// client whose CONNECT announced proto >= 1 (ClientProtoInfo). No
+    /// nonce — an async INFO never re-issues an auth challenge.
+    fn send_async_info_to_clients(&self) {
+        let clients = self.clients.read().unwrap();
+        for cs in clients.values() {
+            if cs.proto.load(Ordering::Relaxed) >= 1 {
+                let info = format!("INFO {}\r\n", self.info_json(cs.cid, None));
+                let _ = cs.tx.try_send(Bytes::from(info));
+            }
+        }
     }
 
     /// Get-or-create the per-account counter block (Go's acc.stats).
@@ -3250,6 +3362,49 @@ fn build_pair_tls(
         Some(tokio_rustls::TlsAcceptor::from(Arc::new(server_config))),
         Some(tokio_rustls::TlsConnector::from(Arc::new(client_config))),
     )
+}
+
+/// B25: this server's own client-facing URL(s) for cluster discovery
+/// (Go's getConnectURLs): `client_advertise` when set (scheme stripped,
+/// missing port filled from opts.port), else `host:port` when the bind
+/// host is not a wildcard, else the machine's primary IP resolved via
+/// the UDP-route trick (a single-IP approximation of Go's interface
+/// enumeration). Empty when nothing usable can be derived — Go logs
+/// "can not be resolved properly" and advertises nothing for wildcard
+/// hosts it cannot resolve either.
+fn own_client_urls(opts: &Options) -> Vec<String> {
+    if let Some(adv) = &opts.client_advertise {
+        let a = adv.trim();
+        let a = a.strip_prefix("nats://").unwrap_or(a);
+        let a = a.strip_prefix("tls://").unwrap_or(a);
+        let a = a.trim_end_matches('/');
+        if !a.is_empty() {
+            return vec![if a.contains(':') {
+                a.to_string()
+            } else {
+                format!("{}:{}", a, opts.port)
+            }];
+        }
+    }
+    let h = opts.host.trim();
+    if !h.is_empty() && h != "0.0.0.0" && h != "::" && h != "[::]" {
+        return vec![format!("{}:{}", h, opts.port)];
+    }
+    primary_local_ip()
+        .map(|ip| vec![format!("{}:{}", ip, opts.port)])
+        .unwrap_or_default()
+}
+
+/// The local IP the OS would use to reach the internet — no packet is
+/// sent, `connect` on a UDP socket only selects the egress route.
+fn primary_local_ip() -> Option<String> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("8.8.8.8:53").ok()?;
+    let ip = s.local_addr().ok()?.ip();
+    match ip {
+        std::net::IpAddr::V4(_) => Some(ip.to_string()),
+        _ => None,
+    }
 }
 
 fn build_route_tls(

@@ -1,6 +1,6 @@
 """Mixed-cluster compatibility test: real Go nats-server <-> rust-nats-server.
 
-Fifteen scenarios are run (A-S):
+Sixteen scenarios are run (A-T):
   A: rust-nats-server dials the Go server   (rust --route)
   B: Go server dials rust-nats-server       (go routes + rust --cluster-port)
   C: like A, with cluster TLS on both sides (requires openssl)
@@ -41,6 +41,10 @@ Fifteen scenarios are run (A-S):
   S: CLUSTER TLS CERT AUTH (B22), Go dials rust — rust accepts with
      --cluster-tls-map --cluster-user "CN=localhost" and verifies Go's
      client cert
+  T: CLIENT DISCOVERY (B25) — Go (client_advertise) and rust
+     (--client-advertise) cluster; both servers' client INFOs must
+     carry BOTH advertise URLs in connect_urls, learned from each
+     other's route INFO
 
 Each scenario verifies: wildcard pub/sub in both directions, a cross-route
 queue group (members on each side), request/reply across the route, and
@@ -808,6 +812,84 @@ cluster {{
         os.unlink(conf.name)
 
 
+def run_discovery_scenario(label: str, go_bin: str, rust_bin: str, base: int):
+    """B25: client-side cluster discovery. Go A (client_advertise) and
+    rust B (--client-advertise) cluster; each side's client INFO must
+    carry BOTH advertise URLs in connect_urls (each learns the other's
+    from the route INFO — Go's addConnectURLsAndSendINFOToClients and
+    our refcounted set), checked with raw sockets on both servers."""
+    go_port, go_cluster = base, base + 2000
+    rust_port, rust_cluster, rust_mon = base + 1, base + 2001, base + 4001
+    go_adv = f"127.0.0.1:{go_port}"
+    rust_adv = f"127.0.0.1:{rust_port}"
+
+    conf = tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False)
+    conf.write(
+        f"""
+port: {go_port}
+client_advertise: "127.0.0.1:{go_port}"
+cluster {{
+  name: "{CLUSTER_NAME}"
+  listen: 127.0.0.1:{go_cluster}
+  routes: ["nats://127.0.0.1:{rust_cluster}"]
+}}
+"""
+    )
+    conf.close()
+
+    go = subprocess.Popen([go_bin, "-c", conf.name],
+                          stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    rust_cmd = [rust_bin, "--port", str(rust_port),
+                "--cluster-name", CLUSTER_NAME, "-m", str(rust_mon),
+                "--cluster-port", str(rust_cluster),
+                "--client-advertise", rust_adv,
+                "--route", f"nats://127.0.0.1:{go_cluster}"]
+    rust = subprocess.Popen(rust_cmd,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+
+    def info_urls(port: int, tries: int = 40):
+        """Raw-connect and return the initial INFO's connect_urls set,
+        polling until both URLs show up (route formation is async)."""
+        for _ in range(tries):
+            try:
+                with socket.create_connection(("127.0.0.1", port), 1) as s:
+                    s.settimeout(2)
+                    f = s.makefile("rb")
+                    line = f.readline().decode()
+                    if line.startswith("INFO "):
+                        urls = set(json.loads(line[5:]).get("connect_urls", []))
+                        if {go_adv, rust_adv} <= urls:
+                            return urls
+            except OSError:
+                pass
+            time.sleep(0.25)
+        return None
+
+    try:
+        assert wait_port(go_port), "go nats-server did not start"
+        assert wait_port(rust_port), "rust-nats-server did not start"
+        assert wait_route(rust_mon), "route not established"
+        ok = []
+        urls_r = info_urls(rust_port)
+        assert urls_r is not None, (
+            f"rust INFO never carried both connect_urls ({go_adv}, {rust_adv})")
+        ok.append(f"{label}: rust client INFO carries both cluster URLs")
+        urls_g = info_urls(go_port)
+        assert urls_g is not None, (
+            f"go INFO never carried both connect_urls ({go_adv}, {rust_adv})")
+        ok.append(f"{label}: go client INFO carries both cluster URLs")
+        # Sanity: normal data path still works on the discovery cluster.
+        time.sleep(SETTLE)
+        ok += asyncio.run(scenario_tests(go_port, rust_port, label))
+        return ok
+    finally:
+        go.terminate()
+        rust.terminate()
+        go.wait(timeout=10)
+        rust.wait(timeout=10)
+        os.unlink(conf.name)
+
+
 def main() -> int:
     here = os.path.dirname(os.path.abspath(__file__))
     default_rust = os.path.join(
@@ -900,6 +982,15 @@ def main() -> int:
         try:
             all_ok += run_auth_scenario(label, args.go, args.rust, base,
                                         go_dials)
+        except Exception as e:  # noqa: BLE001 - report and continue
+            failures += 1
+            print(f"FAIL  {label}: {type(e).__name__}: {e}", flush=True)
+
+    # B25: client-side cluster discovery (connect_urls both ways).
+    for label, base in (("T(connect-urls-discovery)", 27330),):
+        print(f"--- Scenario {label} ---", flush=True)
+        try:
+            all_ok += run_discovery_scenario(label, args.go, args.rust, base)
         except Exception as e:  # noqa: BLE001 - report and continue
             failures += 1
             print(f"FAIL  {label}: {type(e).__name__}: {e}", flush=True)

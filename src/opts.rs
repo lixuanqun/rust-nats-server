@@ -125,6 +125,18 @@ pub struct Options {
     pub cluster_user: Option<String>,
     /// Password for `cluster_user`.
     pub cluster_pass: Option<String>,
+    /// Client-facing advertise address ("host:port" or
+    /// "nats://host:port") for cluster discovery (Go's
+    /// `client_advertise`): the URL this server contributes to the
+    /// cluster-wide `connect_urls` set. Unset: derived from `host` when
+    /// it is not a wildcard, else from the machine's primary IP (Go's
+    /// getConnectURLs resolution).
+    pub client_advertise: Option<String>,
+    /// Disable advertising client URLs over routes (Go's
+    /// `cluster { no_advertise }`): our route INFOs then carry no
+    /// `connect_urls` and learned peer URLs are not propagated to our
+    /// clients.
+    pub cluster_no_advertise: bool,
     /// Pinned peer certificate fingerprints for route TLS (Go's
     /// `cluster { tls { pinned_certs } }` → opts.Cluster.TLSPinnedCerts,
     /// enforced in doTLSHandshake on BOTH sides): lower-hex SHA-256 of
@@ -260,6 +272,8 @@ impl Default for Options {
             cluster_tls_ca: None,
             cluster_user: None,
             cluster_pass: None,
+            client_advertise: None,
+            cluster_no_advertise: false,
             cluster_tls_pinned_certs: Vec::new(),
             cluster_tls_map: false,
             cluster_tls_check_known_urls: false,

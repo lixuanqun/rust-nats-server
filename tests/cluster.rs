@@ -1994,3 +1994,116 @@ async fn route_tls_pinned_certs_accept_and_reject() {
     // b2's dial loop never establishes either.
     assert_eq!(_b2.server.num_routes(), 0, "dialer-side pin must reject");
 }
+
+// ---------------------------------------------------------------------------
+// B25: client-side cluster discovery (connect_urls)
+// ---------------------------------------------------------------------------
+
+/// The client INFO carries the cluster-wide connect_urls set (own
+/// advertise URL first, then learned remotes — Go's info.ClientConnectURLs
+/// order); a route registration that contributes new URLs pushes an async
+/// INFO to proto>=1 clients (Go: addConnectURLsAndSendINFOToClients →
+/// sendAsyncInfoToClients), and fresh connections see the merged set in
+/// their initial INFO.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_urls_propagate_and_push_async_info() {
+    // A with a distinctive advertise label (the label is advertised
+    // verbatim — it does not need to be a real address).
+    let a = spawn_node_full(CLUSTER, true, vec![], None, |o: &mut Options| {
+        o.client_advertise = Some("10.9.8.7:4222".to_string());
+    })
+    .await;
+
+    // Client connects BEFORE B exists: initial INFO carries only A's URL.
+    let st = TcpStream::connect(("127.0.0.1", a.client_port))
+        .await
+        .unwrap();
+    let (rd, mut wr) = st.into_split();
+    let mut br = BufReader::new(rd);
+    let mut line = String::new();
+    br.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("INFO "), "{}", line);
+    let v: serde_json::Value = serde_json::from_str(line["INFO ".len()..].trim()).unwrap();
+    let urls: Vec<String> = v["connect_urls"]
+        .as_array()
+        .expect("own URL must be advertised")
+        .iter()
+        .map(|u| u.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(urls, vec!["10.9.8.7:4222".to_string()], "own URL only");
+    // proto:1 → eligible for async INFO pushes.
+    wr.write_all(b"CONNECT {\"verbose\":false,\"proto\":1}\r\nPING\r\n")
+        .await
+        .unwrap();
+    wr.flush().await.unwrap();
+    loop {
+        line.clear();
+        br.read_line(&mut line).await.unwrap();
+        if line.starts_with("PONG") {
+            break;
+        }
+    }
+
+    // B joins with its own advertise label.
+    let _b = spawn_node_full(
+        CLUSTER,
+        true,
+        vec![format!("nats://127.0.0.1:{}", a.cluster_port.unwrap())],
+        None,
+        |o: &mut Options| {
+            o.client_advertise = Some("10.9.8.8:4222".to_string());
+        },
+    )
+    .await;
+
+    // The existing client must receive an async INFO with the merged set.
+    let mut merged: Option<serde_json::Value> = None;
+    for _ in 0..100 {
+        line.clear();
+        tokio::time::timeout(Duration::from_secs(5), br.read_line(&mut line))
+            .await
+            .expect("no async INFO arrived")
+            .unwrap();
+        if line.starts_with("INFO ") {
+            let v: serde_json::Value = serde_json::from_str(line["INFO ".len()..].trim()).unwrap();
+            let n = v["connect_urls"].as_array().map(|a| a.len()).unwrap_or(0);
+            if n == 2 {
+                merged = Some(v);
+                break;
+            }
+        }
+    }
+    let v = merged.expect("async INFO with merged connect_urls never arrived");
+    let urls: Vec<String> = v["connect_urls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        urls,
+        vec!["10.9.8.7:4222".to_string(), "10.9.8.8:4222".to_string()],
+        "own URL first, then learned remotes"
+    );
+
+    // A fresh connection sees the full set in its INITIAL INFO.
+    let st2 = TcpStream::connect(("127.0.0.1", a.client_port))
+        .await
+        .unwrap();
+    let (rd2, _w2) = st2.into_split();
+    let mut br2 = BufReader::new(rd2);
+    let mut l2 = String::new();
+    br2.read_line(&mut l2).await.unwrap();
+    let v2: serde_json::Value = serde_json::from_str(l2["INFO ".len()..].trim()).unwrap();
+    let mut urls2: Vec<String> = v2["connect_urls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|u| u.as_str().unwrap().to_string())
+        .collect();
+    urls2.sort();
+    assert_eq!(
+        urls2,
+        vec!["10.9.8.7:4222".to_string(), "10.9.8.8:4222".to_string()]
+    );
+}

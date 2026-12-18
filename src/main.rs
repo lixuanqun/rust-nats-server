@@ -13,6 +13,9 @@ USAGE:
 OPTIONS:
     -p, --port <PORT>           Port to listen on (default: 4222)
     -H, --host <HOST>           Host/address to bind (default: 0.0.0.0)
+        --client-advertise <HP> Client-facing advertise host:port for
+                                cluster discovery (Go's client_advertise;
+                                goes into connect_urls cluster-wide)
     -m, --monitor <PORT>        Enable HTTP monitoring on PORT
                                 (/varz /connz /subsz /routez /gatewayz
                                  /leafz /accstatz /healthz)
@@ -39,6 +42,9 @@ OPTIONS:
                                 Account with a dedicated route conn (Go's
                                 cluster.accounts; repeatable/comma-split).
                                 Both ends must pin the same accounts.
+        --cluster-no-advertise  Do not advertise/propagate client
+                                connect_urls over routes (Go's cluster
+                                no_advertise)
         --route <URL>           Remote route to dial, e.g. nats://host:6222
                                 (repeatable)
         --cluster-tls-cert <F>  PEM cert chain for route TLS (encrypts all
@@ -327,6 +333,13 @@ fn parse_args() -> Result<Options> {
             }
             "--cluster-pass" => {
                 o.cluster_pass = Some(args.next().context("--cluster-pass requires a value")?);
+            }
+            "--client-advertise" => {
+                o.client_advertise =
+                    Some(args.next().context("--client-advertise requires a value")?);
+            }
+            "--cluster-no-advertise" => {
+                o.cluster_no_advertise = true;
             }
             "--cluster-tls-pinned-cert" => {
                 // Go's validatePinnedCerts: hex-encoded sha256 of the DER

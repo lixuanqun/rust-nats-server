@@ -82,7 +82,7 @@ Numbers vary with environment — treat these as a baseline, not a verdict.
 | Auth: connection token (`--auth`) + users (`--user`, constant-time compare) | ✅ |
 | Auth: NKey challenge-response (`--nkey`, Ed25519, cross-verified vs Go nkeys) | ✅ |
 | Accounts: per-account subject isolation (config users, `$G` default, route-aware) | ✅ |
-| Clustering (full-mesh routes, interest propagation, resync on reconnect) | ✅ |
+| Clustering (full-mesh routes, interest propagation, resync on reconnect, client-side discovery via `connect_urls` + async INFO pushes) | ✅ |
 | Route wire-compat with Go `nats-server` (mixed clusters, HMSG headers, CI-verified) | ✅ |
 | Route compression (`--cluster-compression`, Go's s2 framing + delayed-INFO handshake, asymmetric levels Go-interop both directions) | ✅ |
 | Route authentication (`--cluster-user/--cluster-pass` + cert-subject auth `--cluster-tls-map/--cluster-tls-check-known-urls/--cluster-tls-pinned-cert`, Go's cluster authorization/tls verify_and_map/verify_cert_and_check_known_urls/pinned_certs, Go-interop both directions) | ✅ |
@@ -160,6 +160,11 @@ client.publish("foo.bar", "hello".into()).await?;
     --cluster-name <NAME>   Cluster name (default: rust-nats-cluster)
     --route <URL>           Remote route to dial, e.g. nats://host:6222
                             (repeatable, comma-separated)
+    --client-advertise <HP> Client-facing advertise host:port for cluster
+                            discovery (Go's client_advertise; rides in
+                            connect_urls cluster-wide)
+    --cluster-no-advertise  Suppress connect_urls advertisement over
+                            routes (Go's cluster no_advertise)
     --cluster-tls-cert <F>  PEM cert chain for route (cluster) TLS;
     --cluster-tls-key <F>   encrypts all route traffic (pair required)
     --cluster-tls-ca <F>    PEM trust anchors for route peers: mutual
@@ -605,6 +610,21 @@ accepted conns). Subject auth runs where the CONNECT is received (the
 acceptor), Go's split. Verified against the real Go server in both
 directions (compat scenarios R/S).
 
+**Client-side cluster discovery** (Go's `connect_urls`): every route
+INFO carries the sender's full client-URL set (own + learned — Go's
+transitive propagation), registrations merge contributed URLs into a
+refcounted cluster-wide set (Go's `clientConnectURLsMap`; a URL leaves
+only when its LAST contributing route dies, and dedicated conns
+contribute none — Go's split), and any set change pushes an async
+`INFO` to every client whose CONNECT announced `proto >= 1` (Go's
+`sendAsyncInfoToClients` gate). Our own URL comes from
+`--client-advertise` (Go's `client_advertise`, `nats://` prefix and
+missing port tolerated), else `host:port` when the bind host is not a
+wildcard, else the machine's primary IP (a single-address approximation
+of Go's interface enumeration); `--cluster-no-advertise` suppresses the
+whole mechanism (Go's `cluster { no_advertise }`). Verified against the
+real Go server in both roles (compat scenario T).
+
 ### Mixed clusters with the real Go nats-server
 
 The route protocol is **wire-compatible** with the official Go server —
@@ -631,7 +651,7 @@ accounts in both dial shapes (rust-dials and mutual-dial, incl. Go's
 auto-pinned `$SYS` dedicated conn), and a 3-node implicit-discovery
 chain (Go A ↔ rust B ↔ Go C with only two configured links — rust
 dials the third hop from Go's flooded route INFO), with the official
-`nats-py` client (15 scenarios, 135 checks — run against both Go 2.15.x
+`nats-py` client (16 scenarios, 145 checks — run against both Go 2.15.x
 and 2.16.x):
 
 ```
@@ -654,6 +674,7 @@ PASS  P(rust-dials-go+route-auth): ... (8 checks, Go's cluster authorization)
 PASS  Q(go-dials-rust+route-auth): ... (8 checks, Go's route URL userinfo creds)
 PASS  R(rust-dials-go+tls-map): ... (8 checks, Go's verify_and_map cert auth)
 PASS  S(go-dials-rust+tls-map): ... (8 checks, rust --cluster-tls-map cert auth)
+PASS  T(connect-urls-discovery): rust+go client INFOs carry both cluster URLs
 ```
 
 ```bash
@@ -868,12 +889,13 @@ against both Go 2.15.x and 2.16.x.
 Current v0 limits: an implicit gateway's dial loop sticks to the first
 address gossiped for it (later URLs are merged for re-gossiping only);
 cert-subject auth skips Go's LDAP-DN candidate (the gateway/route auth
-fns reject it anyway);
-`connect_urls` in flooded route INFOs are not propagated to clients (no
-client-side cluster discovery); and unlike Go we never auto-pin `$SYS`
-(no system account) and we accept incoming dedicated conns for accounts
-we have not pinned (Go rejects those) — see the cluster section for why
-both divergences are deliberate.
+fns reject it anyway); `ws_connect_urls` and `leafnode_urls` from route
+INFOs are not propagated (no websockets; leaf URLs are config-only);
+wildcard-host advertise resolution yields one primary IP where Go
+enumerates all interface addresses; and unlike Go we never auto-pin
+`$SYS` (no system account) and we accept incoming dedicated conns for
+accounts we have not pinned (Go rejects those) — see the cluster
+section for why both divergences are deliberate.
 
 ## MQTT
 
