@@ -137,6 +137,22 @@ pub struct Options {
     /// `connect_urls` and learned peer URLs are not propagated to our
     /// clients.
     pub cluster_no_advertise: bool,
+    /// WebSocket client listener port (Go's `websocket { port }`). 0 =
+    /// disabled. Requires TLS (the client `--tls-cert`/`--tls-key` pair
+    /// is reused) unless `websocket_no_tls` is set — Go's
+    /// validateWebsocketOptions: "websocket requires TLS configuration".
+    pub websocket_port: u16,
+    /// Permit a PLAIN (ws://) websocket listener (Go's
+    /// `websocket { no_tls: true }`). Like Go, this only relaxes the
+    /// requirement: when a TLS config exists the listener is wss://
+    /// regardless.
+    pub websocket_no_tls: bool,
+    /// Host:port advertised to websocket clients cluster-wide (Go's
+    /// `websocket { advertise }`): the ws URL this server contributes to
+    /// the discovery set. Unset: derived like `client_advertise` (host
+    /// when non-wildcard, else the primary local IP) with the websocket
+    /// port.
+    pub websocket_advertise: Option<String>,
     /// Pinned peer certificate fingerprints for route TLS (Go's
     /// `cluster { tls { pinned_certs } }` → opts.Cluster.TLSPinnedCerts,
     /// enforced in doTLSHandshake on BOTH sides): lower-hex SHA-256 of
@@ -274,6 +290,9 @@ impl Default for Options {
             cluster_pass: None,
             client_advertise: None,
             cluster_no_advertise: false,
+            websocket_port: 0,
+            websocket_no_tls: false,
+            websocket_advertise: None,
             cluster_tls_pinned_certs: Vec::new(),
             cluster_tls_map: false,
             cluster_tls_check_known_urls: false,

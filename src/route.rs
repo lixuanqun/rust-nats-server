@@ -119,6 +119,10 @@ pub struct Route {
     /// exactly what it added (Go's refcounted removal). Empty on
     /// dedicated conns (their registration never adds any, Go parity).
     pub connect_urls: Vec<String>,
+    /// B29: the `ws_connect_urls` this conn's INFO contributed (Go's
+    /// route.wsConnURLs — withdrawn together with connect_urls on
+    /// route death).
+    pub ws_connect_urls: Vec<String>,
     /// Monitoring counters (Go's per-route in/out stats).
     pub start: std::time::Instant,
     pub start_wall: std::time::SystemTime,
@@ -149,6 +153,7 @@ impl Route {
         no_pool: bool,
         dedicated_account: Option<String>,
         connect_urls: Vec<String>,
+        ws_connect_urls: Vec<String>,
         pending_bytes: Arc<AtomicI64>,
         tx: mpsc::Sender<Bytes>,
     ) -> Self {
@@ -161,6 +166,7 @@ impl Route {
             no_pool,
             dedicated_account,
             connect_urls,
+            ws_connect_urls,
             start: std::time::Instant::now(),
             start_wall: std::time::SystemTime::now(),
             last_activity_ms: AtomicU64::new(now_ms()),
@@ -1732,6 +1738,22 @@ fn register_route(
             })
             .unwrap_or_default()
     };
+    // B29: the peer's contributed ws URLs (Go: c.route.wsConnURLs =
+    // info.WSConnectURLs); dedicated conns contribute none, as above.
+    let ws_connect_urls: Vec<String> = if dedicated.is_some() {
+        Vec::new()
+    } else {
+        v.get("ws_connect_urls")
+            .and_then(|u| u.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|u| u.as_str())
+                    .filter(|u| !u.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     let r = Arc::new(Route::new(
         route_id,
         remote_id.clone(),
@@ -1741,6 +1763,7 @@ fn register_route(
         no_pool,
         dedicated.clone(),
         connect_urls,
+        ws_connect_urls,
         pending_bytes,
         tx.clone(),
     ));
@@ -1768,7 +1791,9 @@ fn register_route(
         // cluster-wide discovery set and push async INFOs to our clients
         // when the set changed (Go: addRoute doOnce →
         // addConnectURLsAndSendINFOToClients unless no_advertise).
-        server.add_client_urls(&r.connect_urls);
+        // B29: the peer's ws URLs merge in the same call (Go handles
+        // both sets in one updateServerINFOAndSendINFOToClients).
+        server.add_route_urls(&r.connect_urls, &r.ws_connect_urls);
         // Go: sendGatewayConfigsToRoute — a freshly joined cluster peer
         // must learn every gateway we have an actual outbound connection
         // to, so it can dial them itself (the super-cluster mesh spans
@@ -2220,9 +2245,17 @@ fn route_info_json(
     // includes ClientConnectURLs unless Cluster.NoAdvertise), which is
     // how URLs propagate transitively across the mesh.
     if !server.opts.cluster_no_advertise {
-        let urls = server.client_connect_urls();
+        let urls = server.all_client_urls();
         if !urls.is_empty() {
             v["connect_urls"] = serde_json::json!(urls);
+        }
+        // B29: the ws URL set rides route INFOs the same way (Go:
+        // generateRouteInfo includes WSConnectURLs unless
+        // Cluster.NoAdvertise) — this is how ws clients discover the
+        // whole cluster's ws endpoints.
+        let ws_urls = server.all_ws_urls();
+        if !ws_urls.is_empty() {
+            v["ws_connect_urls"] = serde_json::json!(ws_urls);
         }
     }
     v.to_string()
@@ -3191,6 +3224,7 @@ mod tests {
             0,
             true,
             None,
+            Vec::new(),
             Vec::new(),
             Arc::new(std::sync::atomic::AtomicI64::new(0)),
             tx,

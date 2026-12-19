@@ -16,6 +16,15 @@ OPTIONS:
         --client-advertise <HP> Client-facing advertise host:port for
                                 cluster discovery (Go's client_advertise;
                                 goes into connect_urls cluster-wide)
+        --websocket-port <PORT> Accept NATS clients over WebSocket
+                                (Go's websocket.port; wss:// when TLS is
+                                configured, else requires --websocket-no-tls)
+        --websocket-no-tls      Permit a plain ws:// listener (Go's
+                                websocket.no_tls)
+        --websocket-advertise <HP>
+                                WebSocket host:port advertised cluster-wide
+                                (Go's websocket.advertise; ws clients see
+                                it as connect_urls)
     -m, --monitor <PORT>        Enable HTTP monitoring on PORT
                                 (/varz /connz /subsz /routez /gatewayz
                                  /leafz /accstatz /healthz)
@@ -165,6 +174,13 @@ async fn main() -> Result<()> {
     {
         bail!("gateways require --gateway-name");
     }
+    // Go's validateWebsocketOptions: a websocket port without TLS is a
+    // startup error unless explicitly permitted (no_tls). When TLS certs
+    // exist the listener is wss:// regardless of no_tls (Go: "If a TLS
+    // configuration is available, use it, regardless of NoTLS").
+    if opts.websocket_port != 0 && !opts.websocket_no_tls && opts.tls_cert.is_none() {
+        bail!("websocket requires TLS configuration");
+    }
     let server = Server::new(opts);
 
     if let Some(mport) = server.opts.monitor_port {
@@ -200,6 +216,12 @@ async fn main() -> Result<()> {
         rust_nats_server::mqtt::start(Arc::clone(&server))
             .await
             .context("failed to start MQTT")?;
+    }
+
+    if server.opts.websocket_port != 0 {
+        rust_nats_server::websocket::start(Arc::clone(&server))
+            .await
+            .context("failed to start websocket listener")?;
     }
 
     if server.js.is_some() {
@@ -340,6 +362,19 @@ fn parse_args() -> Result<Options> {
             }
             "--cluster-no-advertise" => {
                 o.cluster_no_advertise = true;
+            }
+            "--websocket-port" => {
+                let v = args.next().context("--websocket-port requires a value")?;
+                o.websocket_port = v.parse().context("invalid websocket port")?;
+            }
+            "--websocket-no-tls" => {
+                o.websocket_no_tls = true;
+            }
+            "--websocket-advertise" => {
+                o.websocket_advertise = Some(
+                    args.next()
+                        .context("--websocket-advertise requires a value")?,
+                );
             }
             "--cluster-tls-pinned-cert" => {
                 // Go's validatePinnedCerts: hex-encoded sha256 of the DER

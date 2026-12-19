@@ -12,6 +12,7 @@ pub mod route;
 pub mod s2frame;
 pub mod server;
 pub mod sublist;
+pub mod websocket;
 pub mod x509lite;
 
 pub use opts::Options;

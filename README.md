@@ -120,6 +120,7 @@ as a baseline, not a verdict.
 | JetStream: replicated consumers for R>1 streams (create/delete via raft, visible + pullable on every member, survives restarts) | ✅ |
 | JetStream: replicated consumer acks for R>1 (settled acks clear in-flight state cluster-wide — ack on any member, no redelivery from any member) | ✅ |
 | MQTT 3.1.1 adapter (`--mqtt-listen`, QoS 0/1/2, wills, takeover, `+`/`#` level-up; retained + persistent sessions via JetStream with `-J`; paho-verified identical to Go) | ✅ |
+| WebSocket clients (`--websocket-port`, RFC 6455 frames around the ordinary NATS protocol, Go's handshake/error/close semantics + browser fragmentation + `Nats-No-Masking`, ws `connect_urls` discovery across routes, frame-by-frame Go-interop) | ✅ |
 
 ## Quickstart
 
@@ -195,6 +196,15 @@ client.publish("foo.bar", "hello".into()).await?;
                             Accept route peers whose cert DNS SAN matches
                             a configured route host (Go's
                             verify_cert_and_check_known_urls)
+    --websocket-port <PORT> Accept NATS clients over WebSocket (Go's
+                            websocket.port; wss:// when TLS is configured,
+                            else requires --websocket-no-tls)
+    --websocket-no-tls      Permit a plain ws:// listener (Go's
+                            websocket.no_tls)
+    --websocket-advertise <HP>
+                            WebSocket host:port advertised cluster-wide
+                            (Go's websocket.advertise; ws clients see the
+                            merged set as connect_urls)
 -J, --jetstream             Enable JetStream (persistent streams)
     --store-dir <DIR>       JetStream storage directory
                             (default: rust-nats-jetstream)
@@ -630,7 +640,13 @@ refcounted cluster-wide set (Go's `clientConnectURLsMap`; a URL leaves
 only when its LAST contributing route dies, and dedicated conns
 contribute none — Go's split), and any set change pushes an async
 `INFO` to every client whose CONNECT announced `proto >= 1` (Go's
-`sendAsyncInfoToClients` gate). Our own URL comes from
+`sendAsyncInfoToClients` gate). CLIENT INFOs follow Go's exact
+activation lifecycle (verified empirically against the real server):
+`connect_urls` is advertised only once a route event has first changed
+the learned set — a standalone server sends none, and after activation
+own URLs stay advertised even when every route later dies (Go rebuilds
+`s.info.ClientConnectURLs` only inside
+`updateServerINFOAndSendINFOToClients`). Our own URL comes from
 `--client-advertise` (Go's `client_advertise`, `nats://` prefix and
 missing port tolerated), else `host:port` when the bind host is not a
 wildcard, else the machine's primary IP (a single-address approximation
@@ -902,8 +918,9 @@ against both Go 2.15.x and 2.16.x.
 Current v0 limits: an implicit gateway's dial loop sticks to the first
 address gossiped for it (later URLs are merged for re-gossiping only);
 cert-subject auth skips Go's LDAP-DN candidate (the gateway/route auth
-fns reject it anyway); `ws_connect_urls` and `leafnode_urls` from route
-INFOs are not propagated (no websockets; leaf URLs are config-only);
+fns reject it anyway); `leafnode_urls` from route INFOs are not
+propagated (leaf URLs are config-only; `ws_connect_urls` ARE — see the
+WebSocket section);
 wildcard-host advertise resolution yields one primary IP where Go
 enumerates all interface addresses; and unlike Go we never auto-pin
 `$SYS` (no system account) and we accept incoming dedicated conns for
@@ -973,6 +990,56 @@ in-flight QoS 1/2 redelivery across reconnects; without `-J` retained
 messages and sessions are in-memory, server-local; no outbound QoS 2,
 no shared subscriptions, MQTT 5 is rejected with CONNACK code 1.
 
+## WebSocket
+
+The server accepts ordinary NATS clients over WebSocket (Go's
+`websocket {}` block), so browser and WebSocket-only clients can
+connect with the standard NATS protocol inside RFC 6455 binary frames:
+
+```bash
+cargo run -- --websocket-port 8443 --websocket-no-tls
+# wss:// automatically when --tls-cert/--tls-key are configured
+# (Go parity: a TLS config wins even with no_tls set)
+```
+
+Wire behavior mirrors the Go server byte-for-byte where it is
+observable: the handshake validation order and exact HTTP status /
+reason strings, `Sec-WebSocket-Accept`, the `Nats-No-Masking`
+negotiation header, frame-level protocol errors closing with
+`{1002, <Go's exact message>}` ("mask bit missing", "unknown opcode
+N", ...), close-frame status/body validation and echo, ping → pong,
+server close frames carrying Go's ClosedState mapping (1000 "Client
+Closed", 1002 "Parse Error", 1008 "Authentication Failure", 1009
+"Maximum Message Payload Exceeded"), and `Mozilla/` user agents
+getting ≤4096-byte frames like Go's browser path. Websocket clients
+also get Go's INFO swap: `host`/`port` are the ws listener's, the TLS
+bits are the ws TLS state, and `connect_urls` is REPLACED by the
+cluster-wide **ws** URL set (`ws_connect_urls` rides route INFOs with
+the same refcounted merge + async-INFO push as the plain set; like Go,
+a standalone server advertises no connect_urls until a route event
+changes the learned set).
+
+Verified frame-by-frame against the real Go server in
+[`tests/compat/go_ws_compat.py`](tests/compat/go_ws_compat.py) — the
+same battery runs against both servers, the two 101 responses must be
+byte-identical, and a routed Go ↔ rust cluster proves ws URL sets
+merge in both directions (61 checks / 5 scenarios, run against both Go
+2.15.x and 2.16.x). Two empirically-verified Go behaviors are mirrored
+even where they look like bugs: pipelined data behind the handshake
+closes SILENTLY (Go's 400 is written to an already-hijacked dead
+ResponseWriter), and Go's protocol-error close frame races its own TCP
+teardown (it frequently never reaches the wire — ours always does,
+which is a compatible superset).
+
+Current limits: permessage-deflate is never negotiated (Go's default
+is off; clients asking for it get no extension back, exactly like a
+default-configured Go server); `/mqtt` and `/leafnode` upgrade paths
+close after the handshake (no MQTT/leaf-over-WS); the websocket-specific
+authorization block, cookie auth, same_origin/allowed_origins lists,
+custom response headers and the server ping interval are not
+configurable (Go defaults for all of these match our fixed behavior);
+wss:// reuses the client TLS certificate pair.
+
 ## Development
 
 ```bash
@@ -998,6 +1065,8 @@ src/
 ├── s2frame.rs      s2/snappy stream framing codec (CRC-32C, REPEAT decode)
 ├── gateway.rs      super-cluster gateways: InterestOnly, _GR_ reply mapping
 ├── mqtt.rs         MQTT 3.1.1 adapter: codec, sessions, retained, wills
+├── websocket.rs    RFC 6455 handshake + frame codec + stream adapter
+│                   (ws clients reuse the ordinary client session)
 ├── monitor.rs      hand-rolled HTTP server for /varz /connz /subsz /routez /gatewayz /leafz /accstatz /healthz
 ├── nkeys.rs        strkey codec, nonce, Ed25519 verification
 ├── jwt.rs          NATS JWT v2 decode/verify, account chains, permissions

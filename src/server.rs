@@ -101,6 +101,11 @@ pub struct ClientState {
     /// CONNECT auth) — the publish/deliver hot paths read this instead of
     /// the account_stats map (lock + hash + Arc clone per message).
     pub acc_counters: RwLock<Arc<AccountCounters>>,
+    /// B29: this connection arrived via the websocket listener — INFOs
+    /// (initial and async) use the ws view: host/port of the ws
+    /// listener, its TLS state, and connect_urls replaced by the ws URL
+    /// set (Go: generateClientInfoJSON's isWebsocket branch).
+    pub is_ws: std::sync::atomic::AtomicBool,
     pub out: Arc<ClientOut>,
     pub in_msgs: AtomicU64,
     pub out_msgs: AtomicU64,
@@ -134,6 +139,16 @@ pub struct AccountCounters {
     pub gw_out_msgs: AtomicU64,
     pub gw_out_bytes: AtomicU64,
     pub slow_consumers: AtomicU64,
+}
+
+/// Websocket listener view for the ws-client INFO swap (Go: the
+/// immutable s.websocket.host/port/tls fields set by
+/// startWebsocketServer).
+#[derive(Debug, Clone)]
+pub struct WsInfoView {
+    pub host: String,
+    pub port: u16,
+    pub tls: bool,
 }
 
 /// Which ingress/egress class a message copy traveled (drives the
@@ -207,6 +222,23 @@ pub struct Server {
     /// (Go: s.clientConnectURLsMap — several routes can contribute the
     /// same URL, so removals only drop it at refcount zero).
     remote_client_urls: RwLock<HashMap<String, u32>>,
+    /// B29: websocket listener view for the ws-client INFO swap (Go:
+    /// s.websocket.{host,port,tls} — immutable after startup).
+    ws_view: Option<WsInfoView>,
+    /// B29: this server's own ws URL(s) (Go: s.websocket.connectURLs —
+    /// websocket.advertise, else the resolved host:port).
+    own_ws_urls: Vec<String>,
+    /// B29: refcounted REMOTE ws URLs learned from route INFOs (Go:
+    /// s.websocket.connectURLsMap).
+    remote_ws_urls: RwLock<HashMap<String, u32>>,
+    /// Go lifecycle: s.info.{ClientConnectURLs,WSConnectURLs} are only
+    /// rebuilt when the LEARNED map changes (updateServerINFOAndSend-
+    /// INFOToClients → updateInfo) — a standalone server (or one whose
+    /// routes never contributed URLs) advertises NO connect_urls to its
+    /// clients at all; after the first set change, own URLs stay in the
+    /// advertised set even when every route later dies.
+    client_urls_active: std::sync::atomic::AtomicBool,
+    ws_urls_active: std::sync::atomic::AtomicBool,
     /// Established routes by route id.
     routes: RwLock<HashMap<u64, Arc<Route>>>,
     /// Route peers' advertised pool sizes by server id (Go's
@@ -306,6 +338,21 @@ impl Server {
         let (leaf_tls_acceptor, leaf_tls_connector) = build_leaf_tls(&opts);
         // B25: computed before `opts` moves into the struct.
         let own_urls = own_client_urls(&opts);
+        // B29: the websocket INFO view + own ws URLs (Go:
+        // startWebsocketServer sets s.websocket.{tls,host,port} and
+        // connectURLs once at startup). ws TLS = a TLS config exists
+        // (Go uses the websocket TLS config even when no_tls is set;
+        // no_tls only permits plain when there is none).
+        let ws_view = if opts.websocket_port != 0 {
+            Some(WsInfoView {
+                host: opts.host.clone(),
+                port: opts.websocket_port,
+                tls: tls_acceptor.is_some(),
+            })
+        } else {
+            None
+        };
+        let own_ws_urls = own_ws_urls_for(&opts);
         let jwt_accounts = load_jwt_accounts(&opts);
         // Configured remotes seed the known-gateway URL map (Go's
         // gateway.remotes): gossip advertises them to new peers — with
@@ -397,6 +444,11 @@ impl Server {
             account_stats: RwLock::new(HashMap::new()),
             own_client_urls: own_urls,
             remote_client_urls: RwLock::new(HashMap::new()),
+            ws_view,
+            own_ws_urls,
+            remote_ws_urls: RwLock::new(HashMap::new()),
+            client_urls_active: std::sync::atomic::AtomicBool::new(false),
+            ws_urls_active: std::sync::atomic::AtomicBool::new(false),
             routes: RwLock::new(HashMap::new()),
             remote_pool_sizes: RwLock::new(HashMap::new()),
             leaves: RwLock::new(HashMap::new()),
@@ -517,6 +569,31 @@ impl Server {
         let urls = self.client_connect_urls();
         if !urls.is_empty() {
             v["connect_urls"] = serde_json::json!(urls);
+        }
+        v.to_string()
+    }
+
+    /// B29: INFO for a WEBSOCKET client (Go: generateClientInfoJSON's
+    /// isWebsocket branch): host/port are the ws listener's, the TLS
+    /// bits are the ws TLS state, and connect_urls is REPLACED by the ws
+    /// URL set. The `ws_connect_urls` field itself never reaches any
+    /// client (Go nils it after the swap) — it only rides route/leaf
+    /// INFOs between servers.
+    pub fn info_json_ws(&self, cid: u64, nonce: Option<&str>) -> String {
+        let mut v: serde_json::Value =
+            serde_json::from_str(&self.info_json(cid, nonce)).unwrap_or_default();
+        if let Some(ws) = &self.ws_view {
+            v["host"] = serde_json::json!(ws.host);
+            v["port"] = serde_json::json!(ws.port);
+            v["tls_required"] = serde_json::json!(ws.tls);
+            let urls = self.ws_connect_urls();
+            if urls.is_empty() {
+                if let Some(o) = v.as_object_mut() {
+                    o.remove("connect_urls");
+                }
+            } else {
+                v["connect_urls"] = serde_json::json!(urls);
+            }
         }
         v.to_string()
     }
@@ -807,6 +884,7 @@ impl Server {
             account: RwLock::new(GLOBAL_ACCOUNT.to_string()),
             proto: std::sync::atomic::AtomicU8::new(0),
             acc_counters: RwLock::new(self.acc_counters(GLOBAL_ACCOUNT)),
+            is_ws: std::sync::atomic::AtomicBool::new(false),
             out,
             in_msgs: AtomicU64::new(0),
             out_msgs: AtomicU64::new(0),
@@ -872,8 +950,10 @@ impl Server {
             // removeRoute → removeConnectURLsAndSendINFOToClients; the
             // refcount keeps URLs other live conns also advertised).
             // Dedicated conns carry an empty list (their registration
-            // never added any), mirroring Go's early return.
-            self.remove_client_urls(&r.connect_urls);
+            // never added any), mirroring Go's early return. B29: the
+            // contributed ws URLs withdraw in the same call (Go removes
+            // both sets together).
+            self.remove_route_urls(&r.connect_urls, &r.ws_connect_urls);
         }
     }
 
@@ -983,7 +1063,11 @@ impl Server {
     /// the learned remotes, sorted for stable INFO bytes) — Go builds
     /// info.ClientConnectURLs the same way (s.clientConnectURLs then the
     /// refcounted map).
-    pub fn client_connect_urls(&self) -> Vec<String> {
+    /// The full client-URL set (own first, then learned remotes,
+    /// sorted) — what route INFOs carry regardless of activation (Go:
+    /// route INFOs use s.clientConnectURLs; our B25 superset carries
+    /// the merged set, verified compatible — transitive convergence).
+    pub fn all_client_urls(&self) -> Vec<String> {
         let mut urls = self.own_client_urls.clone();
         let mut rem: Vec<String> = self
             .remote_client_urls
@@ -997,19 +1081,60 @@ impl Server {
         urls
     }
 
-    /// Go's addConnectURLsAndSendINFOToClients: refcount-add the URLs a
-    /// freshly registered route contributed; when the SET changes, push
-    /// an async INFO to the proto>=1 clients. No-op under
-    /// --cluster-no-advertise.
-    pub(crate) fn add_client_urls(&self, urls: &[String]) {
+    /// The CLIENT-INFO connect_urls (Go: s.info.ClientConnectURLs) —
+    /// empty until a route event first changed the learned set, exactly
+    /// like Go's updateInfo lifecycle (standalone servers advertise no
+    /// connect_urls).
+    pub fn client_connect_urls(&self) -> Vec<String> {
+        if !self.client_urls_active.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        self.all_client_urls()
+    }
+
+    /// B29: the full ws-URL set for route INFOs (mirrors
+    /// [`Self::all_client_urls`]).
+    pub fn all_ws_urls(&self) -> Vec<String> {
+        let mut urls = self.own_ws_urls.clone();
+        let mut rem: Vec<String> = self
+            .remote_ws_urls
+            .read()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        rem.sort_unstable();
+        urls.extend(rem);
+        urls
+    }
+
+    /// B29: the ws-client connect_urls (Go: s.info.WSConnectURLs) —
+    /// activation-gated like the plain set.
+    pub fn ws_connect_urls(&self) -> Vec<String> {
+        if !self.ws_urls_active.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        self.all_ws_urls()
+    }
+
+    /// Refcount-add one contributed URL set; returns whether the SET
+    /// changed (and flips the activation flag, Go's updateInfo side
+    /// effect). No-op under --cluster-no-advertise.
+    fn merge_add_urls(
+        &self,
+        map: &RwLock<HashMap<String, u32>>,
+        own: &[String],
+        urls: &[String],
+        active: &std::sync::atomic::AtomicBool,
+    ) -> bool {
         if urls.is_empty() || self.opts.cluster_no_advertise {
-            return;
+            return false;
         }
         let mut changed = false;
         {
-            let mut m = self.remote_client_urls.write().unwrap();
+            let mut m = map.write().unwrap();
             for u in urls {
-                if u.is_empty() || self.own_client_urls.iter().any(|o| o == u) {
+                if u.is_empty() || own.iter().any(|o| o == u) {
                     continue;
                 }
                 let e = m.entry(u.clone()).or_insert(0);
@@ -1020,20 +1145,25 @@ impl Server {
             }
         }
         if changed {
-            self.send_async_info_to_clients();
+            active.store(true, Ordering::Relaxed);
         }
+        changed
     }
 
-    /// Go's removeConnectURLsAndSendINFOToClients: drop one refcount per
-    /// URL the dying route had contributed; a URL leaves the set (and an
-    /// async INFO goes out) only when its last contributor is gone.
-    pub(crate) fn remove_client_urls(&self, urls: &[String]) {
+    /// Drop one refcount per URL the dying route contributed; a URL
+    /// leaves the set only when its last contributor is gone.
+    fn merge_remove_urls(
+        &self,
+        map: &RwLock<HashMap<String, u32>>,
+        urls: &[String],
+        active: &std::sync::atomic::AtomicBool,
+    ) -> bool {
         if urls.is_empty() {
-            return;
+            return false;
         }
         let mut changed = false;
         {
-            let mut m = self.remote_client_urls.write().unwrap();
+            let mut m = map.write().unwrap();
             for u in urls {
                 if let Some(c) = m.get_mut(u) {
                     *c -= 1;
@@ -1045,6 +1175,42 @@ impl Server {
             }
         }
         if changed {
+            active.store(true, Ordering::Relaxed);
+        }
+        changed
+    }
+
+    /// Go's addConnectURLsAndSendINFOToClients — combined for both URL
+    /// sets (Go merges client + ws in one
+    /// updateServerINFOAndSendINFOToClients call and pushes ONE async
+    /// INFO when either changed).
+    pub(crate) fn add_route_urls(&self, client_urls: &[String], ws_urls: &[String]) {
+        let c = self.merge_add_urls(
+            &self.remote_client_urls,
+            &self.own_client_urls,
+            client_urls,
+            &self.client_urls_active,
+        );
+        let w = self.merge_add_urls(
+            &self.remote_ws_urls,
+            &self.own_ws_urls,
+            ws_urls,
+            &self.ws_urls_active,
+        );
+        if c || w {
+            self.send_async_info_to_clients();
+        }
+    }
+
+    /// Go's removeConnectURLsAndSendINFOToClients (combined, as above).
+    pub(crate) fn remove_route_urls(&self, client_urls: &[String], ws_urls: &[String]) {
+        let c = self.merge_remove_urls(
+            &self.remote_client_urls,
+            client_urls,
+            &self.client_urls_active,
+        );
+        let w = self.merge_remove_urls(&self.remote_ws_urls, ws_urls, &self.ws_urls_active);
+        if c || w {
             self.send_async_info_to_clients();
         }
     }
@@ -1052,12 +1218,18 @@ impl Server {
     /// Go's sendAsyncInfoToClients: push the current INFO to every
     /// client whose CONNECT announced proto >= 1 (ClientProtoInfo). No
     /// nonce — an async INFO never re-issues an auth challenge.
+    /// Websocket clients get the ws view (Go regenerates the INFO per
+    /// client through generateClientInfoJSON).
     fn send_async_info_to_clients(&self) {
         let clients = self.clients.read().unwrap();
         for cs in clients.values() {
             if cs.proto.load(Ordering::Relaxed) >= 1 {
-                let info = format!("INFO {}\r\n", self.info_json(cs.cid, None));
-                let _ = cs.out.send(Bytes::from(info));
+                let json = if cs.is_ws.load(Ordering::Relaxed) {
+                    self.info_json_ws(cs.cid, None)
+                } else {
+                    self.info_json(cs.cid, None)
+                };
+                let _ = cs.out.send(Bytes::from(format!("INFO {}\r\n", json)));
             }
         }
     }
@@ -3451,25 +3623,49 @@ fn build_pair_tls(
 /// "can not be resolved properly" and advertises nothing for wildcard
 /// hosts it cannot resolve either.
 fn own_client_urls(opts: &Options) -> Vec<String> {
-    if let Some(adv) = &opts.client_advertise {
-        let a = adv.trim();
-        let a = a.strip_prefix("nats://").unwrap_or(a);
-        let a = a.strip_prefix("tls://").unwrap_or(a);
+    own_urls_for(
+        opts.client_advertise.as_deref(),
+        &opts.host,
+        opts.port,
+        &["nats://", "tls://"],
+    )
+}
+
+/// B29: the same resolution for the websocket URL set (Go calls
+/// getConnectURLs with Websocket.{Advertise,Host,Port}).
+fn own_ws_urls_for(opts: &Options) -> Vec<String> {
+    if opts.websocket_port == 0 {
+        return Vec::new();
+    }
+    own_urls_for(
+        opts.websocket_advertise.as_deref(),
+        &opts.host,
+        opts.websocket_port,
+        &["ws://", "wss://"],
+    )
+}
+
+fn own_urls_for(advertise: Option<&str>, host: &str, port: u16, schemes: &[&str]) -> Vec<String> {
+    if let Some(adv) = advertise {
+        let mut a = adv.trim();
+        for s in schemes {
+            a = a.strip_prefix(s).unwrap_or(a);
+        }
         let a = a.trim_end_matches('/');
         if !a.is_empty() {
             return vec![if a.contains(':') {
                 a.to_string()
             } else {
-                format!("{}:{}", a, opts.port)
+                format!("{}:{}", a, port)
             }];
         }
     }
-    let h = opts.host.trim();
+    let h = host.trim();
     if !h.is_empty() && h != "0.0.0.0" && h != "::" && h != "[::]" {
-        return vec![format!("{}:{}", h, opts.port)];
+        return vec![format!("{}:{}", h, port)];
     }
     primary_local_ip()
-        .map(|ip| vec![format!("{}:{}", ip, opts.port)])
+        .map(|ip| vec![format!("{}:{}", ip, port)])
         .unwrap_or_default()
 }
 

@@ -48,14 +48,30 @@ pub async fn handle(server: Arc<Server>, stream: TcpStream, cid: u64) {
                 Err(_) => return,
             };
             match acceptor.accept(stream).await {
-                Ok(tls) => run_session(server, tls, cid, addr, true, nonce).await,
+                Ok(tls) => run_session(server, tls, cid, addr, true, nonce, None).await,
                 Err(e) => {
                     tracing::debug!(cid, error = %e, "TLS handshake failed");
                 }
             }
         }
-        None => run_session(server, stream, cid, addr, false, nonce).await,
+        None => run_session(server, stream, cid, addr, false, nonce, None).await,
     }
+}
+
+/// B29: session entry for websocket connections — the stream is the
+/// frame adapter (crate::websocket::WsStream), INFO uses the ws view
+/// and the close hint carries Go's ClosedState mapping for the
+/// shutdown-time close frame.
+pub(crate) async fn run_ws_session<S>(
+    server: Arc<Server>,
+    stream: S,
+    cid: u64,
+    addr: SocketAddr,
+    ws_hint: Arc<crate::websocket::WsCloseHint>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    run_session(server, stream, cid, addr, false, None, Some(ws_hint)).await
 }
 
 async fn run_session<S>(
@@ -65,6 +81,7 @@ async fn run_session<S>(
     addr: SocketAddr,
     info_sent: bool,
     nonce: Option<String>,
+    ws_hint: Option<Arc<crate::websocket::WsCloseHint>>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -76,10 +93,18 @@ async fn run_session<S>(
     let out = ClientOut::new();
 
     let cs = server.register_client(cid, addr, Arc::clone(&out));
+    if ws_hint.is_some() {
+        // Async INFO pushes must use the ws view for this conn.
+        cs.is_ws.store(true, Ordering::Relaxed);
+    }
     if !info_sent {
         // The INFO line is sent immediately on connect, per protocol.
-        let info = format!("INFO {}\r\n", server.info_json(cid, nonce.as_deref()));
-        if !cs.out.send(Bytes::from(info)) {
+        // Websocket clients get the ws view (Go: generateClientInfoJSON).
+        let json = match &ws_hint {
+            Some(_) => server.info_json_ws(cid, nonce.as_deref()),
+            None => server.info_json(cid, nonce.as_deref()),
+        };
+        if !cs.out.send(Bytes::from(format!("INFO {}\r\n", json))) {
             server.unregister_client(cid);
             return;
         }
@@ -101,6 +126,14 @@ async fn run_session<S>(
     let mut account = crate::opts::GLOBAL_ACCOUNT.to_string();
     // JWT user permissions (None = unrestricted); enforced on SUB/PUB.
     let mut jwt_perms: Option<crate::jwt::JwtPermissions> = None;
+    // B29: hint the websocket close-frame status/body for the teardown
+    // (Go's wsEnqueueCloseMessage ClosedState mapping; default stays
+    // 1000 "Client Closed").
+    let ws_close = |status: u16, body: &str| {
+        if let Some(h) = &ws_hint {
+            h.set(status, body);
+        }
+    };
 
     loop {
         let n = match reader.read(&mut buf).await {
@@ -110,6 +143,14 @@ async fn run_session<S>(
         let views = match parser.parse_views(&buf[..n], server.opts.max_payload) {
             Ok(c) => c,
             Err(e) => {
+                // Go: max payload closes with 1009, other parser errors
+                // with 1002 "Parse Error".
+                match e {
+                    crate::proto::ProtoError::MaxPayload => {
+                        ws_close(1009, "Maximum Message Payload Exceeded")
+                    }
+                    _ => ws_close(1002, "Parse Error"),
+                }
                 send_err(&out, &e.err_msg());
                 break;
             }
@@ -125,6 +166,7 @@ async fn run_session<S>(
                     payload,
                 } => {
                     if !authed {
+                        ws_close(1008, "Authentication Failure");
                         send_err(&out, "Authorization Violation");
                         closed = true;
                         break;
@@ -133,6 +175,9 @@ async fn run_session<S>(
                         &server, &cs, &account, &jwt_perms, subject, reply, None, payload, &out,
                         verbose,
                     ) {
+                        // Go: pub permission violations close the conn
+                        // as an authentication failure (1008).
+                        ws_close(1008, "Authentication Failure");
                         closed = true;
                         break;
                     }
@@ -145,6 +190,7 @@ async fn run_session<S>(
                     payload,
                 } => {
                     if !authed {
+                        ws_close(1008, "Authentication Failure");
                         send_err(&out, "Authorization Violation");
                         closed = true;
                         break;
@@ -161,6 +207,9 @@ async fn run_session<S>(
                         &out,
                         verbose,
                     ) {
+                        // Go: pub permission violations close the conn
+                        // as an authentication failure (1008).
+                        ws_close(1008, "Authentication Failure");
                         closed = true;
                         break;
                     }
@@ -170,6 +219,7 @@ async fn run_session<S>(
             };
             // When auth is configured, CONNECT must be the first command.
             if !authed && !matches!(cmd, Command::Connect(_)) {
+                ws_close(1008, "Authentication Failure");
                 send_err(&out, "Authorization Violation");
                 closed = true;
                 break;
@@ -206,6 +256,7 @@ async fn run_session<S>(
                                     jwt_perms = Some(perms);
                                 }
                                 Err(e) => {
+                                    ws_close(1008, "Authentication Failure");
                                     send_err(&out, &e);
                                     closed = true;
                                     break;
@@ -284,6 +335,7 @@ async fn run_session<S>(
                             ct_eq(provided, expected)
                         };
                         if !authorized {
+                            ws_close(1008, "Authentication Failure");
                             send_err(&out, "Authorization Violation");
                             closed = true;
                             break;
@@ -304,6 +356,7 @@ async fn run_session<S>(
                     if let Some(p) = &jwt_perms {
                         if !p.can_subscribe(&subject) {
                             // Go closes the connection on a violation.
+                            ws_close(1008, "Authentication Failure");
                             send_err(
                                 &out,
                                 &format!("Permissions Violation for Subscription to {:?}", subject),
@@ -372,6 +425,9 @@ async fn run_session<S>(
                         &out,
                         verbose,
                     ) {
+                        // Go: pub permission violations close the conn
+                        // as an authentication failure (1008).
+                        ws_close(1008, "Authentication Failure");
                         closed = true;
                         break;
                     }
@@ -397,6 +453,9 @@ async fn run_session<S>(
                         &out,
                         verbose,
                     ) {
+                        // Go: pub permission violations close the conn
+                        // as an authentication failure (1008).
+                        ws_close(1008, "Authentication Failure");
                         closed = true;
                         break;
                     }

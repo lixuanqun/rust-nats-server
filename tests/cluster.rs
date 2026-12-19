@@ -1999,12 +1999,14 @@ async fn route_tls_pinned_certs_accept_and_reject() {
 // B25: client-side cluster discovery (connect_urls)
 // ---------------------------------------------------------------------------
 
-/// The client INFO carries the cluster-wide connect_urls set (own
-/// advertise URL first, then learned remotes — Go's info.ClientConnectURLs
-/// order); a route registration that contributes new URLs pushes an async
-/// INFO to proto>=1 clients (Go: addConnectURLsAndSendINFOToClients →
-/// sendAsyncInfoToClients), and fresh connections see the merged set in
-/// their initial INFO.
+/// Go's connect_urls lifecycle (verified against the real server): a
+/// STANDALONE server advertises no connect_urls; once a route event
+/// changes the learned set, the client INFO carries the cluster-wide set
+/// (own advertise URL first, then learned remotes — Go's
+/// info.ClientConnectURLs order); the route registration that
+/// contributes new URLs pushes an async INFO to proto>=1 clients (Go:
+/// addConnectURLsAndSendINFOToClients → sendAsyncInfoToClients), and
+/// fresh connections see the merged set in their initial INFO.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connect_urls_propagate_and_push_async_info() {
     // A with a distinctive advertise label (the label is advertised
@@ -2014,7 +2016,10 @@ async fn connect_urls_propagate_and_push_async_info() {
     })
     .await;
 
-    // Client connects BEFORE B exists: initial INFO carries only A's URL.
+    // Client connects BEFORE B exists. Go's lifecycle (empirically
+    // verified against the real server): s.info.ClientConnectURLs is
+    // only rebuilt once a route event changes the LEARNED set — a
+    // standalone server advertises NO connect_urls at all.
     let st = TcpStream::connect(("127.0.0.1", a.client_port))
         .await
         .unwrap();
@@ -2025,13 +2030,11 @@ async fn connect_urls_propagate_and_push_async_info() {
     assert!(line.starts_with("INFO "), "{}", line);
     let v: serde_json::Value =
         serde_json::from_str(line.strip_prefix("INFO ").unwrap().trim()).unwrap();
-    let urls: Vec<String> = v["connect_urls"]
-        .as_array()
-        .expect("own URL must be advertised")
-        .iter()
-        .map(|u| u.as_str().unwrap().to_string())
-        .collect();
-    assert_eq!(urls, vec!["10.9.8.7:4222".to_string()], "own URL only");
+    assert!(
+        v.get("connect_urls").is_none(),
+        "standalone must not advertise connect_urls: {}",
+        line
+    );
     // proto:1 → eligible for async INFO pushes.
     wr.write_all(b"CONNECT {\"verbose\":false,\"proto\":1}\r\nPING\r\n")
         .await
