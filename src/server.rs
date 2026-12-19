@@ -106,6 +106,18 @@ pub struct ClientState {
     /// listener, its TLS state, and connect_urls replaced by the ws URL
     /// set (Go: generateClientInfoJSON's isWebsocket branch).
     pub is_ws: std::sync::atomic::AtomicBool,
+    /// B32: CONNECT metadata for /connz (Go: c.opts.Name/Lang/Version —
+    /// omitempty on the wire, so empty strings render as absent).
+    pub meta: RwLock<ConnMeta>,
+    /// B32: wall-clock start (Go: c.start renders as connz "start").
+    pub start_wall: SystemTime,
+    /// B32: last read activity, ms since epoch (Go: c.last → "idle" and
+    /// "last_activity").
+    pub last_activity_ms: AtomicU64,
+    /// B32: the authenticated identity for /connz?auth=1 (Go:
+    /// getRawAuthUser — nkey > username > JWT pubkey > "[REDACTED]"
+    /// token).
+    pub auth_user: RwLock<String>,
     pub out: Arc<ClientOut>,
     pub in_msgs: AtomicU64,
     pub out_msgs: AtomicU64,
@@ -113,6 +125,15 @@ pub struct ClientState {
     pub out_bytes: AtomicU64,
     pub num_subs: AtomicU64,
     pub slow_consumers: AtomicU64,
+}
+
+/// B32: the CONNECT-declared client identity echoed by /connz (Go's
+/// ConnInfo name/lang/version fields).
+#[derive(Default, Debug)]
+pub struct ConnMeta {
+    pub name: String,
+    pub lang: String,
+    pub version: String,
 }
 
 /// Per-account traffic counters — the data source of `/accstatz` (Go's
@@ -885,6 +906,10 @@ impl Server {
             proto: std::sync::atomic::AtomicU8::new(0),
             acc_counters: RwLock::new(self.acc_counters(GLOBAL_ACCOUNT)),
             is_ws: std::sync::atomic::AtomicBool::new(false),
+            meta: RwLock::new(ConnMeta::default()),
+            start_wall: SystemTime::now(),
+            last_activity_ms: AtomicU64::new(crate::route::now_ms()),
+            auth_user: RwLock::new(String::new()),
             out,
             in_msgs: AtomicU64::new(0),
             out_msgs: AtomicU64::new(0),
@@ -2833,7 +2858,29 @@ impl Server {
     }
 
     pub fn varz_json(&self) -> String {
-        serde_json::json!({
+        // B32: Go's varz always carries config-echo blocks for its
+        // optional listeners (struct fields — Go's omitempty does not
+        // skip structs, so a disabled websocket/mqtt renders as {}).
+        let mut ws = serde_json::Map::new();
+        if self.opts.websocket_port != 0 {
+            ws.insert("host".into(), serde_json::json!(self.opts.host));
+            ws.insert("port".into(), serde_json::json!(self.opts.websocket_port));
+            if self.opts.websocket_no_tls {
+                ws.insert("no_tls".into(), serde_json::json!(true));
+            }
+            if self.opts.websocket_compression {
+                ws.insert("compression".into(), serde_json::json!(true));
+            }
+            if let Some(a) = &self.opts.websocket_advertise {
+                ws.insert("advertise".into(), serde_json::json!(a));
+            }
+        }
+        let mut mqtt = serde_json::Map::new();
+        if let Some(p) = self.opts.mqtt_listen {
+            mqtt.insert("host".into(), serde_json::json!(self.opts.host));
+            mqtt.insert("port".into(), serde_json::json!(p));
+        }
+        let mut v = serde_json::json!({
             "server_id": self.server_id,
             "server_name": self.opts.server_name,
             "version": env!("CARGO_PKG_VERSION"),
@@ -2845,12 +2892,14 @@ impl Server {
             "jetstream": self.js.is_some(),
             "max_payload": self.opts.max_payload,
             "start": self.started_at,
+            "now": rfc3339_utc(SystemTime::now()),
             "uptime": fmt_uptime(self.start.elapsed()),
             "connections": self.num_clients(),
             "total_connections": self.total_connections.load(Ordering::Relaxed),
             "routes": self.num_routes(),
-            "leafs": self.num_leaves(),
-            "gateways": self.num_gateways(),
+            // Go's varz names: leafnodes / remotes (+ the gateway NAME).
+            "leafnodes": self.num_leaves(),
+            "remotes": self.num_gateways(),
             "mqtt_clients": self.num_mqtt_clients(),
             "subscriptions": self.num_subs(),
             "slow_consumers": self.slow_consumers.load(Ordering::Relaxed),
@@ -2858,33 +2907,160 @@ impl Server {
             "out_msgs": self.out_msgs.load(Ordering::Relaxed),
             "in_bytes": self.in_bytes.load(Ordering::Relaxed),
             "out_bytes": self.out_bytes.load(Ordering::Relaxed),
-        })
-        .to_string()
+            "websocket": serde_json::Value::Object(ws),
+            "mqtt": serde_json::Value::Object(mqtt),
+        });
+        if let Some(name) = &self.opts.gateway_name {
+            v["gateway"] = serde_json::json!(name);
+        }
+        v.to_string()
     }
 
-    pub fn connz_json(&self) -> String {
+    /// `/connz` — Go's Connz shape (B32): server_id/now/num_connections/
+    /// total/offset/limit envelope + cid-sorted ConnInfo entries with
+    /// kind/type/ip/port/start/last_activity/uptime/idle/pending_bytes/
+    /// counters/subscriptions and the CONNECT-declared name/lang/version
+    /// (all three omitempty like Go). Query options: `subs=1` (subject
+    /// list), `subs=detail` (newClientSubDetail fields: subject/qgroup/
+    /// sid/msgs/max/cid — no account), `auth=1` (authorized_user +
+    /// name_tag, plus account only when NOT `$G` — Go's rule), `acc`
+    /// filter, `offset`/`limit` pagination (default 1024, Go's
+    /// DefaultConnListSize). Documented divergences: no rtt (we don't
+    /// run server-PING RTT probes), leafnode conns are not listed (Go's
+    /// connz merges s.leafs in; ours live in /leafz), MQTT sessions are
+    /// not listed, no jwt/issuer_key/tags auth fields (name_tag uses the
+    /// account-name fallback), no sort/cid/state/user/mqtt_client
+    /// filters.
+    pub fn connz_json(
+        &self,
+        subs: u8, // 0 = off, 1 = list, 2 = detail (Go: subs=detail)
+        auth: bool,
+        acc: Option<&str>,
+        offset: i64,
+        limit: i64,
+    ) -> String {
+        let offset = offset.max(0) as usize;
+        let limit = if limit <= 0 {
+            1024usize
+        } else {
+            limit as usize
+        };
+        let now = SystemTime::now();
+        let now_ms = crate::route::now_ms();
         let clients = self.clients.read().unwrap();
-        let conns: Vec<serde_json::Value> = clients
+        let sublists = self.subs.read().unwrap();
+        let mut conns: Vec<serde_json::Value> = clients
             .values()
+            .filter(|c| match acc {
+                Some(a) => *c.account.read().unwrap() == a,
+                None => true,
+            })
             .map(|c| {
-                serde_json::json!({
+                let account = c.account.read().unwrap().clone();
+                let meta = c.meta.read().unwrap();
+                let last_ms = c.last_activity_ms.load(Ordering::Relaxed);
+                let last = SystemTime::UNIX_EPOCH + Duration::from_millis(last_ms);
+                let idle = Duration::from_millis(now_ms.saturating_sub(last_ms));
+                let pending = c.out.buf.try_lock().map(|b| b.len() as u64).unwrap_or(0);
+                let mut j = serde_json::json!({
                     "cid": c.cid,
-                    "account": c.account.read().unwrap().as_str(),
-                    "address": c.addr.to_string(),
+                    "kind": "Client",
+                    "type": if c.is_ws.load(Ordering::Relaxed) {
+                        "websocket"
+                    } else {
+                        "nats"
+                    },
+                    "ip": c.addr.ip().to_string(),
+                    "port": c.addr.port(),
+                    "start": rfc3339_utc(c.start_wall),
+                    "last_activity": rfc3339_utc(last),
                     "uptime": fmt_uptime(c.start.elapsed()),
+                    "idle": fmt_uptime(idle),
+                    "pending_bytes": pending,
                     "in_msgs": c.in_msgs.load(Ordering::Relaxed),
                     "out_msgs": c.out_msgs.load(Ordering::Relaxed),
                     "in_bytes": c.in_bytes.load(Ordering::Relaxed),
                     "out_bytes": c.out_bytes.load(Ordering::Relaxed),
                     "subscriptions": c.num_subs.load(Ordering::Relaxed),
-                    "slow_consumers": c.slow_consumers.load(Ordering::Relaxed),
-                })
+                });
+                if !meta.name.is_empty() {
+                    j["name"] = serde_json::json!(meta.name);
+                }
+                if !meta.lang.is_empty() {
+                    j["lang"] = serde_json::json!(meta.lang);
+                }
+                if !meta.version.is_empty() {
+                    j["version"] = serde_json::json!(meta.version);
+                }
+                if auth {
+                    let u = c.auth_user.read().unwrap().clone();
+                    if !u.is_empty() {
+                        j["authorized_user"] = serde_json::json!(u);
+                    }
+                    // Go: the account field only appears under ?auth=1
+                    // and only when it is NOT the global account.
+                    if account != GLOBAL_ACCOUNT {
+                        j["account"] = serde_json::json!(account);
+                    }
+                    // Go: name_tag = acc.getNameTag() (JWT tag with the
+                    // account-name fallback; we have no tags → the name).
+                    j["name_tag"] = serde_json::json!(account);
+                }
+                if subs > 0 && c.num_subs.load(Ordering::Relaxed) > 0 {
+                    if let Some(sl) = sublists.get(&account) {
+                        let mut all = Vec::new();
+                        sl.collect_subs(&mut all);
+                        let mut mine: Vec<&Arc<crate::sublist::Subscription>> =
+                            all.iter().filter(|s| s.client_id == c.cid).collect();
+                        mine.sort_by(|a, b| {
+                            a.sid.cmp(&b.sid).then_with(|| a.subject.cmp(&b.subject))
+                        });
+                        if !mine.is_empty() {
+                            if subs == 2 {
+                                j["subscriptions_list_detail"] = serde_json::json!(mine
+                                    .iter()
+                                    .map(|s| {
+                                        let mut d = serde_json::json!({
+                                            "subject": s.subject,
+                                            "sid": s.sid,
+                                            "msgs": s.delivered.load(Ordering::Relaxed),
+                                            "cid": s.client_id,
+                                        });
+                                        if let Some(q) =
+                                            s.queue.as_deref().filter(|q| !q.is_empty())
+                                        {
+                                            d["qgroup"] = serde_json::json!(q);
+                                        }
+                                        if let Some(m) = s.max_msgs.filter(|m| *m > 0) {
+                                            d["max"] = serde_json::json!(m);
+                                        }
+                                        d
+                                    })
+                                    .collect::<Vec<_>>());
+                            } else {
+                                j["subscriptions_list"] = serde_json::json!(mine
+                                    .iter()
+                                    .map(|s| s.subject.clone())
+                                    .collect::<Vec<_>>());
+                            }
+                        }
+                    }
+                }
+                j
             })
             .collect();
+        conns.sort_by_key(|c| c["cid"].as_u64().unwrap_or(0));
+        let total = conns.len();
+        let minoff = std::cmp::min(offset, total);
+        let maxoff = minoff + std::cmp::min(limit, total - minoff);
         serde_json::json!({
-            "num_connections": conns.len(),
-            "total": self.total_connections.load(Ordering::Relaxed),
-            "connections": conns,
+            "server_id": self.server_id,
+            "now": rfc3339_utc(now),
+            "num_connections": maxoff - minoff,
+            "total": total,
+            "offset": offset,
+            "limit": limit,
+            "connections": conns[minoff..maxoff].to_vec(),
         })
         .to_string()
     }

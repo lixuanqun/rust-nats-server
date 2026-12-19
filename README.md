@@ -472,8 +472,18 @@ JSON shapes as the Go server):
 
 ```bash
 cargo run -- --port 4222 -m 8222
-curl localhost:8222/varz      # uptime, connections, subscriptions, in/out msgs+bytes
-curl localhost:8222/connz     # per-connection stats
+curl localhost:8222/varz      # uptime, connections, subscriptions, in/out
+                              #   msgs+bytes, leafnodes/remotes counts,
+                              #   websocket/mqtt config-echo blocks, now
+curl localhost:8222/connz     # per-connection Go ConnInfo shape (kind,
+                              #   type nats|websocket, ip/port, start,
+                              #   last_activity, uptime/idle, pending_bytes,
+                              #   counters, name/lang/version from CONNECT);
+                              #   ?subs=1 subject list, ?subs=detail the
+                              #   SubDetail list, ?auth=1 authorized_user +
+                              #   name_tag + account (non-$G only, Go's
+                              #   rule), ?acc= filter, ?offset=/?limit=
+                              #   paginate (default 1024)
 curl localhost:8222/subsz     # sublist stats; ?subs=1 lists every sub
                               #   (account/subject/qgroup/sid/msgs/max/cid),
                               #   ?test=SUBJECT filters to matching subs,
@@ -532,6 +542,29 @@ same deliberate divergence as pinned routes), which also shifts Go's
 zeros because we compute matches fresh (thread-local buffer reuse)
 instead of caching result sets — `num_subscriptions`/`num_inserts`/
 `num_removes`/`num_matches` are real counters.
+
+`/connz` mirrors Go's `Connz`/`ConnInfo` (golden-compared against the
+live Go server, with and without auth, across the default/subs/
+subs=detail/auth/pagination forms): the envelope
+(`server_id`/`now`/`num_connections`/`total`/`offset`/`limit`), the
+per-conn field set (`kind`/`type` — `websocket` marks ws conns —
+`ip`/`port` split, `start`/`last_activity` RFC3339, `uptime`/`idle`,
+`pending_bytes`, counters, CONNECT-declared `name`/`lang`/`version`),
+`subscriptions_list` / `subscriptions_list_detail`, and Go's auth=1
+rules (`authorized_user` per getRawAuthUser's nkey > user > token
+precedence with the token redacted, `account` only when NOT `$G`,
+`name_tag` with the account-name fallback). `/varz` gained Go's count
+names (`leafnodes`, `remotes`, `gateway` name), `now`, and the always-
+present `websocket`/`mqtt` config-echo blocks (empty objects when the
+listeners are off, exactly like Go's struct-valued omitempty fields).
+Documented divergences: connz has no `rtt` (we don't run server-PING
+RTT probes), doesn't list leafnode conns (Go merges `s.leafs` in; ours
+live in `/leafz`) or MQTT sessions, and lacks the jwt/issuer_key/tags
+auth fields plus the sort/cid/state/user/mqtt_client filters; varz
+omits Go's runtime stats (cpu/mem/goroutines/go version, http_req_stats,
+slow/stale-consumer stats, config_digest, feature_flags) and its
+varz `subscriptions` count excludes Go's `$SYS` internals (no system
+account).
 
 ## Clustering
 

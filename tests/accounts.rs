@@ -335,9 +335,11 @@ async fn connz_reports_accounts() {
     let _b = Raw::connect_auth(cport, "b1", "pb").await;
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    // GET /connz and check the per-connection account field.
+    // GET /connz?auth=1 and check the per-connection account field.
+    // (Go's rule, mirrored in B32: `account` only renders under auth=1
+    // and only when it is NOT the global account.)
     let mut ms = TcpStream::connect(("127.0.0.1", mport)).await.unwrap();
-    ms.write_all(b"GET /connz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    ms.write_all(b"GET /connz?auth=1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
         .await
         .unwrap();
     let mut out = Vec::new();
@@ -353,4 +355,13 @@ async fn connz_reports_accounts() {
         .collect();
     assert!(accounts.contains(&"ACCT_A".to_string()), "{:?}", accounts);
     assert!(accounts.contains(&"ACCT_B".to_string()), "{:?}", accounts);
+    // auth=1 also surfaces the authenticated user (Go: getRawAuthUser).
+    let users: Vec<String> = v["connections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["authorized_user"].as_str().map(String::from))
+        .collect();
+    assert!(users.contains(&"a1".to_string()), "{:?}", users);
+    assert!(users.contains(&"b1".to_string()), "{:?}", users);
 }

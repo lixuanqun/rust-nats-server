@@ -76,7 +76,7 @@ def wait_rust_gateways(monitor_port: int, timeout: float = 25.0) -> bool:
         try:
             url = f"http://127.0.0.1:{monitor_port}/varz"
             with urllib.request.urlopen(url, timeout=2) as r:
-                if json.load(r).get("gateways", 0) >= 2:  # out + implicit in
+                if json.load(r).get("remotes", 0) >= 2:  # out + implicit in
                     return True
         except Exception:
             pass
@@ -388,7 +388,7 @@ def wait_rust_gateways_at_least(mon_port: int, n: int, timeout: float = 25.0) ->
         try:
             url = f"http://127.0.0.1:{mon_port}/varz"
             with urllib.request.urlopen(url, timeout=2) as r:
-                if json.load(r).get("gateways", 0) >= n:
+                if json.load(r).get("remotes", 0) >= n:
                     return True
         except Exception:
             pass

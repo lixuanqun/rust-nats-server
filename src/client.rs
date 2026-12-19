@@ -140,6 +140,10 @@ async fn run_session<S>(
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
+        // B32: connz "idle"/"last_activity" (Go updates c.last on every
+        // read; one relaxed store per chunk, not per message).
+        cs.last_activity_ms
+            .store(crate::route::now_ms(), Ordering::Relaxed);
         let views = match parser.parse_views(&buf[..n], server.opts.max_payload) {
             Ok(c) => c,
             Err(e) => {
@@ -260,6 +264,39 @@ async fn run_session<S>(
                         let proto = v.get("proto").and_then(|p| p.as_u64()).unwrap_or(0);
                         cs.proto
                             .store(proto.min(255) as u8, std::sync::atomic::Ordering::Relaxed);
+                        // B32: CONNECT-declared identity for /connz (Go:
+                        // c.opts.Name/Lang/Version).
+                        {
+                            let s = |k: &str| {
+                                v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string()
+                            };
+                            let mut m = cs.meta.write().unwrap();
+                            m.name = s("name");
+                            m.lang = s("lang");
+                            m.version = s("version");
+                        }
+                        // B32: Go's getRawAuthUser precedence: nkey >
+                        // username > JWT pubkey > "[REDACTED]" token.
+                        // (JWT-pubkey derivation is not mirrored — a
+                        // JWT-only conn shows no authorized_user here.)
+                        {
+                            let nonempty = |k: &str| {
+                                v.get(k)
+                                    .and_then(|x| x.as_str())
+                                    .filter(|x| !x.is_empty())
+                                    .map(str::to_string)
+                            };
+                            let raw = nonempty("nkey")
+                                .or_else(|| nonempty("user"))
+                                .or_else(|| nonempty("jwt").map(|_| String::new()))
+                                .or_else(|| {
+                                    nonempty("auth_token")
+                                        .or_else(|| nonempty("token"))
+                                        .map(|_| "[REDACTED]".to_string())
+                                })
+                                .unwrap_or_default();
+                            *cs.auth_user.write().unwrap() = raw;
+                        }
                     }
                     if auth_required {
                         // A CONNECT carrying a user JWT takes precedence

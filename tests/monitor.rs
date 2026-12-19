@@ -149,15 +149,30 @@ async fn varz_reflects_traffic() {
     assert_eq!(v["server_name"], "rust-nats-server");
     assert!(v["uptime"].as_str().unwrap().ends_with('s'));
 
-    // /connz: one connection with its counters.
+    // /connz: one connection, Go's ConnInfo shape (B32).
     let (_, body) = http_get(mport, "/connz").await;
     let c: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert_eq!(c["num_connections"], 1);
+    assert_eq!(c["total"], 1);
+    assert!(c.get("server_id").is_some() && c.get("now").is_some());
+    assert_eq!(c["offset"], 0);
+    assert_eq!(c["limit"], 1024); // Go's DefaultConnListSize
     let conn = &c["connections"][0];
     assert_eq!(conn["in_msgs"], 1);
     assert_eq!(conn["out_msgs"], 1);
     assert_eq!(conn["subscriptions"], 1);
-    assert!(conn["address"].as_str().unwrap().starts_with("127.0.0.1:"));
+    assert_eq!(conn["kind"].as_str(), Some("Client"));
+    assert_eq!(conn["type"].as_str(), Some("nats"));
+    assert_eq!(conn["ip"].as_str(), Some("127.0.0.1"));
+    assert!(conn["port"].as_u64().unwrap() > 0);
+    assert!(conn["pending_bytes"].as_u64().is_some());
+    assert!(conn["start"].as_str().is_some());
+    assert!(conn["last_activity"].as_str().is_some());
+    assert!(conn["idle"].as_str().unwrap().ends_with('s'));
+    // No auth parameter → no account/authorized_user (Go's rule).
+    assert!(conn.get("account").is_none(), "{}", conn);
+    // subs not requested → no list.
+    assert!(conn.get("subscriptions_list").is_none());
 
     // /subsz
     let (_, body) = http_get(mport, "/subsz").await;
@@ -922,4 +937,121 @@ async fn subsz_details_parity() {
         "{}",
         body
     );
+}
+
+// ---------------------------------------------------------------------------
+// B32: /connz detail parity (Go's ConnInfo/Connz) + /varz ws block
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connz_details_parity() {
+    let (cport, mport) = spawn_all().await;
+
+    // Client with CONNECT metadata + two subs (one queue) + traffic.
+    let (mut r1, mut w1) = raw_connect_meta(cport).await;
+    send(&mut w1, "SUB cz.a 1\r\nSUB cz.* q1 2\r\n").await;
+    flush_barrier(&mut r1, &mut w1).await;
+    send(&mut w1, "PUB cz.a 2\r\nhi\r\n").await;
+    flush_barrier(&mut r1, &mut w1).await;
+
+    // ?subs=1 → subject list (Go: newSubsList).
+    let (_, body) = http_get(mport, "/connz?subs=1").await;
+    let c: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let conn = &c["connections"][0];
+    assert_eq!(conn["name"].as_str(), Some("probe"));
+    assert_eq!(conn["lang"].as_str(), Some("rust-test"));
+    assert_eq!(conn["version"].as_str(), Some("0.1"));
+    let mut subs: Vec<String> = conn["subscriptions_list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s.as_str().unwrap().to_string())
+        .collect();
+    subs.sort();
+    assert_eq!(subs, vec!["cz.*".to_string(), "cz.a".to_string()]);
+
+    // ?subs=detail → newClientSubDetail fields (NO account field).
+    let (_, body) = http_get(mport, "/connz?subs=detail").await;
+    let c: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let conn = &c["connections"][0];
+    let det = conn["subscriptions_list_detail"].as_array().unwrap();
+    assert_eq!(det.len(), 2);
+    let q = det.iter().find(|d| d["sid"].as_str() == Some("2")).unwrap();
+    assert_eq!(q["qgroup"].as_str(), Some("q1"));
+    assert_eq!(q["msgs"].as_u64(), Some(1));
+    assert_eq!(q["cid"].as_u64(), conn["cid"].as_u64());
+    assert!(q.get("account").is_none(), "{}", q);
+
+    // Pagination echoes + slices; total is the CURRENT match count.
+    let (_, body) = http_get(mport, "/connz?offset=0&limit=1").await;
+    let c: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(c["total"], 1);
+    assert_eq!(c["limit"], 1);
+    assert_eq!(c["offset"], 0);
+    let (_, body) = http_get(mport, "/connz?offset=99").await;
+    let c: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(c["total"], 1);
+    assert_eq!(c["num_connections"], 0);
+    assert_eq!(c["offset"], 99);
+
+    // acc filter: $G matches, unknown does not.
+    let (_, body) = http_get(mport, "/connz?acc=$G").await;
+    let c: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(c["total"], 1);
+    let (_, body) = http_get(mport, "/connz?acc=NOPE").await;
+    let c: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(c["total"], 0);
+
+    // ?auth=1 → name_tag (Go's getNameTag account-name fallback); no
+    // authorized_user/account here (no auth configured, account is $G).
+    let (_, body) = http_get(mport, "/connz?auth=1").await;
+    let c: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let conn = &c["connections"][0];
+    assert_eq!(conn["name_tag"].as_str(), Some("$G"));
+    assert!(conn.get("authorized_user").is_none(), "{}", conn);
+    assert!(conn.get("account").is_none(), "{}", conn);
+
+    // Decode errors use Go's bodies.
+    let (head, body) = http_get(mport, "/connz?subs=maybe").await;
+    assert!(head.starts_with("HTTP/1.1 400"), "{}", head);
+    assert!(
+        body.starts_with("Error decoding boolean for 'subs':"),
+        "{}",
+        body
+    );
+    let (head, _) = http_get(mport, "/connz?limit=x").await;
+    assert!(head.starts_with("HTTP/1.1 400"), "{}", head);
+
+    // /varz always carries the (here empty) websocket + mqtt blocks and
+    // Go's count names (leafnodes/remotes) plus now.
+    let (_, body) = http_get(mport, "/varz").await;
+    let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(v["websocket"].as_object().unwrap().is_empty());
+    assert!(v["mqtt"].as_object().unwrap().is_empty());
+    assert_eq!(v["leafnodes"], 0);
+    assert!(v.get("remotes").is_some());
+    assert!(v["now"].as_str().is_some());
+}
+
+/// raw_connect with a CONNECT carrying name/lang/version metadata.
+async fn raw_connect_meta(
+    port: u16,
+) -> (
+    BufReader<tokio::net::tcp::OwnedReadHalf>,
+    tokio::net::tcp::OwnedWriteHalf,
+) {
+    let st = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    st.set_nodelay(true).unwrap();
+    let (r, mut w) = st.into_split();
+    let mut r = BufReader::new(r);
+    let mut line = String::new();
+    r.read_line(&mut line).await.unwrap();
+    assert!(line.starts_with("INFO "), "expected INFO, got {}", line);
+    w.write_all(
+        b"CONNECT {\"verbose\":false,\"name\":\"probe\",\"lang\":\"rust-test\",\"version\":\"0.1\"}\r\n",
+    )
+    .await
+    .unwrap();
+    w.flush().await.unwrap();
+    (r, w)
 }

@@ -96,7 +96,32 @@ async fn handle_http(server: Arc<Server>, mut stream: TcpStream) -> std::io::Res
     } else {
         match path {
             "/varz" => ("200 OK", "application/json", server.varz_json()),
-            "/connz" => ("200 OK", "application/json", server.connz_json()),
+            // Go: /connz?subs=1|detail&auth=1&acc=&offset=&limit= —
+            // decodeBool/decodeInt failures answer 400 with Go's texts.
+            "/connz" => {
+                let parsed = (|| -> Result<(u8, bool, Option<&str>, i64, i64), String> {
+                    let subs_mode = match query_param(raw_path, "subs") {
+                        None | Some("") => 0,
+                        Some(v) if v.eq_ignore_ascii_case("detail") => 2,
+                        Some(_) => u8::from(decode_bool_strict(raw_path, "subs")?),
+                    };
+                    Ok((
+                        subs_mode,
+                        decode_bool_strict(raw_path, "auth")?,
+                        query_param(raw_path, "acc").filter(|a| !a.is_empty()),
+                        decode_int_strict(raw_path, "offset")?,
+                        decode_int_strict(raw_path, "limit")?,
+                    ))
+                })();
+                match parsed {
+                    Ok((subs_mode, auth, acc, offset, limit)) => (
+                        "200 OK",
+                        "application/json",
+                        server.connz_json(subs_mode, auth, acc, offset, limit),
+                    ),
+                    Err(e) => ("400 Bad Request", "text/plain", e),
+                }
+            }
             // Go: /subsz?subs=1&offset=&limit=&acc=&test= — bad params
             // and an invalid test subject answer 400 with Go's exact
             // body text.
