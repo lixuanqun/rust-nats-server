@@ -14,7 +14,7 @@ use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::proto::{Command, Parser};
+use crate::proto::{CmdView, Command, Parser};
 use crate::server::{ClientOut, Server};
 use crate::sublist::{subject_is_valid, Subscription};
 
@@ -107,14 +107,67 @@ async fn run_session<S>(
             Ok(0) | Err(_) => break,
             Ok(n) => n,
         };
-        let cmds = match parser.parse(&buf[..n], server.opts.max_payload) {
+        let views = match parser.parse_views(&buf[..n], server.opts.max_payload) {
             Ok(c) => c,
             Err(e) => {
                 send_err(&out, &e.err_msg());
                 break;
             }
         };
-        for cmd in cmds {
+        for view in views {
+            // B28: complete PUB/HPUB inside one chunk arrive as borrowed
+            // slices (zero copy); everything else materializes as the
+            // classic owned command and runs the identical processing.
+            let cmd = match view {
+                CmdView::Pub {
+                    subject,
+                    reply,
+                    payload,
+                } => {
+                    if !authed {
+                        send_err(&out, "Authorization Violation");
+                        closed = true;
+                        break;
+                    }
+                    if process_pub(
+                        &server, &cs, &account, &jwt_perms, subject, reply, None, payload, &out,
+                        verbose,
+                    ) {
+                        closed = true;
+                        break;
+                    }
+                    continue;
+                }
+                CmdView::Hpub {
+                    subject,
+                    reply,
+                    headers,
+                    payload,
+                } => {
+                    if !authed {
+                        send_err(&out, "Authorization Violation");
+                        closed = true;
+                        break;
+                    }
+                    if process_pub(
+                        &server,
+                        &cs,
+                        &account,
+                        &jwt_perms,
+                        subject,
+                        reply,
+                        Some(headers),
+                        payload,
+                        &out,
+                        verbose,
+                    ) {
+                        closed = true;
+                        break;
+                    }
+                    continue;
+                }
+                CmdView::Owned(cmd) => cmd,
+            };
             // When auth is configured, CONNECT must be the first command.
             if !authed && !matches!(cmd, Command::Connect(_)) {
                 send_err(&out, "Authorization Violation");
@@ -147,6 +200,9 @@ async fn run_session<S>(
                                 Ok((acct_name, perms)) => {
                                     account = acct_name;
                                     *cs.account.write().unwrap() = account.clone();
+                                    // B28: refresh the cached account counters.
+                                    *cs.acc_counters.write().unwrap() =
+                                        server.acc_counters(&account);
                                     jwt_perms = Some(perms);
                                 }
                                 Err(e) => {
@@ -181,6 +237,9 @@ async fn run_session<S>(
                                     // Bind this connection to the user's account.
                                     account = cred.account.clone();
                                     *cs.account.write().unwrap() = account.clone();
+                                    // B28: refresh the cached account counters.
+                                    *cs.acc_counters.write().unwrap() =
+                                        server.acc_counters(&account);
                                     true
                                 }
                                 None => false,
@@ -301,48 +360,21 @@ async fn run_session<S>(
                     reply,
                     payload,
                 } => {
-                    if !subject_is_valid(&subject) {
-                        send_err(&out, "Invalid Subject");
-                        continue;
-                    }
-                    if let Some(r) = &reply {
-                        if !subject_is_valid(r) {
-                            send_err(&out, "Invalid Subject");
-                            continue;
-                        }
-                    }
-                    if let Some(p) = &jwt_perms {
-                        if !p.can_publish(&subject) {
-                            send_err(
-                                &out,
-                                &format!("Permissions Violation for Publish to {:?}", subject),
-                            );
-                            closed = true;
-                            break;
-                        }
-                        if let Some(r) = &reply {
-                            if !p.can_publish(r) {
-                                send_err(
-                                    &out,
-                                    &format!(
-                                        "Permissions Violation for Publish with Reply of {:?}",
-                                        r
-                                    ),
-                                );
-                                closed = true;
-                                break;
-                            }
-                        }
-                    }
-                    server.publish(
-                        Some(&cs),
+                    if process_pub(
+                        &server,
+                        &cs,
                         &account,
+                        &jwt_perms,
                         &subject,
                         reply.as_deref(),
                         None,
                         &payload,
-                    );
-                    send_ok(&out, verbose);
+                        &out,
+                        verbose,
+                    ) {
+                        closed = true;
+                        break;
+                    }
                     // B26: the command's buffers are dead now — hand them
                     // back to the parser's allocation caches.
                     parser.recycle_pub(subject, reply, payload, None);
@@ -353,48 +385,21 @@ async fn run_session<S>(
                     headers,
                     payload,
                 } => {
-                    if !subject_is_valid(&subject) {
-                        send_err(&out, "Invalid Subject");
-                        continue;
-                    }
-                    if let Some(r) = &reply {
-                        if !subject_is_valid(r) {
-                            send_err(&out, "Invalid Subject");
-                            continue;
-                        }
-                    }
-                    if let Some(p) = &jwt_perms {
-                        if !p.can_publish(&subject) {
-                            send_err(
-                                &out,
-                                &format!("Permissions Violation for Publish to {:?}", subject),
-                            );
-                            closed = true;
-                            break;
-                        }
-                        if let Some(r) = &reply {
-                            if !p.can_publish(r) {
-                                send_err(
-                                    &out,
-                                    &format!(
-                                        "Permissions Violation for Publish with Reply of {:?}",
-                                        r
-                                    ),
-                                );
-                                closed = true;
-                                break;
-                            }
-                        }
-                    }
-                    server.publish(
-                        Some(&cs),
+                    if process_pub(
+                        &server,
+                        &cs,
                         &account,
+                        &jwt_perms,
                         &subject,
                         reply.as_deref(),
                         Some(&headers),
                         &payload,
-                    );
-                    send_ok(&out, verbose);
+                        &out,
+                        verbose,
+                    ) {
+                        closed = true;
+                        break;
+                    }
                     parser.recycle_pub(subject, reply, payload, Some(headers));
                 }
                 Command::Ping => {
@@ -416,6 +421,57 @@ async fn run_session<S>(
     out.close();
     let _ = writer.await;
     tracing::debug!(cid, "client disconnected");
+}
+
+/// Shared PUB/HPUB processing for both the borrowed (zero-copy) and the
+/// owned command paths: subject validation, JWT publish permissions,
+/// fan-out and +OK. Returns `true` when the connection must be closed
+/// (permissions violation, like the Go server); validation errors only
+/// send -ERR and the connection survives.
+#[allow(clippy::too_many_arguments)]
+fn process_pub(
+    server: &Server,
+    cs: &crate::server::ClientState,
+    account: &str,
+    jwt_perms: &Option<crate::jwt::JwtPermissions>,
+    subject: &str,
+    reply: Option<&str>,
+    headers: Option<&[u8]>,
+    payload: &[u8],
+    out: &ClientOut,
+    verbose: bool,
+) -> bool {
+    if !subject_is_valid(subject) {
+        send_err(out, "Invalid Subject");
+        return false;
+    }
+    if let Some(r) = reply {
+        if !subject_is_valid(r) {
+            send_err(out, "Invalid Subject");
+            return false;
+        }
+    }
+    if let Some(p) = jwt_perms {
+        if !p.can_publish(subject) {
+            send_err(
+                out,
+                &format!("Permissions Violation for Publish to {:?}", subject),
+            );
+            return true;
+        }
+        if let Some(r) = reply {
+            if !p.can_publish(r) {
+                send_err(
+                    out,
+                    &format!("Permissions Violation for Publish with Reply of {:?}", r),
+                );
+                return true;
+            }
+        }
+    }
+    server.publish(Some(cs), account, subject, reply, headers, payload);
+    send_ok(out, verbose);
+    false
 }
 
 async fn writer_task<W>(mut wr: W, out: Arc<ClientOut>)

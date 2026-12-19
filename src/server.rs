@@ -97,6 +97,10 @@ pub struct ClientState {
     /// client accepts asynchronous INFO updates (Go: ClientProtoInfo —
     /// the gate for connect_urls pushes).
     pub proto: std::sync::atomic::AtomicU8,
+    /// B28: cached per-account counters for THIS conn's account (set at
+    /// CONNECT auth) — the publish/deliver hot paths read this instead of
+    /// the account_stats map (lock + hash + Arc clone per message).
+    pub acc_counters: RwLock<Arc<AccountCounters>>,
     pub out: Arc<ClientOut>,
     pub in_msgs: AtomicU64,
     pub out_msgs: AtomicU64,
@@ -111,7 +115,7 @@ pub struct ClientState {
 /// copy, with routes/leafs/gateways breakdowns; client deliveries have
 /// no breakdown bucket, exactly like Go's dlvClientMsgs which feeds only
 /// the totals). Bytes follow Go's convention: message payload bytes.
-#[derive(Default)]
+#[derive(Default, Debug)]
 pub struct AccountCounters {
     pub in_msgs: AtomicU64,
     pub in_bytes: AtomicU64,
@@ -802,6 +806,7 @@ impl Server {
             start: Instant::now(),
             account: RwLock::new(GLOBAL_ACCOUNT.to_string()),
             proto: std::sync::atomic::AtomicU8::new(0),
+            acc_counters: RwLock::new(self.acc_counters(GLOBAL_ACCOUNT)),
             out,
             in_msgs: AtomicU64::new(0),
             out_msgs: AtomicU64::new(0),
@@ -1114,13 +1119,6 @@ impl Server {
                 c.gw_out_bytes.fetch_add(bytes, Ordering::Relaxed);
             }
         }
-    }
-
-    /// Per-account slow-consumer drop (Go: acc.stats.slowConsumers).
-    pub(crate) fn acc_note_slow(&self, account: &str) {
-        self.acc_counters(account)
-            .slow_consumers
-            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Go's hasThisRouteConfigured: the flooded INFO describes a remote
@@ -1665,7 +1663,18 @@ impl Server {
                 .in_bytes
                 .fetch_add(payload.len() as u64, Ordering::Relaxed);
         }
-        self.acc_note_in(account, payload.len() as u64, AccClass::Client);
+        // B28: client publishes count through the sender's CACHED account
+        // counters (no map lock/hash per message); internal publishers
+        // (MQTT/JS, sender None) keep the map path.
+        match sender {
+            Some(cs) => {
+                let g = cs.acc_counters.read().unwrap();
+                g.in_msgs.fetch_add(1, Ordering::Relaxed);
+                g.in_bytes
+                    .fetch_add(payload.len() as u64, Ordering::Relaxed);
+            }
+            None => self.acc_note_in(account, payload.len() as u64, AccClass::Client),
+        }
 
         // JetStream interception: API requests and acks are internal.
         // v0: JetStream lives in the global account only.
@@ -3026,7 +3035,7 @@ fn rfc3339_utc(t: SystemTime) -> String {
 #[allow(clippy::too_many_arguments)]
 fn deliver(
     server: &Server,
-    account: &str,
+    _account: &str,
     sub: &Subscription,
     subject: &str,
     reply: Option<&str>,
@@ -3058,7 +3067,13 @@ fn deliver(
         if out.len() > CLIENT_MAX_PENDING {
             drop(out);
             cs.slow_consumers.fetch_add(1, Ordering::Relaxed);
-            server.acc_note_slow(account);
+            // B28: cached account counters (the subscriber's account IS
+            // the delivery account — sublists are account-scoped).
+            cs.acc_counters
+                .read()
+                .unwrap()
+                .slow_consumers
+                .fetch_add(1, Ordering::Relaxed);
             tracing::warn!(cid = sub.client_id, "slow consumer, dropping message");
             return 0;
         }
@@ -3107,9 +3122,14 @@ fn deliver(
     if sub.max_msgs.is_some() {
         sub.delivered.fetch_add(1, Ordering::Relaxed);
     }
-    // /accstatz: client deliveries feed the account totals
-    // (Go: dlvMsgs++ with no breakdown bucket for CLIENT).
-    server.acc_note_out(account, payload.len() as u64, AccClass::Client);
+    // /accstatz: client deliveries feed the account totals (Go: dlvMsgs++
+    // with no breakdown bucket for CLIENT) — via the cached counters (B28).
+    {
+        let g = cs.acc_counters.read().unwrap();
+        g.out_msgs.fetch_add(1, Ordering::Relaxed);
+        g.out_bytes
+            .fetch_add(payload.len() as u64, Ordering::Relaxed);
+    }
     n
 }
 

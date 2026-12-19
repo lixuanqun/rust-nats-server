@@ -40,18 +40,19 @@ diagnostic):
 
 | Metric | rust-nats-server | Go nats-server v2.16-dev |
 |---|---|---|
-| Throughput, 128B pub→sub | 1.36M msgs/s | **2.20M msgs/s** |
-| Throughput, 1KB pub→sub | 654k msgs/s (639 MB/s) | 716k msgs/s (700 MB/s) |
-| Ingest diagnostic, 128B pub-only | 2.35M msgs/s | **4.2M msgs/s** |
-| Request/reply avg | **82 µs** | 88 µs |
-| Request/reply p50 | **78 µs** | 82 µs |
-| Request/reply p99 | **129 µs** | 158 µs |
-| Request/reply max | **1.0 ms** | 1.4 ms |
+| Throughput, 128B pub→sub | 1.40M msgs/s | **2.15M msgs/s** |
+| Throughput, 1KB pub→sub | 658k msgs/s (642 MB/s) | **669k msgs/s (653 MB/s)** |
+| Ingest diagnostic, 128B pub-only | 2.31M msgs/s | **4.08M msgs/s** |
+| Request/reply avg | **81 µs** | 88 µs |
+| Request/reply p50 | **76 µs** | 83 µs |
+| Request/reply p99 | 145 µs | **144 µs** |
+| Request/reply max | **1.1 ms** | 1.2 ms |
 
-Takeaways: near-parity at 1KB payloads, ~7–18% lower round-trip latency
-and a better worst case. Go's mature write path still leads ~1.6x
-on small-message fanout; the pub-only diagnostic shows the gap is mostly
-INGEST-side (parse-to-match before any delivery). Optimization history
+Takeaways: near-parity at 1KB payloads, ~8% lower avg/p50 round-trip
+latency with p99 at parity in this window. Go's mature write path still
+leads ~1.5x on small-message fanout; the pub-only diagnostic shows the
+gap is mostly INGEST-side (parse-to-match before any delivery).
+Optimization history
 (all measured with this alternating best-of-N protocol): Arc-shared
 subscriptions + frames built directly into their final buffer added
 16–23%; the atomic-gate/direct-counter/match-reuse round lifted ingest
@@ -64,11 +65,17 @@ allocation-free opcode dispatch) for +17% ingest (2.0→2.35M/s, +47%
 over the original 1.6M/s); the write-path round stages every outbound
 frame IN PLACE in a per-connection buffer (no per-delivery frame
 allocation, Bytes conversion, channel slot or writer-side copy; the
-writer wakes once per batch) for +16% on 128B pub→sub (1.17→1.36M/s).
-Closing the remaining gap needs borrowed parse buffers (the last
-per-message payload copy) — the write side is now batch-shaped like
-Go's. Numbers vary with environment — treat these as a baseline, not a
-verdict.
+writer wakes once per batch) for +16% on 128B pub→sub (1.17→1.36M/s);
+the borrowed-parse round completes the ingest path — a complete
+PUB/HPUB inside one read chunk is processed as zero-copy slices
+(subject/reply/payload borrowed straight from the socket buffer) and
+per-connection account counters are cached at CONNECT, removing the
+last per-message payload copy and account-map lookup. Because pooling
+had already removed the allocations, measured throughput stayed within
+noise of the pooled round (128B pub→sub 1.40M/s, ingest 2.31M/s): the
+remaining small-message gap lives in the I/O/task layer, not in
+parse-to-fanout allocation. Numbers vary with environment — treat these
+as a baseline, not a verdict.
 
 ## Status: Phase 1 — Core NATS ✅ (basic)
 

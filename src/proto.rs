@@ -109,8 +109,74 @@ pub struct Parser {
     inner: Inner,
 }
 
+/// B28: a parsed command that may BORROW from the input chunk. A
+/// complete PUB/HPUB inside one contiguous chunk is handed out as slices
+/// (no subject/reply Strings, no payload copy); everything else — and
+/// any fragmented command — materializes as the classic owned
+/// [`Command`]. Processing is identical for both shapes.
+pub enum CmdView<'a> {
+    Pub {
+        subject: &'a str,
+        reply: Option<&'a str>,
+        payload: &'a [u8],
+    },
+    Hpub {
+        subject: &'a str,
+        reply: Option<&'a str>,
+        headers: &'a [u8],
+        payload: &'a [u8],
+    },
+    Owned(Command),
+}
+
+impl CmdView<'_> {
+    /// Materialize a borrowed view into an owned command (wrapper API
+    /// and test compatibility).
+    pub fn into_owned(self) -> Command {
+        match self {
+            CmdView::Pub {
+                subject,
+                reply,
+                payload,
+            } => Command::Pub {
+                subject: subject.to_string(),
+                reply: reply.map(|s| s.to_string()),
+                payload: payload.to_vec(),
+            },
+            CmdView::Hpub {
+                subject,
+                reply,
+                headers,
+                payload,
+            } => Command::Hpub {
+                subject: subject.to_string(),
+                reply: reply.map(|s| s.to_string()),
+                headers: headers.to_vec(),
+                payload: payload.to_vec(),
+            },
+            CmdView::Owned(c) => c,
+        }
+    }
+}
+
 impl Parser {
     pub fn parse(&mut self, data: &[u8], max_payload: usize) -> Result<Vec<Command>, ProtoError> {
+        Ok(self
+            .inner
+            .parse(data, max_payload)?
+            .into_iter()
+            .map(CmdView::into_owned)
+            .collect())
+    }
+
+    /// Zero-copy variant of [`Parser::parse`] for the client hot path:
+    /// complete PUB/HPUB commands within `data` come back as borrowed
+    /// slices with no per-message allocation or payload copy.
+    pub fn parse_views<'a>(
+        &mut self,
+        data: &'a [u8],
+        max_payload: usize,
+    ) -> Result<Vec<CmdView<'a>>, ProtoError> {
         self.inner.parse(data, max_payload)
     }
 
@@ -157,7 +223,11 @@ impl Parser {
 }
 
 impl Inner {
-    fn parse(&mut self, data: &[u8], max_payload: usize) -> Result<Vec<Command>, ProtoError> {
+    fn parse<'a>(
+        &mut self,
+        data: &'a [u8],
+        max_payload: usize,
+    ) -> Result<Vec<CmdView<'a>>, ProtoError> {
         let mut out = Vec::new();
         let mut i = 0;
         loop {
@@ -175,18 +245,18 @@ impl Inner {
                     {
                         let buf = std::mem::take(&mut self.payload);
                         if hdr_len > 0 {
-                            out.push(Command::Hpub {
+                            out.push(CmdView::Owned(Command::Hpub {
                                 subject,
                                 reply,
                                 headers: buf[..hdr_len].to_vec(),
                                 payload: buf[hdr_len..].to_vec(),
-                            });
+                            }));
                         } else {
-                            out.push(Command::Pub {
+                            out.push(CmdView::Owned(Command::Pub {
                                 subject,
                                 reply,
                                 payload: buf,
-                            });
+                            }));
                         }
                         self.state = State::Trailer { consumed: 0 };
                         continue;
@@ -195,6 +265,20 @@ impl Inner {
             }
             if i >= data.len() {
                 break;
+            }
+            // B28 borrowed fast path: at a command boundary with no
+            // partial line, a COMPLETE PUB/HPUB inside this chunk is
+            // handed out as slices of `data` — no line buffering, no
+            // subject/reply Strings, no payload copy. Anything else
+            // (fragmented commands, other ops, malformed lines) falls
+            // through to the byte-wise state machine below, which keeps
+            // its exact error behavior.
+            if matches!(self.state, State::Op) && self.line.is_empty() {
+                if let Some((view, advance)) = scan_pub(&data[i..], max_payload) {
+                    out.push(view);
+                    i += advance;
+                    continue;
+                }
             }
             let state = std::mem::take(&mut self.state);
             self.state = match state {
@@ -212,7 +296,7 @@ impl Inner {
                         match action? {
                             LineAction::None => State::Op,
                             LineAction::Cmd(c) => {
-                                out.push(c);
+                                out.push(CmdView::Owned(c));
                                 State::Op
                             }
                             LineAction::Payload {
@@ -282,6 +366,91 @@ impl Inner {
         }
         Ok(out)
     }
+}
+
+/// B28 fast-path scanner: when `data` (positioned at a command boundary)
+/// begins with a COMPLETE `PUB`/`HPUB` command — header line, full
+/// payload and trailing CRLF all contiguous — return the borrowed view
+/// and the consumed byte count. `None` on ANY doubt (partial chunk,
+/// other op, malformed args, oversize, bad UTF-8): the caller's
+/// byte-wise state machine then processes the bytes with its exact
+/// original semantics, including error strings.
+fn scan_pub<'a>(data: &'a [u8], max_payload: usize) -> Option<(CmdView<'a>, usize)> {
+    let (is_hpub, op_len) = if data.len() > 4
+        && data[..3].eq_ignore_ascii_case(b"PUB")
+        && data[3].is_ascii_whitespace()
+    {
+        (false, 3)
+    } else if data.len() > 5
+        && data[..4].eq_ignore_ascii_case(b"HPUB")
+        && data[4].is_ascii_whitespace()
+    {
+        (true, 4)
+    } else {
+        return None;
+    };
+    // Header line must be complete in this chunk.
+    let nl = data.iter().position(|&b| b == b'\n')?;
+    let mut line = &data[op_len..nl];
+    if line.last() == Some(&b'\r') {
+        line = &line[..line.len() - 1];
+    }
+    let args_str = std::str::from_utf8(line).ok()?.trim();
+    // PUB: subject [reply] bytes | HPUB: subject [reply] hdrLen totalLen
+    // — parsed with the bare iterator (no collect: the fast path must
+    // not allocate); too many args → None → the state machine raises
+    // its exact BadArgs error.
+    let mut it = args_str.split_whitespace();
+    let a1 = it.next()?;
+    let a2 = it.next()?;
+    let (subject, reply, hdr_len, total) = if is_hpub {
+        let a3 = it.next()?;
+        match it.next() {
+            None => (a1, None, a2, a3),
+            Some(a4) => {
+                if it.next().is_some() {
+                    return None;
+                }
+                (a1, Some(a2), a3, a4)
+            }
+        }
+    } else {
+        match it.next() {
+            None => (a1, None, "", a2),
+            Some(a3) => {
+                if it.next().is_some() {
+                    return None;
+                }
+                (a1, Some(a2), "", a3)
+            }
+        }
+    };
+    let hdr_len: usize = if is_hpub { hdr_len.parse().ok()? } else { 0 };
+    let total: usize = total.parse().ok()?;
+    if total > max_payload || hdr_len > total {
+        return None; // state machine raises the proper ProtoError
+    }
+    let payload_start = nl + 1;
+    let end = payload_start + total;
+    if data.len() < end + 2 || &data[end..end + 2] != b"\r\n" {
+        return None; // payload/trailer spans chunks or is malformed
+    }
+    let body = &data[payload_start..end];
+    let view = if is_hpub {
+        CmdView::Hpub {
+            subject,
+            reply,
+            headers: &body[..hdr_len],
+            payload: &body[hdr_len..],
+        }
+    } else {
+        CmdView::Pub {
+            subject,
+            reply,
+            payload: body,
+        }
+    };
+    Some((view, end + 2))
 }
 
 fn process_line(
