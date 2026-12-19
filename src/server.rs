@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
 
 use crate::client;
 use crate::gateway::{gw_hash, Gateway};
@@ -31,6 +31,58 @@ type InterestKey = (String, String, Option<String>);
 /// pairs).
 pub type RouteDebugRow = (String, u16, bool, Option<String>, Vec<(String, String)>);
 
+/// B27: per-connection outbound staging. EVERY byte bound for the client
+/// lands in one mutex-guarded buffer — data frames are built IN PLACE by
+/// deliver(), control frames (INFO/PONG/+OK/-ERR) append pre-encoded
+/// bytes — and the writer task wakes at most once per batch (permit-based
+/// Notify) to drain the whole buffer in a single write. Replaces the old
+/// per-frame mpsc<Bytes>, removing the per-delivery frame Vec, the Bytes
+/// conversion, the channel slot and the writer-side copy, while keeping
+/// one total order for control and data frames.
+#[derive(Debug)]
+pub struct ClientOut {
+    pub(crate) buf: Mutex<BytesMut>,
+    pub(crate) notify: Notify,
+    closed: AtomicBool,
+}
+
+/// Soft byte cap on staged outbound data: deliver() drops (and counts a
+/// slow consumer) beyond it — the analogue of the old bounded frame
+/// queue's drop semantics (Go bounds clients by write deadline instead;
+/// at-most-once behavior matches).
+pub const CLIENT_MAX_PENDING: usize = 64 * 1024 * 1024;
+
+impl ClientOut {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {
+            buf: Mutex::new(BytesMut::with_capacity(16 * 1024)),
+            notify: Notify::new(),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    /// Queue pre-encoded bytes (control frames, INFO). Returns false once
+    /// the connection is closing.
+    pub fn send(&self, data: Bytes) -> bool {
+        if self.closed.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.buf.lock().unwrap().extend_from_slice(&data);
+        self.notify.notify_one();
+        true
+    }
+
+    /// Tell the writer to drain what remains and stop.
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Relaxed);
+        self.notify.notify_one();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Relaxed)
+    }
+}
+
 /// Per-connection state and counters, shared between the client task,
 /// the routing core and the HTTP monitor.
 #[derive(Debug)]
@@ -45,7 +97,7 @@ pub struct ClientState {
     /// client accepts asynchronous INFO updates (Go: ClientProtoInfo —
     /// the gate for connect_urls pushes).
     pub proto: std::sync::atomic::AtomicU8,
-    pub tx: mpsc::Sender<Bytes>,
+    pub out: Arc<ClientOut>,
     pub in_msgs: AtomicU64,
     pub out_msgs: AtomicU64,
     pub in_bytes: AtomicU64,
@@ -742,7 +794,7 @@ impl Server {
         &self,
         cid: u64,
         addr: SocketAddr,
-        tx: mpsc::Sender<Bytes>,
+        out: Arc<ClientOut>,
     ) -> Arc<ClientState> {
         let cs = Arc::new(ClientState {
             cid,
@@ -750,7 +802,7 @@ impl Server {
             start: Instant::now(),
             account: RwLock::new(GLOBAL_ACCOUNT.to_string()),
             proto: std::sync::atomic::AtomicU8::new(0),
-            tx,
+            out,
             in_msgs: AtomicU64::new(0),
             out_msgs: AtomicU64::new(0),
             in_bytes: AtomicU64::new(0),
@@ -1000,7 +1052,7 @@ impl Server {
         for cs in clients.values() {
             if cs.proto.load(Ordering::Relaxed) >= 1 {
                 let info = format!("INFO {}\r\n", self.info_json(cs.cid, None));
-                let _ = cs.tx.try_send(Bytes::from(info));
+                let _ = cs.out.send(Bytes::from(info));
             }
         }
     }
@@ -2993,66 +3045,72 @@ fn deliver(
             None => return 0,
         },
     };
-    // Build the frame directly into its final buffer with manual byte
-    // pushes — one allocation, no formatting machinery (hot path).
-    let hlen = headers.map(|h| h.len()).unwrap_or(0);
-    let mut frame = Vec::with_capacity(subject.len() + sub.sid.len() + hlen + payload.len() + 32);
-    match headers {
-        Some(h) => {
-            frame.extend_from_slice(b"HMSG ");
-            frame.extend_from_slice(subject.as_bytes());
-            frame.push(b' ');
-            frame.extend_from_slice(sub.sid.as_bytes());
-            if let Some(r) = reply {
-                frame.push(b' ');
-                frame.extend_from_slice(r.as_bytes());
-            }
-            frame.push(b' ');
-            push_u64(&mut frame, hlen as u64);
-            frame.push(b' ');
-            push_u64(&mut frame, (hlen + payload.len()) as u64);
-            frame.extend_from_slice(b"\r\n");
-            frame.extend_from_slice(h);
-            frame.extend_from_slice(payload);
-        }
-        None => {
-            frame.extend_from_slice(b"MSG ");
-            frame.extend_from_slice(subject.as_bytes());
-            frame.push(b' ');
-            frame.extend_from_slice(sub.sid.as_bytes());
-            if let Some(r) = reply {
-                frame.push(b' ');
-                frame.extend_from_slice(r.as_bytes());
-            }
-            frame.push(b' ');
-            push_u64(&mut frame, payload.len() as u64);
-            frame.extend_from_slice(b"\r\n");
-            frame.extend_from_slice(payload);
-        }
+    if cs.out.is_closed() {
+        return 0;
     }
-    frame.extend_from_slice(b"\r\n");
-    let n = frame.len() as u64;
-
-    match cs.tx.try_send(Bytes::from(frame)) {
-        Ok(()) => {
-            cs.out_msgs.fetch_add(1, Ordering::Relaxed);
-            cs.out_bytes.fetch_add(n, Ordering::Relaxed);
-            if sub.max_msgs.is_some() {
-                sub.delivered.fetch_add(1, Ordering::Relaxed);
-            }
-            // /accstatz: client deliveries feed the account totals
-            // (Go: dlvMsgs++ with no breakdown bucket for CLIENT).
-            server.acc_note_out(account, payload.len() as u64, AccClass::Client);
-            n
-        }
-        Err(mpsc::error::TrySendError::Full(_)) => {
+    // B27: build the frame IN PLACE in the client's staging buffer — no
+    // intermediate Vec/Bytes allocation, one uncontended mutex section,
+    // and the writer task wakes at most once per batch. Overflow beyond
+    // CLIENT_MAX_PENDING drops the message and counts a slow consumer
+    // (the old bounded-queue semantics, now byte-based).
+    let n = {
+        let mut out = cs.out.buf.lock().unwrap();
+        if out.len() > CLIENT_MAX_PENDING {
+            drop(out);
             cs.slow_consumers.fetch_add(1, Ordering::Relaxed);
             server.acc_note_slow(account);
             tracing::warn!(cid = sub.client_id, "slow consumer, dropping message");
-            0
+            return 0;
         }
-        Err(mpsc::error::TrySendError::Closed(_)) => 0,
+        let before = out.len();
+        let hlen = headers.map(|h| h.len()).unwrap_or(0);
+        out.reserve(subject.len() + sub.sid.len() + hlen + payload.len() + 32);
+        match headers {
+            Some(h) => {
+                out.extend_from_slice(b"HMSG ");
+                out.extend_from_slice(subject.as_bytes());
+                out.put_u8(b' ');
+                out.extend_from_slice(sub.sid.as_bytes());
+                if let Some(r) = reply {
+                    out.put_u8(b' ');
+                    out.extend_from_slice(r.as_bytes());
+                }
+                out.put_u8(b' ');
+                push_u64(&mut out, hlen as u64);
+                out.put_u8(b' ');
+                push_u64(&mut out, (hlen + payload.len()) as u64);
+                out.extend_from_slice(b"\r\n");
+                out.extend_from_slice(h);
+                out.extend_from_slice(payload);
+            }
+            None => {
+                out.extend_from_slice(b"MSG ");
+                out.extend_from_slice(subject.as_bytes());
+                out.put_u8(b' ');
+                out.extend_from_slice(sub.sid.as_bytes());
+                if let Some(r) = reply {
+                    out.put_u8(b' ');
+                    out.extend_from_slice(r.as_bytes());
+                }
+                out.put_u8(b' ');
+                push_u64(&mut out, payload.len() as u64);
+                out.extend_from_slice(b"\r\n");
+                out.extend_from_slice(payload);
+            }
+        }
+        out.extend_from_slice(b"\r\n");
+        (out.len() - before) as u64
+    };
+    cs.out.notify.notify_one();
+    cs.out_msgs.fetch_add(1, Ordering::Relaxed);
+    cs.out_bytes.fetch_add(n, Ordering::Relaxed);
+    if sub.max_msgs.is_some() {
+        sub.delivered.fetch_add(1, Ordering::Relaxed);
     }
+    // /accstatz: client deliveries feed the account totals
+    // (Go: dlvMsgs++ with no breakdown bucket for CLIENT).
+    server.acc_note_out(account, payload.len() as u64, AccClass::Client);
+    n
 }
 
 /// Fast u64 -> decimal ASCII, avoiding the formatting machinery on the
@@ -3077,9 +3135,9 @@ fn fnv1a64(s: &str) -> u64 {
     }
 }
 
-fn push_u64(out: &mut Vec<u8>, mut v: u64) {
+fn push_u64(out: &mut BytesMut, mut v: u64) {
     if v == 0 {
-        out.push(b'0');
+        out.put_u8(b'0');
         return;
     }
     let mut tmp = [0u8; 20];

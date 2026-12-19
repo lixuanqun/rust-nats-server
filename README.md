@@ -40,16 +40,16 @@ diagnostic):
 
 | Metric | rust-nats-server | Go nats-server v2.16-dev |
 |---|---|---|
-| Throughput, 128B pub→sub | 1.19M msgs/s | **2.27M msgs/s** |
-| Throughput, 1KB pub→sub | 625k msgs/s (611 MB/s) | 699k msgs/s (683 MB/s) |
+| Throughput, 128B pub→sub | 1.36M msgs/s | **2.20M msgs/s** |
+| Throughput, 1KB pub→sub | 654k msgs/s (639 MB/s) | 716k msgs/s (700 MB/s) |
 | Ingest diagnostic, 128B pub-only | 2.35M msgs/s | **4.2M msgs/s** |
-| Request/reply avg | **82 µs** | 89 µs |
-| Request/reply p50 | **78 µs** | 84 µs |
-| Request/reply p99 | **130 µs** | 151 µs |
-| Request/reply max | **0.8 ms** | 1.2 ms |
+| Request/reply avg | **82 µs** | 88 µs |
+| Request/reply p50 | **78 µs** | 82 µs |
+| Request/reply p99 | **129 µs** | 158 µs |
+| Request/reply max | **1.0 ms** | 1.4 ms |
 
-Takeaways: near-parity at 1KB payloads, ~8–14% lower round-trip latency
-and a ~1.5x better worst case. Go's mature write path still leads ~1.9x
+Takeaways: near-parity at 1KB payloads, ~7–18% lower round-trip latency
+and a better worst case. Go's mature write path still leads ~1.6x
 on small-message fanout; the pub-only diagnostic shows the gap is mostly
 INGEST-side (parse-to-match before any delivery). Optimization history
 (all measured with this alternating best-of-N protocol): Arc-shared
@@ -57,16 +57,18 @@ subscriptions + frames built directly into their final buffer added
 16–23%; the atomic-gate/direct-counter/match-reuse round lifted ingest
 +25% (1.6→2.0M/s) and 128B pub→sub +12%; the delivery de-locking round
 (subscriptions carry their conn state — the pub→sub path went from 4
-RwLocks to 1, routes/leaves locks only when links exist) was throughput-
-flat but consistently tightened the tail (p99 −12%, best max 0.8ms); the
-parser pooling round made steady-state client parsing allocation-free
-(line/payload buffers recycled, subject/reply string pool, allocation-
-free opcode dispatch) for another +17% ingest (2.0→2.35M/s — +47% over
-the original 1.6M/s).
-Closing the remaining gap needs architectural work (borrowed parse
-buffers to remove the last per-message payload copy; same-task write
-batching to remove the per-delivery channel handoff).
-Numbers vary with environment — treat these as a baseline, not a verdict.
+RwLocks to 1, routes/leaves locks only when links exist) tightened the
+tail (p99 −12%); the parser pooling round made steady-state client
+parsing allocation-free (recycled line/payload buffers, string pool,
+allocation-free opcode dispatch) for +17% ingest (2.0→2.35M/s, +47%
+over the original 1.6M/s); the write-path round stages every outbound
+frame IN PLACE in a per-connection buffer (no per-delivery frame
+allocation, Bytes conversion, channel slot or writer-side copy; the
+writer wakes once per batch) for +16% on 128B pub→sub (1.17→1.36M/s).
+Closing the remaining gap needs borrowed parse buffers (the last
+per-message payload copy) — the write side is now batch-shaped like
+Go's. Numbers vary with environment — treat these as a baseline, not a
+verdict.
 
 ## Status: Phase 1 — Core NATS ✅ (basic)
 

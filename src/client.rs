@@ -10,18 +10,15 @@ use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
 
 use crate::proto::{Command, Parser};
-use crate::server::{Server, OUT_QUEUE};
+use crate::server::{ClientOut, Server};
 use crate::sublist::{subject_is_valid, Subscription};
 
 const READ_BUF: usize = 64 * 1024;
-/// Upper bound for one coalesced writer flush (4 MiB).
-const MAX_WRITE_BATCH: usize = 4 * 1024 * 1024;
 
 pub async fn handle(server: Arc<Server>, stream: TcpStream, cid: u64) {
     let _ = stream.set_nodelay(true);
@@ -73,19 +70,22 @@ async fn run_session<S>(
 {
     let (rd, wr) = tokio::io::split(stream);
     let mut reader = tokio::io::BufReader::new(rd);
-    let (tx, rx) = mpsc::channel::<Bytes>(OUT_QUEUE);
+    // B27: one staging buffer + wake signal replaces the per-frame
+    // mpsc<Bytes>; every byte bound for this client (frames built in
+    // place by deliver(), control frames via send()) shares ONE order.
+    let out = ClientOut::new();
 
-    let cs = server.register_client(cid, addr, tx.clone());
+    let cs = server.register_client(cid, addr, Arc::clone(&out));
     if !info_sent {
         // The INFO line is sent immediately on connect, per protocol.
         let info = format!("INFO {}\r\n", server.info_json(cid, nonce.as_deref()));
-        if cs.tx.send(Bytes::from(info)).await.is_err() {
+        if !cs.out.send(Bytes::from(info)) {
             server.unregister_client(cid);
             return;
         }
     }
 
-    let writer = tokio::spawn(writer_task(wr, rx));
+    let writer = tokio::spawn(writer_task(wr, out.clone()));
 
     let mut parser = Parser::default();
     let mut verbose = true;
@@ -110,14 +110,14 @@ async fn run_session<S>(
         let cmds = match parser.parse(&buf[..n], server.opts.max_payload) {
             Ok(c) => c,
             Err(e) => {
-                send_err(&tx, &e.err_msg());
+                send_err(&out, &e.err_msg());
                 break;
             }
         };
         for cmd in cmds {
             // When auth is configured, CONNECT must be the first command.
             if !authed && !matches!(cmd, Command::Connect(_)) {
-                send_err(&tx, "Authorization Violation");
+                send_err(&out, "Authorization Violation");
                 closed = true;
                 break;
             }
@@ -150,13 +150,13 @@ async fn run_session<S>(
                                     jwt_perms = Some(perms);
                                 }
                                 Err(e) => {
-                                    send_err(&tx, &e);
+                                    send_err(&out, &e);
                                     closed = true;
                                     break;
                                 }
                             }
                             authed = true;
-                            send_ok(&tx, verbose);
+                            send_ok(&out, verbose);
                             continue;
                         }
                         // Precedence mirrors the Go server: users > nkeys > token.
@@ -225,13 +225,13 @@ async fn run_session<S>(
                             ct_eq(provided, expected)
                         };
                         if !authorized {
-                            send_err(&tx, "Authorization Violation");
+                            send_err(&out, "Authorization Violation");
                             closed = true;
                             break;
                         }
                         authed = true;
                     }
-                    send_ok(&tx, verbose);
+                    send_ok(&out, verbose);
                 }
                 Command::Sub {
                     subject,
@@ -239,14 +239,14 @@ async fn run_session<S>(
                     sid,
                 } => {
                     if !subject_is_valid(&subject) {
-                        send_err(&tx, "Invalid Subject");
+                        send_err(&out, "Invalid Subject");
                         continue;
                     }
                     if let Some(p) = &jwt_perms {
                         if !p.can_subscribe(&subject) {
                             // Go closes the connection on a violation.
                             send_err(
-                                &tx,
+                                &out,
                                 &format!("Permissions Violation for Subscription to {:?}", subject),
                             );
                             closed = true;
@@ -257,7 +257,7 @@ async fn run_session<S>(
                         .as_ref()
                         .is_some_and(|q| q.contains(char::is_whitespace))
                     {
-                        send_err(&tx, "Invalid Queue Group");
+                        send_err(&out, "Invalid Queue Group");
                         continue;
                     }
                     if let Some(old) = subs.remove(&sid) {
@@ -272,9 +272,9 @@ async fn run_session<S>(
                         Ok(()) => {
                             cs.num_subs.fetch_add(1, Ordering::Relaxed);
                             subs.insert(sid, sub);
-                            send_ok(&tx, verbose);
+                            send_ok(&out, verbose);
                         }
-                        Err(e) => send_err(&tx, &e),
+                        Err(e) => send_err(&out, &e),
                     }
                 }
                 Command::Unsub { sid, max_msgs } => {
@@ -294,7 +294,7 @@ async fn run_session<S>(
                             }
                         }
                     }
-                    send_ok(&tx, verbose);
+                    send_ok(&out, verbose);
                 }
                 Command::Pub {
                     subject,
@@ -302,19 +302,19 @@ async fn run_session<S>(
                     payload,
                 } => {
                     if !subject_is_valid(&subject) {
-                        send_err(&tx, "Invalid Subject");
+                        send_err(&out, "Invalid Subject");
                         continue;
                     }
                     if let Some(r) = &reply {
                         if !subject_is_valid(r) {
-                            send_err(&tx, "Invalid Subject");
+                            send_err(&out, "Invalid Subject");
                             continue;
                         }
                     }
                     if let Some(p) = &jwt_perms {
                         if !p.can_publish(&subject) {
                             send_err(
-                                &tx,
+                                &out,
                                 &format!("Permissions Violation for Publish to {:?}", subject),
                             );
                             closed = true;
@@ -323,7 +323,7 @@ async fn run_session<S>(
                         if let Some(r) = &reply {
                             if !p.can_publish(r) {
                                 send_err(
-                                    &tx,
+                                    &out,
                                     &format!(
                                         "Permissions Violation for Publish with Reply of {:?}",
                                         r
@@ -342,7 +342,7 @@ async fn run_session<S>(
                         None,
                         &payload,
                     );
-                    send_ok(&tx, verbose);
+                    send_ok(&out, verbose);
                     // B26: the command's buffers are dead now — hand them
                     // back to the parser's allocation caches.
                     parser.recycle_pub(subject, reply, payload, None);
@@ -354,19 +354,19 @@ async fn run_session<S>(
                     payload,
                 } => {
                     if !subject_is_valid(&subject) {
-                        send_err(&tx, "Invalid Subject");
+                        send_err(&out, "Invalid Subject");
                         continue;
                     }
                     if let Some(r) = &reply {
                         if !subject_is_valid(r) {
-                            send_err(&tx, "Invalid Subject");
+                            send_err(&out, "Invalid Subject");
                             continue;
                         }
                     }
                     if let Some(p) = &jwt_perms {
                         if !p.can_publish(&subject) {
                             send_err(
-                                &tx,
+                                &out,
                                 &format!("Permissions Violation for Publish to {:?}", subject),
                             );
                             closed = true;
@@ -375,7 +375,7 @@ async fn run_session<S>(
                         if let Some(r) = &reply {
                             if !p.can_publish(r) {
                                 send_err(
-                                    &tx,
+                                    &out,
                                     &format!(
                                         "Permissions Violation for Publish with Reply of {:?}",
                                         r
@@ -394,11 +394,11 @@ async fn run_session<S>(
                         Some(&headers),
                         &payload,
                     );
-                    send_ok(&tx, verbose);
+                    send_ok(&out, verbose);
                     parser.recycle_pub(subject, reply, payload, Some(headers));
                 }
                 Command::Ping => {
-                    let _ = tx.try_send(Bytes::from_static(b"PONG\r\n"));
+                    let _ = out.send(Bytes::from_static(b"PONG\r\n"));
                 }
                 Command::Pong => {}
             }
@@ -413,42 +413,57 @@ async fn run_session<S>(
         server.unsubscribe(&account, &sub.subject, cid, sid);
     }
     server.unregister_client(cid);
-    drop(tx);
+    out.close();
     let _ = writer.await;
     tracing::debug!(cid, "client disconnected");
 }
 
-async fn writer_task<W>(mut wr: W, mut rx: mpsc::Receiver<Bytes>)
+async fn writer_task<W>(mut wr: W, out: Arc<ClientOut>)
 where
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    // Burst coalescing: block for the first frame, drain everything already
-    // queued into one contiguous buffer and write it in a single syscall.
-    // (Vectored writev was tried and measured SLOWER on Windows: WSASend
-    // per-buffer overhead beats the saved memcpy.)
-    let mut buf = BytesMut::with_capacity(64 * 1024);
+    // B27: batch-drain the shared staging buffer. The Notify permit
+    // semantics guarantee no lost wakeups: anything appended after our
+    // last drain leaves a permit pending, so the next `notified()`
+    // returns immediately and we re-check the buffer. One write syscall
+    // per accumulated batch — the coalescing the old channel+drain loop
+    // provided, without the per-frame allocations and channel slots.
+    // (Vectored writev was tried earlier and measured SLOWER on Windows:
+    // WSASend per-buffer overhead beats the saved memcpy.)
     loop {
-        match rx.recv().await {
-            Some(data) => buf.extend_from_slice(&data),
-            None => break,
-        }
-        while buf.len() < MAX_WRITE_BATCH {
-            match rx.try_recv() {
-                Ok(data) => buf.extend_from_slice(&data),
-                Err(_) => break,
+        out.notify.notified().await;
+        loop {
+            let chunk = {
+                let mut b = out.buf.lock().unwrap();
+                if b.is_empty() {
+                    break;
+                }
+                b.split()
+            };
+            if wr.write_all(&chunk).await.is_err() {
+                let _ = wr.shutdown().await;
+                return;
             }
         }
-        if wr.write_all(&buf).await.is_err() {
+        if out.is_closed() {
+            // Final drain: a producer may have appended between the last
+            // split and the close flag becoming visible.
+            let chunk = {
+                let mut b = out.buf.lock().unwrap();
+                b.split()
+            };
+            if !chunk.is_empty() {
+                let _ = wr.write_all(&chunk).await;
+            }
             break;
         }
-        buf.clear();
     }
     let _ = wr.shutdown().await;
 }
 
-fn send_ok(tx: &mpsc::Sender<Bytes>, verbose: bool) {
+fn send_ok(out: &ClientOut, verbose: bool) {
     if verbose {
-        let _ = tx.try_send(Bytes::from_static(b"+OK\r\n"));
+        let _ = out.send(Bytes::from_static(b"+OK\r\n"));
     }
 }
 
@@ -515,6 +530,6 @@ pub(crate) fn authenticate_jwt(
     Ok((acct.name.clone(), user.permissions))
 }
 
-fn send_err(tx: &mpsc::Sender<Bytes>, msg: &str) {
-    let _ = tx.try_send(Bytes::from(format!("-ERR '{}'\r\n", msg)));
+fn send_err(out: &ClientOut, msg: &str) {
+    let _ = out.send(Bytes::from(format!("-ERR '{}'\r\n", msg)));
 }
