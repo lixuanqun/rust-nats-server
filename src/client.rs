@@ -143,15 +143,30 @@ async fn run_session<S>(
         let views = match parser.parse_views(&buf[..n], server.opts.max_payload) {
             Ok(c) => c,
             Err(e) => {
-                // Go: max payload closes with 1009, other parser errors
-                // with 1002 "Parse Error".
+                // Go's wire behavior (verified live): max payload and
+                // control-line violations self-close inline with their
+                // own -ERR (ws: 1009/1008); every other parser error
+                // either sends -ERR 'Unknown Protocol Operation'
+                // (parseErr label) or NOTHING (process* arg errors
+                // return silently) — and on ws the read loop's
+                // closedStateForErr maps them all to {1001 "Read Error"}.
                 match e {
                     crate::proto::ProtoError::MaxPayload => {
-                        ws_close(1009, "Maximum Message Payload Exceeded")
+                        ws_close(1009, "Maximum Message Payload Exceeded");
+                        send_err(&out, &e.err_msg());
                     }
-                    _ => ws_close(1002, "Parse Error"),
+                    crate::proto::ProtoError::MaxControlLine => {
+                        ws_close(1008, "Maximum Control Line Exceeded");
+                        send_err(&out, &e.err_msg());
+                    }
+                    crate::proto::ProtoError::UnknownOp(_) => {
+                        ws_close(1001, "Read Error");
+                        send_err(&out, &e.err_msg());
+                    }
+                    crate::proto::ProtoError::Silent(_) => {
+                        ws_close(1001, "Read Error");
+                    }
                 }
-                send_err(&out, &e.err_msg());
                 break;
             }
         };
@@ -226,7 +241,18 @@ async fn run_session<S>(
             }
             match cmd {
                 Command::Connect(json) => {
-                    let v = serde_json::from_str::<serde_json::Value>(&json).ok();
+                    // Go: processConnect's json.Unmarshal error returns
+                    // straight out of the parser — the conn closes with
+                    // NO -ERR and NO +OK (a bare "CONNECT" behaves the
+                    // same: its empty arg fails to parse).
+                    let v = match serde_json::from_str::<serde_json::Value>(&json) {
+                        Ok(v) => Some(v),
+                        Err(_) => {
+                            ws_close(1001, "Read Error");
+                            closed = true;
+                            break;
+                        }
+                    };
                     if let Some(v) = &v {
                         verbose = v.get("verbose").and_then(|b| b.as_bool()).unwrap_or(true);
                         // B25: proto >= 1 clients accept async INFO updates

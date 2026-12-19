@@ -120,7 +120,7 @@ as a baseline, not a verdict.
 | JetStream: replicated consumers for R>1 streams (create/delete via raft, visible + pullable on every member, survives restarts) | ✅ |
 | JetStream: replicated consumer acks for R>1 (settled acks clear in-flight state cluster-wide — ack on any member, no redelivery from any member) | ✅ |
 | MQTT 3.1.1 adapter (`--mqtt-listen`, QoS 0/1/2, wills, takeover, `+`/`#` level-up; retained + persistent sessions via JetStream with `-J`; paho-verified identical to Go) | ✅ |
-| WebSocket clients (`--websocket-port`, RFC 6455 frames around the ordinary NATS protocol, Go's handshake/error/close semantics + browser fragmentation + `Nats-No-Masking`, ws `connect_urls` discovery across routes, frame-by-frame Go-interop) | ✅ |
+| WebSocket clients (`--websocket-port`, RFC 6455 frames around the ordinary NATS protocol, Go's handshake/error/close semantics + browser fragmentation + `Nats-No-Masking` + permessage-deflate (`--websocket-compression`), ws `connect_urls` discovery across routes, frame-by-frame Go-interop) | ✅ |
 
 ## Quickstart
 
@@ -205,6 +205,9 @@ client.publish("foo.bar", "hello".into()).await?;
                             WebSocket host:port advertised cluster-wide
                             (Go's websocket.advertise; ws clients see the
                             merged set as connect_urls)
+    --websocket-compression Negotiate permessage-deflate with ws clients
+                            offering it (Go's websocket compression;
+                            default off, like Go)
 -J, --jetstream             Enable JetStream (persistent streams)
     --store-dir <DIR>       JetStream storage directory
                             (default: rust-nats-jetstream)
@@ -1027,32 +1030,49 @@ reason strings, `Sec-WebSocket-Accept`, the `Nats-No-Masking`
 negotiation header, frame-level protocol errors closing with
 `{1002, <Go's exact message>}` ("mask bit missing", "unknown opcode
 N", ...), close-frame status/body validation and echo, ping → pong,
-server close frames carrying Go's ClosedState mapping (1000 "Client
-Closed", 1002 "Parse Error", 1008 "Authentication Failure", 1009
-"Maximum Message Payload Exceeded"), and `Mozilla/` user agents
-getting ≤4096-byte frames like Go's browser path. Websocket clients
-also get Go's INFO swap: `host`/`port` are the ws listener's, the TLS
-bits are the ws TLS state, and `connect_urls` is REPLACED by the
-cluster-wide **ws** URL set (`ws_connect_urls` rides route INFOs with
-the same refcounted merge + async-INFO push as the plain set; like Go,
-a standalone server advertises no connect_urls until a route event
-changes the learned set).
+server close frames carrying Go's ClosedState mapping — 1000 "Client
+Closed" by default, 1008 "Authentication Failure" and 1009 "Maximum
+Message Payload Exceeded" for the inline self-closing violations, and
+**1001 "Read Error"** for parser-level failures (Go's
+`closedStateForErr` on the ws read loop; the same errors that make Go
+close silently or after `-ERR 'Unknown Protocol Operation'` on plain
+TCP), and `Mozilla/` user agents getting ≤4096-byte frames like Go's
+browser path. Websocket clients also get Go's INFO swap: `host`/`port`
+are the ws listener's, the TLS bits are the ws TLS state, and
+`connect_urls` is REPLACED by the cluster-wide **ws** URL set
+(`ws_connect_urls` rides route INFOs with the same refcounted merge +
+async-INFO push as the plain set; like Go, a standalone server
+advertises no connect_urls until a route event changes the learned
+set).
+
+`--websocket-compression` enables Go's permessage-deflate support
+(Go's `websocket { compression: true }`, default off): the negotiation
+answer is Go's exact extension line (`server_no_context_takeover;
+client_no_context_takeover`), compressed messages are raw-deflate with
+the sync-flush trailer stripped (Go's `flate.BestSpeed` + trailing-4
+removal) and Go's 9-byte `compressLastBlock` on the receive side,
+batches ≤64 bytes stay uncompressed (`wsCompressThreshold`), browser
+connections fragment compressed output into BIN+RSV1 → continuation
+frames at 4096 bytes (Safari's `nocompfrag` exception included), and
+Go's two size guards are enforced: accumulated compressed bytes over
+`max_payload×8` (cap 64MB) or decompressed bytes over `max_payload`
+close with `{1001, "Read Error"}` (Go: ErrMaxPayload →
+closedStateForErr).
 
 Verified frame-by-frame against the real Go server in
 [`tests/compat/go_ws_compat.py`](tests/compat/go_ws_compat.py) — the
-same battery runs against both servers, the two 101 responses must be
-byte-identical, and a routed Go ↔ rust cluster proves ws URL sets
-merge in both directions (61 checks / 5 scenarios, run against both Go
-2.15.x and 2.16.x). Two empirically-verified Go behaviors are mirrored
-even where they look like bugs: pipelined data behind the handshake
-closes SILENTLY (Go's 400 is written to an already-hijacked dead
-ResponseWriter), and Go's protocol-error close frame races its own TCP
-teardown (it frequently never reaches the wire — ours always does,
-which is a compatible superset).
+same batteries run against both servers (including the compression
+battery), the two 101 responses must be byte-identical, and a routed
+Go ↔ rust cluster proves ws URL sets merge in both directions (73
+checks / 7 scenarios, run against both Go 2.15.x and 2.16.x). Two
+empirically-verified Go behaviors are mirrored even where they look
+like bugs: pipelined data behind the handshake closes SILENTLY (Go's
+400 is written to an already-hijacked dead ResponseWriter), and Go's
+protocol-error close frame races its own TCP teardown (it frequently
+never reaches the wire — ours always does, which is a compatible
+superset).
 
-Current limits: permessage-deflate is never negotiated (Go's default
-is off; clients asking for it get no extension back, exactly like a
-default-configured Go server); `/mqtt` and `/leafnode` upgrade paths
+Current limits: `/mqtt` and `/leafnode` upgrade paths
 close after the handshake (no MQTT/leaf-over-WS); the websocket-specific
 authorization block, cookie auth, same_origin/allowed_origins lists,
 custom response headers and the server ping interval are not

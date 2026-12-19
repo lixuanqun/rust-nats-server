@@ -25,6 +25,9 @@ OPTIONS:
                                 WebSocket host:port advertised cluster-wide
                                 (Go's websocket.advertise; ws clients see
                                 it as connect_urls)
+        --websocket-compression Negotiate permessage-deflate with ws
+                                clients offering it (Go's websocket
+                                compression; default off like Go)
     -m, --monitor <PORT>        Enable HTTP monitoring on PORT
                                 (/varz /connz /subsz /routez /gatewayz
                                  /leafz /accstatz /healthz)
@@ -375,6 +378,9 @@ fn parse_args() -> Result<Options> {
                     args.next()
                         .context("--websocket-advertise requires a value")?,
                 );
+            }
+            "--websocket-compression" => {
+                o.websocket_compression = true;
             }
             "--cluster-tls-pinned-cert" => {
                 // Go's validatePinnedCerts: hex-encoded sha256 of the DER

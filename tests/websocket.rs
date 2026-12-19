@@ -95,8 +95,20 @@ impl WsClient {
 
     /// Send one frame; client frames are masked unless `mask` is false.
     async fn send_frame(&mut self, opcode: u8, fin: bool, payload: &[u8], mask: bool) {
+        self.send_frame_rsv(opcode, fin, false, payload, mask).await;
+    }
+
+    /// Send one frame with explicit RSV1 (compressed-message bit).
+    async fn send_frame_rsv(
+        &mut self,
+        opcode: u8,
+        fin: bool,
+        rsv1: bool,
+        payload: &[u8],
+        mask: bool,
+    ) {
         let mut f = Vec::new();
-        f.push((if fin { 0x80 } else { 0 }) | opcode);
+        f.push((if fin { 0x80 } else { 0 }) | (if rsv1 { 0x40 } else { 0 }) | opcode);
         let l = payload.len();
         let mut b1 = if l <= 125 {
             l as u8
@@ -131,14 +143,28 @@ impl WsClient {
         self.send_frame(2, true, text.as_bytes(), true).await;
     }
 
+    /// NATS protocol text in a masked COMPRESSED binary frame
+    /// (permessage-deflate: raw deflate, sync-flush trailer stripped).
+    async fn send_proto_compressed(&mut self, text: &str) {
+        let c = deflate_raw(text.as_bytes());
+        self.send_frame_rsv(2, true, true, &c, true).await;
+    }
+
     /// Read the next server frame: (fin, opcode, payload).
     async fn next_frame(&mut self) -> (bool, u8, Vec<u8>) {
+        let (fin, _rsv1, opcode, payload) = self.next_frame_ex().await;
+        (fin, opcode, payload)
+    }
+
+    /// Read the next server frame including the RSV1 (compressed) bit.
+    async fn next_frame_ex(&mut self) -> (bool, bool, u8, Vec<u8>) {
         while self.raw.len() < 2 {
             self.fill_raw().await;
         }
         let b0 = self.raw[0];
         let b1 = self.raw[1];
         let fin = b0 & 0x80 != 0;
+        let rsv1 = b0 & 0x40 != 0;
         let opcode = b0 & 0x0F;
         assert_eq!(b1 & 0x80, 0, "server frames must not be masked");
         let mut len = (b1 & 0x7F) as usize;
@@ -161,7 +187,7 @@ impl WsClient {
         }
         let payload = self.raw[hdr..hdr + len].to_vec();
         self.raw.drain(..hdr + len);
-        (fin, opcode, payload)
+        (fin, rsv1, opcode, payload)
     }
 
     async fn fill_raw(&mut self) {
@@ -175,16 +201,45 @@ impl WsClient {
     }
 
     /// Accumulate NATS bytes from binary frames until `need` appears
-    /// (a close frame ends the accumulation).
+    /// (a close frame ends the accumulation). Compressed (RSV1) frames
+    /// are inflated; compressed messages fragmented across frames are
+    /// reassembled before inflating.
     async fn read_nats_until(&mut self, need: &str) -> String {
         let mut acc = String::new();
+        let mut cbuf: Vec<u8> = Vec::new();
+        let mut in_compressed = false;
         loop {
-            let (_fin, opcode, payload) = self.next_frame().await;
+            let (fin, rsv1, opcode, payload) = self.next_frame_ex().await;
             match opcode {
                 1 | 2 => {
-                    acc.push_str(&String::from_utf8_lossy(&payload));
+                    if rsv1 {
+                        in_compressed = true;
+                        cbuf.clear();
+                    }
+                    if in_compressed {
+                        cbuf.extend_from_slice(&payload);
+                        if fin {
+                            let bytes = inflate_raw(&cbuf);
+                            acc.push_str(&String::from_utf8_lossy(&bytes));
+                            in_compressed = false;
+                        }
+                    } else {
+                        acc.push_str(&String::from_utf8_lossy(&payload));
+                    }
                     if acc.contains(need) {
                         return acc;
+                    }
+                }
+                0 => {
+                    // Continuation of a compressed message.
+                    cbuf.extend_from_slice(&payload);
+                    if fin && in_compressed {
+                        let bytes = inflate_raw(&cbuf);
+                        acc.push_str(&String::from_utf8_lossy(&bytes));
+                        in_compressed = false;
+                        if acc.contains(need) {
+                            return acc;
+                        }
                     }
                 }
                 8 => return acc,
@@ -192,6 +247,37 @@ impl WsClient {
             }
         }
     }
+}
+
+/// Raw-deflate (permessage-deflate) helpers for the tests: sync-flush
+/// with the 4-byte trailer stripped, and inflate with Go's
+/// compressLastBlock appended.
+fn deflate_raw(data: &[u8]) -> Vec<u8> {
+    use flate2::{Compress, Compression, FlushCompress};
+    let mut c = Compress::new(Compression::new(1), false);
+    let mut out = Vec::with_capacity(data.len() + data.len() / 100 + 128);
+    loop {
+        let start = c.total_in() as usize;
+        let _ = c
+            .compress_vec(&data[start..], &mut out, FlushCompress::Sync)
+            .unwrap();
+        if (c.total_in() as usize) >= data.len() {
+            break;
+        }
+        out.reserve(4096);
+    }
+    out.truncate(out.len() - 4);
+    out
+}
+
+fn inflate_raw(data: &[u8]) -> Vec<u8> {
+    use std::io::Read;
+    let mut buf = data.to_vec();
+    buf.extend_from_slice(&[0x00, 0x00, 0xff, 0xff, 0x01, 0x00, 0x00, 0xff, 0xff]);
+    let mut d = flate2::bufread::DeflateDecoder::new(&buf[..]);
+    let mut out = Vec::new();
+    d.read_to_end(&mut out).unwrap();
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -661,4 +747,110 @@ async fn ws_fragmented_client_message() {
     let out = ws.read_nats_until("PONG").await;
     assert!(out.contains("+OK"), "{}", out);
     assert!(out.contains("PONG"), "{}", out);
+}
+
+// ---------------------------------------------------------------------------
+// B31: permessage-deflate
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ws_compression_negotiation_and_flow() {
+    let ws_port = free_port();
+    let server = spawn_server(|o| {
+        o.websocket_port = ws_port;
+        o.websocket_compression = true;
+    })
+    .await;
+    let (mut ws, head) = WsClient::connect(
+        ws_port,
+        &["Sec-WebSocket-Extensions: permessage-deflate; client_max_window_bits"],
+    )
+    .await;
+    // Go's exact extension response line.
+    assert!(
+        head.contains(
+            "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover"
+        ),
+        "{}",
+        head
+    );
+
+    // INFO arrives COMPRESSED — the INFO batch is well over Go's
+    // 64-byte wsCompressThreshold, so a compression-negotiated conn
+    // gets it as an RSV1 frame (Go behaves identically).
+    let (_fin, rsv1, op, _p) = ws.next_frame_ex().await;
+    assert_eq!(op, 2);
+    assert!(rsv1, "INFO batch (>64B) must arrive compressed");
+
+    // Client sends a COMPRESSED CONNECT+SUB+PING message.
+    ws.send_proto_compressed("CONNECT {\"verbose\":true}\r\nSUB cmp.test 1\r\nPING\r\n")
+        .await;
+    let out = ws.read_nats_until("PONG").await;
+    assert!(out.contains("PONG"), "{}", out);
+    assert_eq!(out.matches("+OK").count(), 2, "{}", out);
+
+    // A 1KB plain publish → the delivery batch exceeds the threshold →
+    // server frame carries RSV1 and inflates to the MSG.
+    let (_info, _pr, mut pw) = plain_connect(server.opts.port).await;
+    let payload = vec![b'k'; 1024];
+    let mut frame = format!("PUB cmp.test {}\r\n", payload.len()).into_bytes();
+    frame.extend_from_slice(&payload);
+    frame.extend_from_slice(b"\r\n");
+    pw.write_all(&frame).await.unwrap();
+    let mut saw_compressed = false;
+    let mut acc = String::new();
+    while !acc.contains("MSG cmp.test") {
+        let (_fin, rsv1, op, p) = ws.next_frame_ex().await;
+        if op == 2 && rsv1 {
+            saw_compressed = true;
+            acc.push_str(&String::from_utf8_lossy(&inflate_raw(&p)));
+        } else if op == 2 {
+            acc.push_str(&String::from_utf8_lossy(&p));
+        }
+    }
+    assert!(saw_compressed, "1KB delivery must arrive compressed");
+    assert!(acc.contains(&format!("MSG cmp.test 1 1024\r\n{}", "k".repeat(1024))));
+}
+
+#[tokio::test]
+async fn ws_compression_off_by_default() {
+    let ws_port = free_port();
+    spawn_server(|o| o.websocket_port = ws_port).await;
+    // Client offers deflate but the server has it disabled → no
+    // extension line in the 101 (Go's default).
+    let (mut ws, head) =
+        WsClient::connect(ws_port, &["Sec-WebSocket-Extensions: permessage-deflate"]).await;
+    assert!(head.starts_with("HTTP/1.1 101"), "{}", head);
+    assert!(!head.contains("Sec-WebSocket-Extensions"), "{}", head);
+    // An RSV1 frame on the non-negotiated conn → Go's exact close.
+    let _ = ws.read_nats_until("INFO").await;
+    ws.send_frame_rsv(2, true, true, b"whatever", true).await;
+    let (_fin, op, p) = ws.next_frame().await;
+    assert_eq!(op, 8);
+    assert_eq!(u16::from_be_bytes([p[0], p[1]]), 1002);
+    assert_eq!(
+        &p[2..],
+        b"compressed frame received without negotiated permessage-deflate"
+    );
+}
+
+#[tokio::test]
+async fn ws_compression_decompressed_limit() {
+    let ws_port = free_port();
+    spawn_server(|o| {
+        o.websocket_port = ws_port;
+        o.websocket_compression = true;
+    })
+    .await;
+    let (mut ws, _) =
+        WsClient::connect(ws_port, &["Sec-WebSocket-Extensions: permessage-deflate"]).await;
+    let _ = ws.read_nats_until("INFO").await;
+    // 2MB of zeros compresses tiny but exceeds max_payload (1MB)
+    // decompressed → Go: ErrMaxPayload → closedStateForErr → ReadError.
+    let bomb = deflate_raw(&vec![0u8; 2 * 1024 * 1024]);
+    ws.send_frame_rsv(2, true, true, &bomb, true).await;
+    let (_fin, op, p) = ws.next_frame().await;
+    assert_eq!(op, 8);
+    assert_eq!(u16::from_be_bytes([p[0], p[1]]), 1001);
+    assert_eq!(&p[2..], b"Read Error");
 }

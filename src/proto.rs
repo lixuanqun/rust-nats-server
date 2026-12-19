@@ -37,20 +37,39 @@ pub enum Command {
     Pong,
 }
 
+/// Client-protocol parse errors, classified by the WIRE behavior the Go
+/// server shows (verified live): `UnknownOp` sends
+/// `-ERR 'Unknown Protocol Operation'` then closes (Go's parseErr label:
+/// unknown ops, ops invalid for a client, a BARE pub/hpub/sub/unsub
+/// without argument separator, payload-trailer mismatch); `Silent`
+/// closes WITHOUT any -ERR (Go's process* arg errors `return err`
+/// straight out of the parser: wrong arg count/sizes with args present);
+/// `MaxPayload` and `MaxControlLine` self-close inline in Go
+/// (maxPayloadViolation / overMaxControlLineLimit) after their own -ERR.
 #[derive(Debug)]
 pub enum ProtoError {
-    InvalidOp(String),
-    BadArgs(&'static str),
+    UnknownOp(String),
+    Silent(String),
     MaxPayload,
+    MaxControlLine,
 }
 
 impl ProtoError {
+    /// The -ERR text (Go-exact). `Silent` is never sent to the client —
+    /// the string is for server-side logs only.
     pub fn err_msg(&self) -> String {
         match self {
-            ProtoError::InvalidOp(op) => format!("Unknown Protocol Operation: {}", op),
-            ProtoError::BadArgs(m) => format!("Invalid protocol args: {}", m),
+            ProtoError::UnknownOp(_) => "Unknown Protocol Operation".to_string(),
+            ProtoError::Silent(m) => m.clone(),
             ProtoError::MaxPayload => "Maximum Payload Violation".to_string(),
+            ProtoError::MaxControlLine => "Maximum Control Line Exceeded".to_string(),
         }
+    }
+
+    /// True when Go sends NO -ERR before closing (process* errors that
+    /// return straight out of the parser).
+    pub fn is_silent(&self) -> bool {
+        matches!(self, ProtoError::Silent(_))
     }
 }
 
@@ -326,7 +345,7 @@ impl Inner {
                     None => {
                         self.line.extend_from_slice(&data[i..]);
                         if self.line.len() > MAX_LINE {
-                            return Err(ProtoError::BadArgs("protocol line too long"));
+                            return Err(ProtoError::MaxControlLine);
                         }
                         i = data.len();
                         State::Op
@@ -359,7 +378,9 @@ impl Inner {
                         i += 1;
                         State::Trailer { consumed: 1 }
                     } else {
-                        return Err(ProtoError::BadArgs("expected CRLF after payload"));
+                        return Err(ProtoError::UnknownOp(
+                            "expected CRLF after payload".to_string(),
+                        ));
                     }
                 }
             };
@@ -486,7 +507,16 @@ fn process_line(
                 queue: Some(args[1].to_string()),
                 sid: args[2].to_string(),
             }),
-            _ => return Err(ProtoError::BadArgs("SUB takes subject [queue] sid")),
+            // Go: a BARE "SUB" (no argument separator) hits the parser's
+            // parseErr label → -ERR 'Unknown Protocol Operation'; with
+            // args present, parseSub's error returns silently out of the
+            // parser (no -ERR, connection closes).
+            0 => return Err(ProtoError::UnknownOp("SUB".to_string())),
+            _ => {
+                return Err(ProtoError::Silent(
+                    "SUB takes subject [queue] sid".to_string(),
+                ))
+            }
         }
     } else if op.eq_ignore_ascii_case("UNSUB") {
         let args: Vec<&str> = it.collect();
@@ -496,26 +526,34 @@ fn process_line(
                 max_msgs: None,
             }),
             2 => {
-                let m: u64 = args[1]
-                    .parse()
-                    .map_err(|_| ProtoError::BadArgs("UNSUB max_msgs must be a number"))?;
+                let m: u64 = args[1].parse().map_err(|_| {
+                    ProtoError::Silent("UNSUB max_msgs must be a number".to_string())
+                })?;
                 LineAction::Cmd(Command::Unsub {
                     sid: args[0].to_string(),
                     max_msgs: Some(m),
                 })
             }
-            _ => return Err(ProtoError::BadArgs("UNSUB takes sid [max_msgs]")),
+            0 => return Err(ProtoError::UnknownOp("UNSUB".to_string())),
+            _ => return Err(ProtoError::Silent("UNSUB takes sid [max_msgs]".to_string())),
         }
     } else if op.eq_ignore_ascii_case("PUB") {
         let args: Vec<&str> = it.collect();
         let (subject, reply, nbytes) = match args.len() {
             2 => (args[0], None, args[1]),
             3 => (args[0], Some(args[1]), args[2]),
-            _ => return Err(ProtoError::BadArgs("PUB takes subject [reply] bytes")),
+            // Go: bare "PUB" → parseErr (-ERR); with args, processPub's
+            // error returns silently (no -ERR).
+            0 => return Err(ProtoError::UnknownOp("PUB".to_string())),
+            _ => {
+                return Err(ProtoError::Silent(
+                    "PUB takes subject [reply] bytes".to_string(),
+                ))
+            }
         };
         let total: usize = nbytes
             .parse()
-            .map_err(|_| ProtoError::BadArgs("PUB byte count must be a number"))?;
+            .map_err(|_| ProtoError::Silent("PUB byte count must be a number".to_string()))?;
         if total > max_payload {
             return Err(ProtoError::MaxPayload);
         }
@@ -532,23 +570,26 @@ fn process_line(
         let (subject, reply, hdrs, nbytes) = match args.len() {
             3 => (args[0], None, args[1], args[2]),
             4 => (args[0], Some(args[1]), args[2], args[3]),
+            0 => return Err(ProtoError::UnknownOp("HPUB".to_string())),
             _ => {
-                return Err(ProtoError::BadArgs(
-                    "HPUB takes subject [reply] hdrLen totalLen",
+                return Err(ProtoError::Silent(
+                    "HPUB takes subject [reply] hdrLen totalLen".to_string(),
                 ))
             }
         };
         let hdr_len: usize = hdrs
             .parse()
-            .map_err(|_| ProtoError::BadArgs("HPUB header length must be a number"))?;
+            .map_err(|_| ProtoError::Silent("HPUB header length must be a number".to_string()))?;
         let total: usize = nbytes
             .parse()
-            .map_err(|_| ProtoError::BadArgs("HPUB byte count must be a number"))?;
+            .map_err(|_| ProtoError::Silent("HPUB byte count must be a number".to_string()))?;
         if total > max_payload {
             return Err(ProtoError::MaxPayload);
         }
         if hdr_len > total {
-            return Err(ProtoError::BadArgs("HPUB header length exceeds total"));
+            return Err(ProtoError::Silent(
+                "HPUB header length exceeds total".to_string(),
+            ));
         }
         LineAction::Payload {
             subject: pooled_string(strings, subject),
@@ -557,7 +598,7 @@ fn process_line(
             hdr_len,
         }
     } else {
-        return Err(ProtoError::InvalidOp(op.to_ascii_uppercase()));
+        return Err(ProtoError::UnknownOp(op.to_ascii_uppercase()));
     };
     Ok(action)
 }
@@ -704,8 +745,45 @@ mod tests {
     fn unknown_op_errors() {
         let mut p = Parser::default();
         let err = p.parse(b"BOGUS arg\r\n", MAX).unwrap_err();
-        assert!(matches!(err, ProtoError::InvalidOp(_)));
-        assert!(err.err_msg().contains("BOGUS"));
+        assert!(matches!(err, ProtoError::UnknownOp(_)));
+        // Go's -ERR carries NO op suffix (parser.go parseErr label).
+        assert_eq!(err.err_msg(), "Unknown Protocol Operation");
+    }
+
+    #[test]
+    fn go_error_table_bare_ops_err() {
+        // Bare op (no argument separator) → Go's parseErr label:
+        // -ERR 'Unknown Protocol Operation' + close.
+        for bare in ["SUB\r\n", "UNSUB\r\n", "PUB\r\n", "HPUB\r\n"] {
+            let mut p = Parser::default();
+            let err = p.parse(bare.as_bytes(), MAX).unwrap_err();
+            assert!(matches!(err, ProtoError::UnknownOp(_)), "{bare}: {:?}", err);
+            assert_eq!(err.err_msg(), "Unknown Protocol Operation");
+        }
+    }
+
+    #[test]
+    fn go_error_table_arg_errors_silent() {
+        // Arg errors WITH args present → Go closes WITHOUT any -ERR
+        // (processPub/parseSub errors return straight out of the parser).
+        for line in [
+            "SUB a\r\n",
+            "SUB a b c d\r\n",
+            "UNSUB 1 2 3\r\n",
+            "UNSUB 1 x\r\n",
+            "PUB a\r\n",
+            "PUB a b c 0\r\n",
+            "PUB a x\r\n",
+            "PUB a -5\r\n",
+            "HPUB a\r\n",
+            "HPUB a 2\r\n",
+            "HPUB a x 2\r\n",
+            "HPUB a 5 2\r\n",
+        ] {
+            let mut p = Parser::default();
+            let err = p.parse(line.as_bytes(), MAX).unwrap_err();
+            assert!(err.is_silent(), "{line}: {:?}", err);
+        }
     }
 
     #[test]
@@ -719,7 +797,7 @@ mod tests {
     fn garbage_after_payload_errors() {
         let mut p = Parser::default();
         let err = p.parse(b"PUB foo 2\r\nhiXY", MAX).unwrap_err();
-        assert!(matches!(err, ProtoError::BadArgs(_)));
+        assert!(matches!(err, ProtoError::UnknownOp(_)));
     }
 
     #[test]
@@ -784,7 +862,7 @@ mod tests {
     fn hpub_header_len_exceeds_total_rejected() {
         let mut p = Parser::default();
         let err = p.parse(b"HPUB foo 100 10\r\n", MAX).unwrap_err();
-        assert!(matches!(err, ProtoError::BadArgs(_)));
+        assert!(matches!(err, ProtoError::Silent(_)));
     }
 
     #[test]

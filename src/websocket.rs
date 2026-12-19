@@ -67,11 +67,28 @@ const BROWSER_FRAME_SIZE: usize = 4096;
 /// Cap for the pre-handshake HTTP header block (Go's http server has its
 /// own limit; ours is a fixed guard).
 const MAX_HANDSHAKE_BYTES: usize = 64 * 1024;
+/// Go: wsCompressThreshold — cumulative pending bytes at or below this
+/// go out UNCOMPRESSED even on a compression-negotiated conn.
+const COMPRESS_THRESHOLD: usize = 64;
+/// Go: wsMaxMsgPayloadMultiple / wsMaxMsgPayloadLimit — the cap on the
+/// accumulated COMPRESSED bytes of one message.
+const MAX_MSG_PAYLOAD_MULTIPLE: u64 = 8;
+const MAX_MSG_PAYLOAD_LIMIT: u64 = 64 * 1024 * 1024;
+/// Go: compressLastBlock — appended to the accumulated compressed bytes
+/// of a message before inflating (sync-flush trailer + empty FINAL
+/// stored block), so senders that omit the final block still decode.
+const COMPRESS_LAST_BLOCK: [u8; 9] = [0x00, 0x00, 0xff, 0xff, 0x01, 0x00, 0x00, 0xff, 0xff];
+/// Go: wsPMCFullResponse (without the trailing CRLF handling).
+const PMC_EXTENSION: &str = "permessage-deflate";
+const PMC_RESPONSE_LINE: &str = "Sec-WebSocket-Extensions: permessage-deflate; server_no_context_takeover; client_no_context_takeover\r\n";
 
 const CLOSE_NORMAL: u16 = 1000;
 const CLOSE_PROTOCOL_ERROR: u16 = 1002;
 const CLOSE_NO_STATUS: u16 = 1005;
 const CLOSE_INVALID_UTF8: u16 = 1007;
+/// Go: every ws read-path error that is not io.EOF closes via
+/// closedStateForErr → ReadError (wsEnqueueCloseMessage: 1001).
+const CLOSE_READ_ERROR: u16 = 1001;
 
 /// What the upgrade request asked for (Go: wsUpgrade kind).
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -88,6 +105,11 @@ pub struct WsParams {
     pub mask_read: bool,
     /// `Mozilla/` user agent — fragment writes at 4096 bytes.
     pub browser: bool,
+    /// permessage-deflate negotiated (server-enabled AND client-offered).
+    pub compress: bool,
+    /// Go: ws.nocompfrag — Safari (compressed negotiated + UA has both
+    /// "Version/" and "Safari/") gets UNfragmented compressed frames.
+    pub nocompfrag: bool,
     /// The computed Sec-WebSocket-Accept value.
     pub accept: String,
 }
@@ -222,6 +244,7 @@ pub fn validate_upgrade(
     req: &HttpRequest,
     extra: &[u8],
     mqtt_enabled: bool,
+    compression_enabled: bool,
 ) -> Result<(WsParams, WsKind), HttpError> {
     let err = |status: u16, reason: &str| {
         Err(HttpError {
@@ -271,7 +294,11 @@ pub fn validate_upgrade(
     }
     // Origin checks: Go's defaults (sameOrigin=false, empty allowed list)
     // accept everything; the configurable variants are not implemented.
-    // Compression: never negotiated (Go default off).
+    // Compression (Go: opts.Websocket.Compression && the client offers
+    // permessage-deflate — wsPMCExtensionSupport with checkPMCOnly: the
+    // mere presence of the extension token suffices, its parameters are
+    // ignored; the server answers with its own fixed ones).
+    let compress = compression_enabled && pmc_offered(req);
     let no_masking = req.get("nats-no-masking") == Some("true");
     if !extra.is_empty() {
         // Go: hijack already happened — the conn is closed silently and
@@ -282,17 +309,35 @@ pub fn validate_upgrade(
             silent: true,
         });
     }
-    let browser = req
-        .get("user-agent")
-        .is_some_and(|ua| ua.starts_with("Mozilla/"));
+    let ua = req.get("user-agent").unwrap_or("");
+    let browser = ua.starts_with("Mozilla/");
+    // Go: Safari (both markers) never gets fragmented COMPRESSED frames.
+    let nocompfrag = compress && ua.contains("Version/") && ua.contains("Safari/");
     Ok((
         WsParams {
             mask_read: !no_masking,
             browser,
+            compress,
+            nocompfrag,
             accept: accept_key(key),
         },
         kind,
     ))
+}
+
+/// Go's wsPMCExtensionSupport(checkPMCOnly=true): the extension token
+/// appears in any Sec-WebSocket-Extensions header line (comma-separated
+/// extensions, semicolon-separated parameters, all case-insensitive).
+fn pmc_offered(req: &HttpRequest) -> bool {
+    req.headers
+        .iter()
+        .filter(|(n, _)| n == "sec-websocket-extensions")
+        .flat_map(|(_, v)| v.split(','))
+        .flat_map(|ext| ext.split(';'))
+        .any(|p| {
+            p.trim_matches(|c| c == ' ' || c == '\t')
+                .eq_ignore_ascii_case(PMC_EXTENSION)
+        })
 }
 
 fn status_text(status: u16) -> &'static str {
@@ -326,7 +371,7 @@ pub fn http_error_response(status: u16) -> Vec<u8> {
 
 /// The exact 101 response Go writes after hijacking (no Date header —
 /// the raw write contains only these lines).
-pub fn switching_protocols_response(accept: &str, no_masking: bool) -> Vec<u8> {
+pub fn switching_protocols_response(accept: &str, compress: bool, no_masking: bool) -> Vec<u8> {
     let mut r = format!(
         "HTTP/1.1 101 Switching Protocols\r\n\
          Upgrade: websocket\r\n\
@@ -334,6 +379,11 @@ pub fn switching_protocols_response(accept: &str, no_masking: bool) -> Vec<u8> {
          Sec-WebSocket-Accept: {}\r\n",
         accept
     );
+    // Go's wsUpgrade append order: accept → PMC → no-masking → mqtt
+    // subprotocol → custom headers.
+    if compress {
+        r.push_str(PMC_RESPONSE_LINE);
+    }
     if no_masking {
         r.push_str("Nats-No-Masking: true\r\n");
     }
@@ -345,10 +395,25 @@ pub fn switching_protocols_response(accept: &str, no_masking: bool) -> Vec<u8> {
 // Frame codec
 // ---------------------------------------------------------------------------
 
-/// Append a server frame header + payload (never masked, never RSV1 —
-/// Go's wsFillFrameHeader with useMasking=false, compressed=false).
+/// Append a server frame header + payload (never masked — Go's
+/// wsFillFrameHeader with useMasking=false).
 pub fn frame_into(out: &mut BytesMut, opcode: u8, payload: &[u8]) {
-    out.put_u8(FIN | opcode);
+    frame_full_into(out, true, false, opcode, payload);
+}
+
+/// Full header control: FIN / RSV1 (compressed) / opcode — Go's
+/// wsFillFrameHeader server-side shapes (compressed first frames carry
+/// RSV1; browser-fragmented compressed messages continue with opcode 0
+/// and no RSV1).
+pub fn frame_full_into(out: &mut BytesMut, fin: bool, rsv1: bool, opcode: u8, payload: &[u8]) {
+    let mut b0 = opcode;
+    if fin {
+        b0 |= FIN;
+    }
+    if rsv1 {
+        b0 |= RSV1;
+    }
+    out.put_u8(b0);
     let l = payload.len();
     if l <= 125 {
         out.put_u8(l as u8);
@@ -366,6 +431,66 @@ pub fn build_frame(opcode: u8, payload: &[u8]) -> Bytes {
     let mut b = BytesMut::with_capacity(payload.len() + 10);
     frame_into(&mut b, opcode, payload);
     b.freeze()
+}
+
+/// Go's compression side: flate BestSpeed (level 1), sync-flush, then
+/// the 4-byte trailer (00 00 ff ff) removed — permessage-deflate with
+/// no context takeover (a fresh compressor per batch, like Go's
+/// cp.Reset(nil) after every flush).
+pub fn deflate_sync(data: &[u8]) -> Option<Vec<u8>> {
+    use flate2::{Compress, Compression, FlushCompress, Status};
+    // Raw deflate (no zlib header), level 1 = Go's flate.BestSpeed.
+    let mut c = Compress::new(Compression::new(1), false);
+    let mut out = Vec::with_capacity(data.len() + data.len() / 100 + 128);
+    loop {
+        let start = c.total_in() as usize;
+        let status = c
+            .compress_vec(&data[start..], &mut out, FlushCompress::Sync)
+            .ok()?;
+        let end = c.total_in() as usize;
+        if end >= data.len() {
+            break;
+        }
+        if matches!(status, Status::BufError) && end == start {
+            // compress_vec only uses the Vec's SPARE capacity — grow and
+            // retry (each Sync flush emits a legal empty stored block,
+            // so continuing the stream is decodable by any peer).
+            out.reserve(out.len().max(4096));
+        }
+    }
+    if out.ends_with(&[0x00, 0x00, 0xff, 0xff]) {
+        out.truncate(out.len() - 4);
+    }
+    Some(out)
+}
+
+/// Go's wsDecompressAndParse side: append compressLastBlock, inflate
+/// (raw), and cap the DECOMPRESSED size at max_payload (Go's
+/// LimitedReader(mpay+1) + total>mpay → ErrMaxPayload → ReadError).
+pub fn inflate_capped(compressed: &[u8], max_payload: usize) -> Result<Vec<u8>, &'static str> {
+    use std::io::Read;
+    let mut data = Vec::with_capacity(compressed.len() + COMPRESS_LAST_BLOCK.len());
+    data.extend_from_slice(compressed);
+    data.extend_from_slice(&COMPRESS_LAST_BLOCK);
+    let mut d = flate2::bufread::DeflateDecoder::new(&data[..]);
+    let mut out = Vec::new();
+    let mut t = (&mut d).take(max_payload as u64 + 1);
+    t.read_to_end(&mut out).map_err(|_| "inflate failed")?;
+    if out.len() > max_payload {
+        return Err("decompressed size exceeds max_payload");
+    }
+    Ok(out)
+}
+
+/// Go's wsMaxMessageSize: cap on the accumulated COMPRESSED bytes of
+/// one message.
+pub fn ws_max_message_size(max_payload: usize) -> u64 {
+    let mp = if max_payload == 0 {
+        1024 * 1024
+    } else {
+        max_payload
+    } as u64;
+    std::cmp::min(mp * MAX_MSG_PAYLOAD_MULTIPLE, MAX_MSG_PAYLOAD_LIMIT)
 }
 
 /// Go's wsCreateCloseMessage: 2-byte status + body, with the body
@@ -417,10 +542,21 @@ pub struct Deframer {
     ff: bool,
     ctrl: Vec<u8>,
     stopped: bool,
+    /// permessage-deflate was negotiated on this conn.
+    compress_negotiated: bool,
+    /// Server max_payload — the decompressed-size cap (Go's
+    /// wsDecompressAndParse LimitedReader).
+    mpay: usize,
+    /// Go's r.fc: the CURRENT message is compressed (RSV1 on its first
+    /// frame).
+    fc: bool,
+    /// Accumulated compressed bytes of the in-progress message (Go's
+    /// r.cbufs — compressed messages must be complete before inflate).
+    cbuf: Vec<u8>,
 }
 
 impl Deframer {
-    pub fn new(mask: bool) -> Self {
+    pub fn new(mask: bool, compress_negotiated: bool, max_payload: usize) -> Self {
         Deframer {
             state: DState::B0,
             opcode: 0,
@@ -436,6 +572,10 @@ impl Deframer {
             ff: true,
             ctrl: Vec::new(),
             stopped: false,
+            compress_negotiated,
+            mpay: max_payload,
+            fc: false,
+            cbuf: Vec::new(),
         }
     }
 
@@ -444,8 +584,36 @@ impl Deframer {
     }
 
     fn fatal(&mut self, out: &mut Vec<Bytes>, msg: &str) {
-        out.push(build_close(CLOSE_PROTOCOL_ERROR, msg));
+        self.fatal_status(out, CLOSE_PROTOCOL_ERROR, msg);
+    }
+
+    /// Fatal with an explicit close status: frame-level protocol errors
+    /// are {1002, msg} (Go's wsHandleProtocolError); read-path failures
+    /// (compressed-size / inflate errors → ErrMaxPayload etc.) close via
+    /// closedStateForErr → {1001, "Read Error"}.
+    fn fatal_status(&mut self, out: &mut Vec<Bytes>, status: u16, msg: &str) {
+        out.push(build_close(status, msg));
         self.stopped = true;
+    }
+
+    /// Complete a data frame that just hit rem==0: when it was the
+    /// message's FINAL frame and the message is compressed, inflate the
+    /// accumulated bytes into `rx` (Go: handle(b, fc, final) →
+    /// wsDecompressAndParse). Returns false when a limit was hit (fatal
+    /// already enqueued).
+    fn finish_message(&mut self, rx: &mut BytesMut, out: &mut Vec<Bytes>) -> bool {
+        if self.fin && self.fc {
+            match inflate_capped(&self.cbuf, self.mpay) {
+                Ok(b) => rx.extend_from_slice(&b),
+                Err(_) => {
+                    self.fatal_status(out, CLOSE_READ_ERROR, "Read Error");
+                    return false;
+                }
+            }
+            self.cbuf.clear();
+            self.fc = false;
+        }
+        true
     }
 
     /// Feed one socket chunk; returns the number of bytes consumed
@@ -468,6 +636,9 @@ impl Deframer {
                         continue;
                     }
                     DState::Data => {
+                        if !self.finish_message(rx, out) {
+                            break;
+                        }
                         self.state = DState::B0;
                         continue;
                     }
@@ -488,7 +659,7 @@ impl Deframer {
                         self.fatal(out, "RSV2 and RSV3 must be clear");
                         break;
                     }
-                    if self.rsv1 {
+                    if self.rsv1 && !self.compress_negotiated {
                         self.fatal(
                             out,
                             "compressed frame received without negotiated permessage-deflate",
@@ -541,14 +712,18 @@ impl Deframer {
                                 break;
                             }
                             self.ff = self.fin;
+                            // Go's r.fc: the message is compressed when
+                            // its FIRST frame carries RSV1.
+                            self.fc = self.rsv1;
                             self.rem = rem7;
                             self.state = self.len_state(rem7);
                         }
                         OP_CONT => {
                             // The compressed bit is only valid on the
-                            // first frame (checked via rsv1 above); ff
-                            // must be false (a message is in progress).
-                            if self.ff {
+                            // first frame (Go: `r.ff || compressed` →
+                            // "invalid continuation frame"); ff must be
+                            // false (a message is in progress).
+                            if self.ff || self.rsv1 {
                                 self.fatal(out, "invalid continuation frame");
                                 break;
                             }
@@ -604,7 +779,25 @@ impl Deframer {
                 }
                 DState::Data => {
                     let n = std::cmp::min(data.len() - i, self.rem as usize);
-                    if self.mask {
+                    if self.fc {
+                        // Compressed message: accumulate (capped at
+                        // Go's wsMaxMessageSize) — inflate happens when
+                        // the final frame completes.
+                        let cap = ws_max_message_size(self.mpay) as usize;
+                        if self.cbuf.len() + n > cap {
+                            self.fatal_status(out, CLOSE_READ_ERROR, "Read Error");
+                            break;
+                        }
+                        if self.mask {
+                            for k in 0..n {
+                                self.cbuf
+                                    .push(data[i + k] ^ self.mkey[(self.mkpos + k) & 3]);
+                            }
+                            self.mkpos = (self.mkpos + n) & 3;
+                        } else {
+                            self.cbuf.extend_from_slice(&data[i..i + n]);
+                        }
+                    } else if self.mask {
                         for k in 0..n {
                             rx.put_u8(data[i + k] ^ self.mkey[(self.mkpos + k) & 3]);
                         }
@@ -615,6 +808,9 @@ impl Deframer {
                     i += n;
                     self.rem -= n as u64;
                     if self.rem == 0 {
+                        if !self.finish_message(rx, out) {
+                            break;
+                        }
                         self.state = DState::B0;
                     }
                 }
@@ -760,14 +956,19 @@ pub struct WsStream<S> {
     close_sent: bool,
     eof: bool,
     browser: bool,
+    /// permessage-deflate negotiated — outbound batches over the
+    /// threshold go out compressed (Go: ws.compress).
+    compress: bool,
+    /// Safari: compressed frames are NOT fragmented (Go: ws.nocompfrag).
+    nocompfrag: bool,
     hint: Arc<WsCloseHint>,
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
-    pub fn new(inner: S, browser: bool, mask_read: bool, hint: Arc<WsCloseHint>) -> Self {
+    pub fn new(inner: S, params: &WsParams, max_payload: usize, hint: Arc<WsCloseHint>) -> Self {
         WsStream {
             inner,
-            defr: Deframer::new(mask_read),
+            defr: Deframer::new(params.mask_read, params.compress, max_payload),
             rx: BytesMut::new(),
             scratch: vec![0u8; 16 * 1024],
             outbox: Vec::new(),
@@ -776,7 +977,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
             stage_len: 0,
             close_sent: false,
             eof: false,
-            browser,
+            browser: params.browser,
+            compress: params.compress,
+            nocompfrag: params.nocompfrag,
             hint,
         }
     }
@@ -815,6 +1018,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
     }
 
     fn stage_data(&mut self, data: &[u8]) {
+        // Go's wsCollapsePtoNB: with compression negotiated, batches
+        // over the threshold go out as ONE RSV1 frame (or, for browser
+        // conns, as first+continuation fragments of the compressed
+        // bytes); small batches stay uncompressed.
+        if self.compress && data.len() > COMPRESS_THRESHOLD {
+            if let Some(c) = deflate_sync(data) {
+                if self.browser && !self.nocompfrag && c.len() > BROWSER_FRAME_SIZE {
+                    let n = c.len();
+                    let mut off = 0usize;
+                    let mut first = true;
+                    while off < n {
+                        let end = std::cmp::min(off + BROWSER_FRAME_SIZE, n);
+                        let fin = end == n;
+                        frame_full_into(
+                            &mut self.tx,
+                            fin,
+                            first, // RSV1 only on the first frame
+                            if first { OP_BIN } else { OP_CONT },
+                            &c[off..end],
+                        );
+                        off = end;
+                        first = false;
+                    }
+                } else {
+                    frame_full_into(&mut self.tx, true, true, OP_BIN, &c);
+                }
+                return;
+            }
+            // Compression failure: fall through to the uncompressed path.
+        }
         if self.browser && data.len() > BROWSER_FRAME_SIZE {
             // Go's mfs path: each <=4096-byte chunk becomes its own
             // complete (FIN) binary frame.
@@ -955,7 +1188,12 @@ async fn ws_handshake<S: AsyncRead + AsyncWrite + Unpin>(
             return Ok(None);
         }
     };
-    match validate_upgrade(&req, &extra, server.opts.mqtt_listen.is_some()) {
+    match validate_upgrade(
+        &req,
+        &extra,
+        server.opts.mqtt_listen.is_some(),
+        server.opts.websocket_compression,
+    ) {
         Err(HttpError {
             status,
             reason,
@@ -970,7 +1208,8 @@ async fn ws_handshake<S: AsyncRead + AsyncWrite + Unpin>(
             Ok(None)
         }
         Ok((params, kind)) => {
-            let resp = switching_protocols_response(&params.accept, !params.mask_read);
+            let resp =
+                switching_protocols_response(&params.accept, params.compress, !params.mask_read);
             stream.write_all(&resp).await?;
             stream.flush().await?;
             Ok(Some((params, kind)))
@@ -991,7 +1230,7 @@ pub(crate) async fn accept_ws<S>(
     match ws_handshake(&server, &mut stream).await {
         Ok(Some((params, WsKind::Client))) => {
             let hint = WsCloseHint::new();
-            let ws = WsStream::new(stream, params.browser, params.mask_read, Arc::clone(&hint));
+            let ws = WsStream::new(stream, &params, server.opts.max_payload, Arc::clone(&hint));
             crate::client::run_ws_session(server, ws, cid, addr, hint).await;
         }
         Ok(Some((_, kind))) => {
@@ -1130,7 +1369,7 @@ mod tests {
 
     #[test]
     fn deframe_masked_binary() {
-        let mut d = Deframer::new(true);
+        let mut d = Deframer::new(true, false, 1024 * 1024);
         let f = masked_frame(OP_BIN, true, b"PING\r\n", [1, 2, 3, 4]);
         let (rx, out) = feed_all(&mut d, &f);
         assert_eq!(&rx[..], b"PING\r\n");
@@ -1139,7 +1378,7 @@ mod tests {
 
     #[test]
     fn deframe_unmasked_rejected() {
-        let mut d = Deframer::new(true);
+        let mut d = Deframer::new(true, false, 1024 * 1024);
         // Server-style (unmasked) frame arriving from the client.
         let f = build_frame(OP_BIN, b"PING\r\n");
         let (_, out) = feed_all(&mut d, &f);
@@ -1153,7 +1392,7 @@ mod tests {
 
     #[test]
     fn deframe_no_masking_negotiated() {
-        let mut d = Deframer::new(false);
+        let mut d = Deframer::new(false, false, 1024 * 1024);
         let f = build_frame(OP_BIN, b"PING\r\n");
         let (rx, _) = feed_all(&mut d, &f);
         assert_eq!(&rx[..], b"PING\r\n");
@@ -1161,7 +1400,7 @@ mod tests {
 
     #[test]
     fn deframe_fragmented_message_streams() {
-        let mut d = Deframer::new(true);
+        let mut d = Deframer::new(true, false, 1024 * 1024);
         let f1 = masked_frame(OP_BIN, false, b"PUB a ", [9, 9, 9, 9]);
         let f2 = masked_frame(OP_CONT, true, b"3\r\nxyz\r\n", [1, 1, 1, 1]);
         let (rx, _) = feed_all(&mut d, &f1);
@@ -1173,7 +1412,7 @@ mod tests {
 
     #[test]
     fn deframe_new_message_before_final_rejected() {
-        let mut d = Deframer::new(true);
+        let mut d = Deframer::new(true, false, 1024 * 1024);
         let f1 = masked_frame(OP_BIN, false, b"part", [2, 2, 2, 2]);
         let f2 = masked_frame(OP_BIN, true, b"next", [2, 2, 2, 2]);
         let mut both = f1;
@@ -1191,7 +1430,7 @@ mod tests {
 
     #[test]
     fn deframe_ping_pongs_and_close_echoes() {
-        let mut d = Deframer::new(true);
+        let mut d = Deframer::new(true, false, 1024 * 1024);
         let f = masked_frame(OP_PING, true, b"12345", [7, 7, 7, 7]);
         let (_, out) = feed_all(&mut d, &f);
         assert_eq!(out, vec![build_frame(OP_PONG, b"12345")]);
@@ -1207,7 +1446,7 @@ mod tests {
 
     #[test]
     fn deframe_close_no_status_echoes_empty() {
-        let mut d = Deframer::new(true);
+        let mut d = Deframer::new(true, false, 1024 * 1024);
         let f = masked_frame(OP_CLOSE, true, b"", [3, 3, 3, 3]);
         let (_, out) = feed_all(&mut d, &f);
         assert!(d.stopped());
@@ -1216,7 +1455,7 @@ mod tests {
 
     #[test]
     fn deframe_close_one_byte_rejected() {
-        let mut d = Deframer::new(true);
+        let mut d = Deframer::new(true, false, 1024 * 1024);
         let f = masked_frame(OP_CLOSE, true, b"x", [3, 3, 3, 3]);
         let (_, out) = feed_all(&mut d, &f);
         assert_eq!(
@@ -1227,7 +1466,7 @@ mod tests {
 
     #[test]
     fn deframe_invalid_close_status() {
-        let mut d = Deframer::new(true);
+        let mut d = Deframer::new(true, false, 1024 * 1024);
         let f = masked_frame(OP_CLOSE, true, &500u16.to_be_bytes(), [3, 3, 3, 3]);
         let (_, out) = feed_all(&mut d, &f);
         assert_eq!(
@@ -1239,7 +1478,7 @@ mod tests {
     #[test]
     fn deframe_control_frame_checks() {
         // Not final.
-        let mut d = Deframer::new(true);
+        let mut d = Deframer::new(true, false, 1024 * 1024);
         let f = masked_frame(OP_PING, false, b"x", [1, 2, 3, 4]);
         let (_, out) = feed_all(&mut d, &f);
         assert_eq!(
@@ -1250,7 +1489,7 @@ mod tests {
             )
         );
         // Unknown opcode.
-        let mut d = Deframer::new(true);
+        let mut d = Deframer::new(true, false, 1024 * 1024);
         let f = masked_frame(5, true, b"", [1, 2, 3, 4]);
         let (_, out) = feed_all(&mut d, &f);
         assert_eq!(
@@ -1258,7 +1497,7 @@ mod tests {
             build_close(CLOSE_PROTOCOL_ERROR, "unknown opcode 5")
         );
         // RSV2 set.
-        let mut d = Deframer::new(true);
+        let mut d = Deframer::new(true, false, 1024 * 1024);
         let mut f = masked_frame(OP_BIN, true, b"hi", [1, 2, 3, 4]);
         f[0] |= 0x20;
         let (_, out) = feed_all(&mut d, &f);
@@ -1267,7 +1506,7 @@ mod tests {
             build_close(CLOSE_PROTOCOL_ERROR, "RSV2 and RSV3 must be clear")
         );
         // RSV1 (compression) without negotiation.
-        let mut d = Deframer::new(true);
+        let mut d = Deframer::new(true, false, 1024 * 1024);
         let mut f = masked_frame(OP_BIN, true, b"hi", [1, 2, 3, 4]);
         f[0] |= RSV1;
         let (_, out) = feed_all(&mut d, &f);
@@ -1282,7 +1521,7 @@ mod tests {
 
     #[test]
     fn deframe_split_across_feeds() {
-        let mut d = Deframer::new(true);
+        let mut d = Deframer::new(true, false, 1024 * 1024);
         let f = masked_frame(OP_BIN, true, b"SUB foo.bar 1\r\n", [5, 6, 7, 8]);
         let mut rx = BytesMut::new();
         let mut out = Vec::new();
@@ -1296,7 +1535,7 @@ mod tests {
 
     #[test]
     fn deframe_extended_length_and_rolling_mask() {
-        let mut d = Deframer::new(true);
+        let mut d = Deframer::new(true, false, 1024 * 1024);
         let payload = vec![b'z'; 1000];
         let f = masked_frame(OP_BIN, true, &payload, [0xAA, 0xBB, 0xCC, 0xDD]);
         // Feed in odd-sized chunks so the rolling mask key position is
@@ -1331,7 +1570,7 @@ mod tests {
 
     #[test]
     fn handshake_validation_order() {
-        let (p, kind) = validate_upgrade(&req(GOOD), &[], false).unwrap();
+        let (p, kind) = validate_upgrade(&req(GOOD), &[], false, false).unwrap();
         assert!(p.mask_read && !p.browser);
         assert_eq!(p.accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
         assert_eq!(kind, WsKind::Client);
@@ -1340,17 +1579,22 @@ mod tests {
         let mut h = GOOD.to_vec();
         h.push(("Nats-No-Masking", "true"));
         h.push(("User-Agent", "Mozilla/5.0 (X11)"));
-        let (p, _) = validate_upgrade(&req(&h), &[], false).unwrap();
+        let (p, _) = validate_upgrade(&req(&h), &[], false, false).unwrap();
         assert!(!p.mask_read && p.browser);
 
         let mut r = req(GOOD);
         r.method = "POST".to_string();
-        assert_eq!(validate_upgrade(&r, &[], false).unwrap_err().status, 405);
+        assert_eq!(
+            validate_upgrade(&r, &[], false, false).unwrap_err().status,
+            405
+        );
 
         let mut h = GOOD.to_vec();
         h.retain(|(n, _)| *n != "Host");
         assert_eq!(
-            validate_upgrade(&req(&h), &[], false).unwrap_err().status,
+            validate_upgrade(&req(&h), &[], false, false)
+                .unwrap_err()
+                .status,
             400
         );
 
@@ -1362,12 +1606,17 @@ mod tests {
                 .retain(|(n, v)| !(n == "upgrade" && v == "websocket"));
             r
         };
-        assert_eq!(validate_upgrade(&r, &[], false).unwrap_err().status, 400);
+        assert_eq!(
+            validate_upgrade(&r, &[], false, false).unwrap_err().status,
+            400
+        );
 
         let mut h = GOOD.to_vec();
         h.retain(|(n, _)| *n != "Sec-WebSocket-Key");
         assert_eq!(
-            validate_upgrade(&req(&h), &[], false).unwrap_err().status,
+            validate_upgrade(&req(&h), &[], false, false)
+                .unwrap_err()
+                .status,
             400
         );
 
@@ -1375,20 +1624,24 @@ mod tests {
         h.retain(|(n, _)| *n != "Sec-WebSocket-Key");
         h.push(("Sec-WebSocket-Key", "not-base64!!"));
         assert_eq!(
-            validate_upgrade(&req(&h), &[], false).unwrap_err().status,
+            validate_upgrade(&req(&h), &[], false, false)
+                .unwrap_err()
+                .status,
             400
         );
 
         let mut h = GOOD.to_vec();
         h.retain(|(n, _)| *n != "Sec-WebSocket-Version");
         assert_eq!(
-            validate_upgrade(&req(&h), &[], false).unwrap_err().status,
+            validate_upgrade(&req(&h), &[], false, false)
+                .unwrap_err()
+                .status,
             400
         );
 
         // Pipelined data behind the request head.
         assert_eq!(
-            validate_upgrade(&req(GOOD), b"SUB x 1\r\n", false)
+            validate_upgrade(&req(GOOD), b"SUB x 1\r\n", false, false)
                 .unwrap_err()
                 .reason,
             "client sent data before handshake is complete"
@@ -1399,17 +1652,26 @@ mod tests {
     fn handshake_paths_and_mqtt_gate() {
         let mut r = req(GOOD);
         r.path = "/leafnode".to_string();
-        assert_eq!(validate_upgrade(&r, &[], false).unwrap().1, WsKind::Leaf);
+        assert_eq!(
+            validate_upgrade(&r, &[], false, false).unwrap().1,
+            WsKind::Leaf
+        );
         let mut r = req(GOOD);
         r.path = "/mqtt".to_string();
-        let e = validate_upgrade(&r, &[], false).unwrap_err();
+        let e = validate_upgrade(&r, &[], false, false).unwrap_err();
         assert_eq!(e.status, 404);
         assert_eq!(e.reason, "mqtt websocket endpoint not enabled");
-        assert_eq!(validate_upgrade(&r, &[], true).unwrap().1, WsKind::Mqtt);
+        assert_eq!(
+            validate_upgrade(&r, &[], true, false).unwrap().1,
+            WsKind::Mqtt
+        );
         // Query strings do not affect the suffix match.
         let mut r = req(GOOD);
         r.path = "/leafnode?jwt=x".to_string();
-        assert_eq!(validate_upgrade(&r, &[], false).unwrap().1, WsKind::Leaf);
+        assert_eq!(
+            validate_upgrade(&r, &[], false, false).unwrap().1,
+            WsKind::Leaf
+        );
     }
 
     #[test]
@@ -1419,5 +1681,268 @@ mod tests {
         assert_eq!(r.method, "GET");
         assert!(r.contains_token("connection", "Upgrade"));
         assert_eq!(r.get("sec-websocket-key"), Some("abc"));
+    }
+
+    // ------------------------------------------------------------------
+    // B31: permessage-deflate
+    // ------------------------------------------------------------------
+
+    fn masked_frame_rsv(
+        opcode: u8,
+        fin: bool,
+        rsv1: bool,
+        payload: &[u8],
+        key: [u8; 4],
+    ) -> Vec<u8> {
+        let mut f = Vec::new();
+        f.push((if fin { FIN } else { 0 }) | (if rsv1 { RSV1 } else { 0 }) | opcode);
+        let l = payload.len();
+        f.push(MASK | if l <= 125 { l as u8 } else { 126 });
+        if l > 125 {
+            f.extend_from_slice(&(l as u16).to_be_bytes());
+        }
+        f.extend_from_slice(&key);
+        for (i, b) in payload.iter().enumerate() {
+            f.push(b ^ key[i & 3]);
+        }
+        f
+    }
+
+    #[test]
+    fn compression_negotiation() {
+        // Server disabled → never negotiated, even when offered.
+        let mut h = GOOD.to_vec();
+        h.push((
+            "Sec-WebSocket-Extensions",
+            "permessage-deflate; client_max_window_bits",
+        ));
+        let (p, _) = validate_upgrade(&req(&h), &[], false, false).unwrap();
+        assert!(!p.compress);
+        // Server enabled + client offers (params ignored, Go's
+        // checkPMCOnly) → negotiated; Safari flag combo detected.
+        let (p, _) = validate_upgrade(&req(&h), &[], false, true).unwrap();
+        assert!(p.compress && !p.nocompfrag);
+        // Server enabled but client does NOT offer → not negotiated.
+        let (p, _) = validate_upgrade(&req(GOOD), &[], false, true).unwrap();
+        assert!(!p.compress);
+        // The 101 response carries Go's exact extension line.
+        let resp = String::from_utf8(switching_protocols_response("acc", true, false)).unwrap();
+        assert!(resp.contains(PMC_RESPONSE_LINE.trim_end()), "{}", resp);
+        let resp = String::from_utf8(switching_protocols_response("acc", false, false)).unwrap();
+        assert!(!resp.contains("Sec-WebSocket-Extensions"), "{}", resp);
+        // Safari: compress + Version/ + Safari/ → nocompfrag.
+        let mut h2 = h.clone();
+        h2.push((
+            "User-Agent",
+            "Mozilla/5.0 (Macintosh) Version/17.0 Safari/605.1.15",
+        ));
+        let (p, _) = validate_upgrade(&req(&h2), &[], false, true).unwrap();
+        assert!(p.compress && p.browser && p.nocompfrag);
+    }
+
+    #[test]
+    fn deflate_inflate_roundtrip() {
+        let data = b"CONNECT {\"verbose\":false}\r\nSUB foo.bar 1\r\nPING\r\n".repeat(4);
+        let c = deflate_sync(&data).unwrap();
+        assert!(c.len() < data.len(), "should compress: {}", c.len());
+        assert!(!c.ends_with(&[0x00, 0x00, 0xff, 0xff]), "trailer stripped");
+        let back = inflate_capped(&c, 1024 * 1024).unwrap();
+        assert_eq!(back, data);
+    }
+
+    #[test]
+    fn inflate_cap_enforced() {
+        let data = vec![b'A'; 1000];
+        let c = deflate_sync(&data).unwrap();
+        assert!(inflate_capped(&c, 999).is_err());
+        assert!(inflate_capped(&c, 1000).is_ok());
+    }
+
+    #[test]
+    fn deframe_compressed_message() {
+        let payload = b"PUB sz.comp 5\r\nhello\r\nPING\r\n".repeat(6);
+        let c = deflate_sync(&payload).unwrap();
+        let f = masked_frame_rsv(OP_BIN, true, true, &c, [4, 3, 2, 1]);
+        let mut d = Deframer::new(true, true, 1024 * 1024);
+        let (rx, out) = feed_all(&mut d, &f);
+        assert_eq!(&rx[..], &payload[..]);
+        assert!(out.is_empty() && !d.stopped());
+    }
+
+    #[test]
+    fn deframe_compressed_fragmented() {
+        let payload = b"SUB some.subject 1\r\nPING\r\n".repeat(8);
+        let c = deflate_sync(&payload).unwrap();
+        let mid = c.len() / 2;
+        let f1 = masked_frame_rsv(OP_BIN, false, true, &c[..mid], [1, 2, 3, 4]);
+        let f2 = masked_frame_rsv(OP_CONT, true, false, &c[mid..], [5, 6, 7, 8]);
+        let mut d = Deframer::new(true, true, 1024 * 1024);
+        let mut rx = BytesMut::new();
+        let mut out = Vec::new();
+        d.feed(&f1, &mut rx, &mut out);
+        assert!(rx.is_empty(), "inflate waits for the final frame");
+        d.feed(&f2, &mut rx, &mut out);
+        assert_eq!(&rx[..], &payload[..]);
+        assert!(!d.stopped());
+    }
+
+    #[test]
+    fn deframe_compressed_over_mpay_closes_1001() {
+        // Decompressed size exceeds max_payload → Go: ErrMaxPayload →
+        // closedStateForErr → {1001, "Read Error"}.
+        let payload = vec![b'B'; 500];
+        let c = deflate_sync(&payload).unwrap();
+        let f = masked_frame_rsv(OP_BIN, true, true, &c, [9, 9, 9, 9]);
+        let mut d = Deframer::new(true, true, 100);
+        let (_, out) = feed_all(&mut d, &f);
+        assert!(d.stopped());
+        assert_eq!(out[0], build_close(CLOSE_READ_ERROR, "Read Error"));
+    }
+
+    #[test]
+    fn deframe_rsv1_on_continuation_rejected() {
+        let c = deflate_sync(b"some compressed bytes here").unwrap();
+        let mid = c.len() / 2;
+        let f1 = masked_frame_rsv(OP_BIN, false, true, &c[..mid], [1, 1, 1, 1]);
+        let f2 = masked_frame_rsv(OP_CONT, true, true, &c[mid..], [2, 2, 2, 2]);
+        let mut d = Deframer::new(true, true, 1024 * 1024);
+        let mut both = f1;
+        both.extend_from_slice(&f2);
+        let (_, out) = feed_all(&mut d, &both);
+        assert!(d.stopped());
+        assert_eq!(
+            out[0],
+            build_close(CLOSE_PROTOCOL_ERROR, "invalid continuation frame")
+        );
+    }
+
+    #[test]
+    fn ws_max_message_size_cap() {
+        assert_eq!(ws_max_message_size(1024 * 1024), 8 * 1024 * 1024);
+        assert_eq!(ws_max_message_size(16 * 1024 * 1024), MAX_MSG_PAYLOAD_LIMIT);
+    }
+
+    /// Parse server-shaped (unmasked) frames out of a raw byte stream.
+    fn parse_frames(raw: &[u8]) -> Vec<(bool, bool, u8, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 2 <= raw.len() {
+            let b0 = raw[i];
+            let b1 = raw[i + 1];
+            let fin = b0 & FIN != 0;
+            let rsv1 = b0 & RSV1 != 0;
+            let op = b0 & 0x0F;
+            let mut len = (b1 & 0x7F) as usize;
+            let mut hdr = 2;
+            if len == 126 {
+                len = u16::from_be_bytes([raw[i + 2], raw[i + 3]]) as usize;
+                hdr = 4;
+            } else if len == 127 {
+                len = u64::from_be_bytes(raw[i + 2..i + 10].try_into().unwrap()) as usize;
+                hdr = 10;
+            }
+            if i + hdr + len > raw.len() {
+                break;
+            }
+            out.push((fin, rsv1, op, raw[i + hdr..i + hdr + len].to_vec()));
+            i += hdr + len;
+        }
+        out
+    }
+
+    fn ws_params(browser: bool, compress: bool) -> WsParams {
+        WsParams {
+            mask_read: true,
+            browser,
+            compress,
+            nocompfrag: false,
+            accept: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_stream_compresses_large_batches_only() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (a, mut b) = tokio::io::duplex(256 * 1024);
+        let mut ws = WsStream::new(a, &ws_params(false, true), 1024 * 1024, WsCloseHint::new());
+        // Small batch (<= threshold) stays UNCOMPRESSED (Go's
+        // wsCompressThreshold branch).
+        let small = vec![b'x'; 30];
+        ws.write_all(&small).await.unwrap();
+        // Large batch goes out as ONE RSV1 binary frame.
+        let big = b"MSG subject sid payload\r\n".repeat(20);
+        ws.write_all(&big).await.unwrap();
+        ws.flush().await.unwrap();
+        let mut raw = vec![0u8; 64 * 1024];
+        let n = b.read(&mut raw).await.unwrap();
+        let frames = parse_frames(&raw[..n]);
+        assert_eq!(
+            frames.len(),
+            2,
+            "{:?}",
+            frames.iter().map(|f| f.2).collect::<Vec<_>>()
+        );
+        assert!(!frames[0].1 && frames[0].2 == OP_BIN && frames[0].3 == small);
+        assert!(
+            frames[1].0 && frames[1].1 && frames[1].2 == OP_BIN,
+            "big frame must be FIN+RSV1+BIN"
+        );
+        let back = inflate_capped(&frames[1].3, 1024 * 1024).unwrap();
+        assert_eq!(back, big);
+    }
+
+    #[tokio::test]
+    async fn ws_stream_browser_compressed_fragmentation() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (a, mut b) = tokio::io::duplex(512 * 1024);
+        let mut ws = WsStream::new(
+            a,
+            &ws_params(true, true),
+            8 * 1024 * 1024,
+            WsCloseHint::new(),
+        );
+        // Incompressible data → the compressed form still exceeds 4096
+        // → Go's compressed mfs path: BIN+RSV1 first, continuation
+        // frames after, FIN on the last.
+        let mut data = vec![0u8; 20 * 1024];
+        let mut s = 12345u32;
+        for byte in data.iter_mut() {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            *byte = (s >> 24) as u8;
+        }
+        ws.write_all(&data).await.unwrap();
+        ws.flush().await.unwrap();
+        let mut raw = vec![0u8; 128 * 1024];
+        let mut filled = 0;
+        while filled < raw.len() {
+            match b.read(&mut raw[filled..]).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => filled += n,
+            }
+            if parse_frames(&raw[..filled]).iter().any(|f| f.0) {
+                // saw a FIN frame — check if the stream is complete by
+                // trying a nonblocking-ish extra read with a short poll
+                break;
+            }
+        }
+        let frames = parse_frames(&raw[..filled]);
+        assert!(
+            frames.len() >= 3,
+            "expected fragmented frames, got {}",
+            frames.len()
+        );
+        assert!(frames[0].1 && frames[0].2 == OP_BIN, "first: BIN+RSV1");
+        assert!(!frames[0].0, "first fragment must not be FIN");
+        for f in &frames[1..] {
+            assert!(!f.1 && f.2 == OP_CONT, "middle frames: CONT, no RSV1");
+            assert!(f.3.len() <= BROWSER_FRAME_SIZE);
+        }
+        assert!(frames.last().unwrap().0, "last fragment carries FIN");
+        // Reassemble + inflate.
+        let mut c = Vec::new();
+        for f in &frames {
+            c.extend_from_slice(&f.3);
+        }
+        assert_eq!(inflate_capped(&c, 8 * 1024 * 1024).unwrap(), data);
     }
 }

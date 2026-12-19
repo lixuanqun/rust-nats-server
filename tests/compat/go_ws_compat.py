@@ -21,6 +21,7 @@ Usage:
 
 import argparse
 import base64
+import zlib
 import hashlib
 import json
 import socket
@@ -36,6 +37,22 @@ WS_KEY = "dGhlIHNhbXBsZSBub25jZQ=="
 EXPECTED_ACCEPT = base64.b64encode(
     hashlib.sha1(WS_KEY.encode() + WS_GUID).digest()
 ).decode()
+COMPRESS_LAST_BLOCK = bytes([0x00, 0x00, 0xFF, 0xFF, 0x01, 0x00, 0x00, 0xFF, 0xFF])
+
+
+def ws_deflate(data: bytes) -> bytes:
+    """permessage-deflate send side: raw deflate, sync flush, strip the
+    4-byte trailer (Go's wsCollapsePtoNB)."""
+    co = zlib.compressobj(1, zlib.DEFLATED, -15)
+    out = co.compress(data) + co.flush(zlib.Z_SYNC_FLUSH)
+    assert out.endswith(bytes([0x00, 0x00, 0xFF, 0xFF])), out[-4:]
+    return out[:-4]
+
+
+def ws_inflate(data: bytes) -> bytes:
+    """permessage-deflate receive side: append Go's compressLastBlock."""
+    do = zlib.decompressobj(-15)
+    return do.decompress(bytes(data) + COMPRESS_LAST_BLOCK)
 
 
 def wait_port(port: int, timeout: float = 15.0) -> bool:
@@ -125,10 +142,16 @@ class WsClient:
 
     def next_frame(self):
         """Returns (fin, opcode, payload); raises EOFError at EOF."""
+        fin, _rsv1, opcode, payload = self.next_frame_ex()
+        return fin, opcode, payload
+
+    def next_frame_ex(self):
+        """Returns (fin, rsv1, opcode, payload)."""
         while len(self.raw) < 2:
             self._fill()
         b0, b1 = self.raw[0], self.raw[1]
         fin, opcode = b0 & 0x80 != 0, b0 & 0x0F
+        rsv1 = b0 & 0x40 != 0
         assert not (b1 & 0x80), "server frame must not be masked"
         ln, hdr = b1 & 0x7F, 2
         if ln == 126:
@@ -145,21 +168,39 @@ class WsClient:
             self._fill()
         payload = self.raw[hdr:hdr + ln]
         self.raw = self.raw[hdr + ln:]
-        return fin, opcode, payload
+        return fin, rsv1, opcode, payload
 
     def read_nats_until(self, needle: str, budget: float = 5.0) -> str:
         acc = ""
+        cbuf = b""
+        in_compressed = False
         end = time.time() + budget
         while time.time() < end:
             self.s.settimeout(max(0.1, end - time.time()))
             try:
-                _fin, op, p = self.next_frame()
+                fin, rsv1, op, p = self.next_frame_ex()
             except EOFError:
                 return acc
             if op in (1, 2):
-                acc += p.decode(errors="replace")
+                if rsv1:
+                    in_compressed = True
+                    cbuf = b""
+                if in_compressed:
+                    cbuf += p
+                    if fin:
+                        acc += ws_inflate(cbuf).decode(errors="replace")
+                        in_compressed = False
+                else:
+                    acc += p.decode(errors="replace")
                 if needle in acc:
                     return acc
+            elif op == 0:
+                cbuf += p
+                if fin and in_compressed:
+                    acc += ws_inflate(cbuf).decode(errors="replace")
+                    in_compressed = False
+                    if needle in acc:
+                        return acc
             elif op == 8:
                 return acc
         raise TimeoutError(f"never saw {needle!r}; got {acc!r}")
@@ -457,6 +498,89 @@ def ws_auth_violation(ws_port: int, label: str) -> list:
     return [f"{label}: auth violation -> -ERR + close 1008"]
 
 
+def ws_compression_checks(ws_port: int, plain_port: int, label: str) -> list:
+    """permessage-deflate battery, run against both servers."""
+    checks = []
+
+    # 1. Negotiation: offering deflate to a compression-enabled server
+    #    yields Go's exact extension response line.
+    c = WsClient(ws_port)
+    head = c.handshake(headers={
+        "Sec-WebSocket-Extensions": "permessage-deflate; client_max_window_bits"})
+    assert head.startswith("HTTP/1.1 101"), head
+    assert ("Sec-WebSocket-Extensions: permessage-deflate; "
+            "server_no_context_takeover; client_no_context_takeover") in head, head
+    checks.append(f"{label}: deflate negotiation response line")
+
+    # 2. Compressed client message: CONNECT+SUB+PING in one RSV1 frame.
+    proto = ('CONNECT {"verbose":true,"proto":1}\r\n'
+             f'SUB {label}.cmp 1\r\nPING\r\n')
+    c.send_frame(2, ws_deflate(proto.encode()), fin=True, mask=True, rsv=0x40)
+    out = c.read_nats_until("PONG")
+    assert "PONG" in out, out
+    checks.append(f"{label}: compressed client message -> PONG")
+
+    # 3. A 1KB plain publish arrives as a COMPRESSED (RSV1) frame that
+    #    inflates to the MSG.
+    payload = b"k" * 1024
+    plain_pub(plain_port, f"{label}.cmp", payload)
+    saw_compressed = False
+    acc = ""
+    end = time.time() + 5
+    while f"MSG {label}.cmp" not in acc and time.time() < end:
+        c.s.settimeout(max(0.1, end - time.time()))
+        fin, rsv1, op, pl = c.next_frame_ex()
+        if op == 2 and rsv1:
+            saw_compressed = True
+            acc += ws_inflate(pl).decode(errors="replace")
+        elif op in (1, 2):
+            acc += pl.decode(errors="replace")
+    assert saw_compressed, f"1KB delivery not compressed: {acc[:120]!r}"
+    assert f"MSG {label}.cmp 1 1024\r\n" + "k" * 1024 in acc, acc[:200]
+    checks.append(f"{label}: 1KB delivery arrives RSV1-compressed")
+
+    # 4. Small batch (PONG only, <= 64B cumulative) stays plain.
+    c.send_proto("PING\r\n")
+    fin, rsv1, op, pl = c.next_frame_ex()
+    while op not in (1, 2):
+        fin, rsv1, op, pl = c.next_frame_ex()
+    assert not rsv1 and pl == b"PONG\r\n", (rsv1, pl)
+    checks.append(f"{label}: small batch stays uncompressed (threshold 64)")
+    c.close()
+
+    # 5. Decompression bomb: 2MB of zeros (> max_payload 1MB) ->
+    #    Go: ErrMaxPayload -> closedStateForErr -> {1001, "Read Error"}
+    #    (close frame races Go's teardown; rust always sends it).
+    c = WsClient(ws_port)
+    c.handshake(headers={"Sec-WebSocket-Extensions": "permessage-deflate"})
+    c.read_nats_until("INFO")
+    bomb = ws_deflate(b"\x00" * (2 * 1024 * 1024))
+    c.send_frame(2, bomb, fin=True, mask=True, rsv=0x40)
+    res = c.read_close(allow_eof=not label.startswith("R"))
+    if res is not None:
+        status, cbody = res
+        assert status == 1001 and cbody == "Read Error", (status, cbody)
+    c.close()
+    checks.append(f"{label}: decompressed-size limit -> 1001 Read Error")
+
+    # 6. No offer -> no negotiation -> RSV1 frame rejected (1002) even
+    #    though the SERVER has compression enabled.
+    c = WsClient(ws_port)
+    head = c.handshake()
+    assert "Sec-WebSocket-Extensions" not in head, head
+    c.read_nats_until("INFO")
+    c.send_frame(2, b"whatever", fin=True, mask=True, rsv=0x40)
+    res = c.read_close(allow_eof=not label.startswith("R"))
+    if res is not None:
+        status, cbody = res
+        assert status == 1002 and cbody == (
+            "compressed frame received without negotiated "
+            "permessage-deflate"), (status, cbody)
+    c.close()
+    checks.append(f"{label}: RSV1 without negotiation -> 1002")
+    return checks
+
+
 # ---------------------------------------------------------------------------
 # Server management
 # ---------------------------------------------------------------------------
@@ -475,8 +599,9 @@ def start_rust(rust_bin: str, args: list):
 
 
 def run_single(kind: str, go_bin: str, rust_bin: str, base: int,
-               auth: bool) -> tuple:
-    label = f"{kind}{'-auth' if auth else ''}"
+               auth: bool, compression: bool = False) -> tuple:
+    suffix = "-auth" if auth else ("-cmp" if compression else "")
+    label = f"{kind}{suffix}"
     client_port, ws_port = base, base + 1
     workdir = tempfile.mkdtemp(prefix="ws-compat-")
     procs = []
@@ -486,7 +611,10 @@ def run_single(kind: str, go_bin: str, rust_bin: str, base: int,
             if auth:
                 conf += 'authorization {\n  user: "u1"\n  password: "p1"\n}\n'
             conf += (f"websocket {{\n  port: {ws_port}\n  no_tls: true\n"
-                     f'  advertise: "127.0.0.1:{ws_port}"\n}}\n')
+                     f'  advertise: "127.0.0.1:{ws_port}"\n')
+            if compression:
+                conf += "  compression: true\n"
+            conf += "}\n"
             procs.append(start_go(go_bin, conf, workdir, label))
         else:
             args = ["--port", str(client_port),
@@ -495,10 +623,14 @@ def run_single(kind: str, go_bin: str, rust_bin: str, base: int,
                     "--websocket-advertise", f"127.0.0.1:{ws_port}"]
             if auth:
                 args += ["--user", "u1:p1"]
+            if compression:
+                args += ["--websocket-compression"]
             procs.append(start_rust(rust_bin, args))
         assert wait_port(client_port), f"{label}: client port never opened"
         assert wait_port(ws_port), f"{label}: ws port never opened"
         time.sleep(0.3)
+        if compression:
+            return ws_compression_checks(ws_port, client_port, label), ""
         checks, head = ws_battery(
             ws_port, client_port, label,
             user="u1" if auth else None,
@@ -638,16 +770,19 @@ def main() -> int:
     total, failed = 0, 0
     heads = {}
     plan = [
-        ("R", "rust server ws battery", False, 16400),
-        ("G", "go server ws battery (parity)", False, 16450),
-        ("RA", "rust server ws battery + auth close mapping", True, 16500),
-        ("GA", "go server ws battery + auth close mapping", True, 16550),
+        ("R", "rust server ws battery", False, False, 16400),
+        ("G", "go server ws battery (parity)", False, False, 16450),
+        ("RA", "rust server ws battery + auth close mapping", True, False, 16500),
+        ("GA", "go server ws battery + auth close mapping", True, False, 16550),
+        ("RC", "rust server permessage-deflate battery", False, True, 16700),
+        ("GC", "go server permessage-deflate battery (parity)", False, True, 16750),
     ]
-    for kind, desc, auth, base in plan:
+    for kind, desc, auth, compression, base in plan:
         print(f"--- scenario {kind}: {desc} (ports {base}+) ---", flush=True)
         try:
-            checks, head = run_single(kind, args.go, args.rust, base, auth)
-            if not auth:
+            checks, head = run_single(kind, args.go, args.rust, base, auth,
+                                      compression)
+            if not auth and not compression:
                 heads[kind[0]] = head
         except Exception as e:  # noqa: BLE001
             import traceback

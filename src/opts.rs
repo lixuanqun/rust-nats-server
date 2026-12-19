@@ -153,6 +153,11 @@ pub struct Options {
     /// when non-wildcard, else the primary local IP) with the websocket
     /// port.
     pub websocket_advertise: Option<String>,
+    /// Negotiate permessage-deflate with websocket clients that offer it
+    /// (Go's `websocket { compression: true }`; default off, matching
+    /// Go). Negotiated connections answer with Go's fixed parameters:
+    /// `server_no_context_takeover; client_no_context_takeover`.
+    pub websocket_compression: bool,
     /// Pinned peer certificate fingerprints for route TLS (Go's
     /// `cluster { tls { pinned_certs } }` → opts.Cluster.TLSPinnedCerts,
     /// enforced in doTLSHandshake on BOTH sides): lower-hex SHA-256 of
@@ -293,6 +298,7 @@ impl Default for Options {
             websocket_port: 0,
             websocket_no_tls: false,
             websocket_advertise: None,
+            websocket_compression: false,
             cluster_tls_pinned_certs: Vec::new(),
             cluster_tls_map: false,
             cluster_tls_check_known_urls: false,
