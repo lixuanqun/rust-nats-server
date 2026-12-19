@@ -208,6 +208,12 @@ client.publish("foo.bar", "hello".into()).await?;
     --websocket-compression Negotiate permessage-deflate with ws clients
                             offering it (Go's websocket compression;
                             default off, like Go)
+    --websocket-same-origin Require the ws Origin header to match the
+                            request Host (Go's websocket.same_origin)
+    --websocket-allowed-origin <URL>
+                            Allowed ws origin: absolute http(s) URL,
+                            repeatable (Go's websocket.allowed_origins;
+                            scheme+host+port match, 80/443 defaults)
 -J, --jetstream             Enable JetStream (persistent streams)
     --store-dir <DIR>       JetStream storage directory
                             (default: rust-nats-jetstream)
@@ -502,7 +508,12 @@ curl localhost:8222/accstatz  # per-account traffic (conns/leafnodes/subs,
                               #   sent+received totals with routes/leafs/
                               #   gateways breakdowns; ?unused=true includes
                               #   accounts with no local conns)
-curl localhost:8222/healthz   # liveness probe → "ok"
+curl localhost:8222/healthz   # JSON HealthStatus ({"status":"ok"});
+                              #   js-enabled[-only]/js-server-only gate on
+                              #   JetStream, account/stream/consumer check
+                              #   JS asset existence (404 + "unavailable"
+                              #   with Go's exact texts), details=true
+                              #   switches to the errors[] shape
 ```
 
 `/routez` and `/gatewayz` mirror Go's `Routez`/`Gatewayz` field-for-field
@@ -565,6 +576,18 @@ omits Go's runtime stats (cpu/mem/goroutines/go version, http_req_stats,
 slow/stale-consumer stats, config_digest, feature_flags) and its
 varz `subscriptions` count excludes Go's `$SYS` internals (no system
 account).
+
+`/healthz` mirrors Go's `healthz` (golden-compared against the live Go
+server, with and without JetStream): the JSON `HealthStatus` body in
+Go's field order, every boolean parameter decode-checked with Go's
+exact 400 texts, the parameter-combination 400 rules ("account"/"stream"
+must-not-be-empty), the `!JetStream → stop` early exit, `js-server-only`
+/ `js-enabled[-only]` gates, and the account/stream/consumer existence
+checks with Go's 404 + `"unavailable"` + UPPERCASE `errors[].type`
+details shape. Documented divergences: `leaf-remotes-connected`,
+`operators-valid` and `js-meta-only` are accepted (decode-checked) but
+not enforced, and stream/consumer checks test registry existence (Go
+also verifies on-disk recovery).
 
 ## Clustering
 
@@ -1105,9 +1128,17 @@ protocol-error close frame races its own TCP teardown (it frequently
 never reaches the wire — ours always does, which is a compatible
 superset).
 
+Origin checks follow Go's `checkOrigin` exactly (verified against the
+live server): defaults accept everything; a missing `Origin` (and
+`Sec-Websocket-Origin` fallback) header always passes (RFC 6455 §1.6);
+`--websocket-same-origin` compares scheme+host+port against the request
+Host with the listener's scheme and 80/443 port defaults;
+`--websocket-allowed-origin` entries (startup-validated with Go's exact
+error strings) match the same way; failures answer Go's 403 shape.
+
 Current limits: `/mqtt` and `/leafnode` upgrade paths
 close after the handshake (no MQTT/leaf-over-WS); the websocket-specific
-authorization block, cookie auth, same_origin/allowed_origins lists,
+authorization block, cookie auth,
 custom response headers and the server ping interval are not
 configurable (Go defaults for all of these match our fixed behavior);
 wss:// reuses the client TLS certificate pair.

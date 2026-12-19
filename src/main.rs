@@ -28,6 +28,12 @@ OPTIONS:
         --websocket-compression Negotiate permessage-deflate with ws
                                 clients offering it (Go's websocket
                                 compression; default off like Go)
+        --websocket-same-origin Require ws Origin to match the request
+                                Host (Go's websocket.same_origin)
+        --websocket-allowed-origin <URL>
+                                Allowed ws origin, absolute http(s) URL
+                                (Go's websocket.allowed_origins;
+                                repeatable)
     -m, --monitor <PORT>        Enable HTTP monitoring on PORT
                                 (/varz /connz /subsz /routez /gatewayz
                                  /leafz /accstatz /healthz)
@@ -183,6 +189,13 @@ async fn main() -> Result<()> {
     // configuration is available, use it, regardless of NoTLS").
     if opts.websocket_port != 0 && !opts.websocket_no_tls && opts.tls_cert.is_none() {
         bail!("websocket requires TLS configuration");
+    }
+    // Go's validateWebsocketOptions: every allowed origin must parse as
+    // an absolute http/https URL with a host (its exact error strings).
+    if let Err(e) =
+        rust_nats_server::websocket::parse_allowed_origins(&opts.websocket_allowed_origins)
+    {
+        bail!("{}", e);
     }
     let server = Server::new(opts);
 
@@ -381,6 +394,15 @@ fn parse_args() -> Result<Options> {
             }
             "--websocket-compression" => {
                 o.websocket_compression = true;
+            }
+            "--websocket-same-origin" => {
+                o.websocket_same_origin = true;
+            }
+            "--websocket-allowed-origin" => {
+                o.websocket_allowed_origins.push(
+                    args.next()
+                        .context("--websocket-allowed-origin requires a value")?,
+                );
             }
             "--cluster-tls-pinned-cert" => {
                 // Go's validatePinnedCerts: hex-encoded sha256 of the DER

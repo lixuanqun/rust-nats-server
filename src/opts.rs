@@ -158,6 +158,15 @@ pub struct Options {
     /// Go). Negotiated connections answer with Go's fixed parameters:
     /// `server_no_context_takeover; client_no_context_takeover`.
     pub websocket_compression: bool,
+    /// Enforce same-origin checks on the ws handshake (Go's
+    /// `websocket { same_origin: true }`): the Origin header's
+    /// scheme/host/port must equal the request's.
+    pub websocket_same_origin: bool,
+    /// Allowed ws origins (Go's `websocket { allowed_origins }`):
+    /// absolute http/https URLs; matched by scheme+host+port with
+    /// scheme-defaulted ports (80/443). Startup-validated with Go's
+    /// exact error strings.
+    pub websocket_allowed_origins: Vec<String>,
     /// Pinned peer certificate fingerprints for route TLS (Go's
     /// `cluster { tls { pinned_certs } }` → opts.Cluster.TLSPinnedCerts,
     /// enforced in doTLSHandshake on BOTH sides): lower-hex SHA-256 of
@@ -299,6 +308,8 @@ impl Default for Options {
             websocket_no_tls: false,
             websocket_advertise: None,
             websocket_compression: false,
+            websocket_same_origin: false,
+            websocket_allowed_origins: Vec::new(),
             cluster_tls_pinned_certs: Vec::new(),
             cluster_tls_map: false,
             cluster_tls_check_known_urls: false,

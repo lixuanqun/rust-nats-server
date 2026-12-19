@@ -105,9 +105,65 @@ async fn flush_barrier(
 #[tokio::test]
 async fn healthz_ok() {
     let (_, mport) = spawn_all().await;
+    // Go's healthz: JSON HealthStatus (golden-compared against the real
+    // server — the old text/plain "ok\n" body was a divergence).
     let (head, body) = http_get(mport, "/healthz").await;
     assert!(head.starts_with("HTTP/1.1 200"), "{}", head);
-    assert_eq!(body.trim(), "ok");
+    assert!(head.contains("application/json"), "{}", head);
+    assert_eq!(body, r#"{"status":"ok"}"#);
+
+    // js flags on a NON-JS server: Go stops at "!sopts.JetStream" → ok.
+    for q in [
+        "?js-enabled=true",
+        "?js-enabled-only=1",
+        "?js-server-only=1",
+        "?details=true",
+    ] {
+        let (head, body) = http_get(mport, &format!("/healthz{}", q)).await;
+        assert!(head.starts_with("HTTP/1.1 200"), "{}: {}", q, head);
+        assert_eq!(body, r#"{"status":"ok"}"#, "{}", q);
+    }
+
+    // Parameter combination rules → 400 with Go's exact JSON.
+    let (head, body) = http_get(mport, "/healthz?stream=foo").await;
+    assert!(head.starts_with("HTTP/1.1 400"), "{}", head);
+    assert_eq!(
+        body,
+        r#"{"status":"error","error":"\"account\" must not be empty when checking stream health"}"#
+    );
+    let (head, body) = http_get(mport, "/healthz?consumer=c").await;
+    assert!(head.starts_with("HTTP/1.1 400"), "{}", head);
+    assert_eq!(
+        body,
+        r#"{"status":"error","error":"\"stream\" must not be empty when checking consumer health"}"#
+    );
+    // details=true → the errors-array shape with the UPPERCASE type.
+    let (head, body) = http_get(mport, "/healthz?stream=foo&details=true").await;
+    assert!(head.starts_with("HTTP/1.1 400"), "{}", head);
+    assert_eq!(
+        body,
+        r#"{"status":"error","errors":[{"type":"BAD_REQUEST","error":"\"account\" must not be empty when checking stream health"}]}"#
+    );
+
+    // Bad booleans → Go's decodeBool 400 text for EVERY flag.
+    for p in [
+        "js-enabled",
+        "js-enabled-only",
+        "js-server-only",
+        "js-meta-only",
+        "leaf-remotes-connected",
+        "operators-valid",
+        "details",
+    ] {
+        let (head, body) = http_get(mport, &format!("/healthz?{}=maybe", p)).await;
+        assert!(head.starts_with("HTTP/1.1 400"), "{}: {}", p, head);
+        assert!(
+            body.starts_with(&format!("Error decoding boolean for '{}':", p)),
+            "{}: {}",
+            p,
+            body
+        );
+    }
 }
 
 #[tokio::test]

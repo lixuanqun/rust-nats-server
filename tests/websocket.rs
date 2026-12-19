@@ -854,3 +854,52 @@ async fn ws_compression_decompressed_limit() {
     assert_eq!(u16::from_be_bytes([p[0], p[1]]), 1001);
     assert_eq!(&p[2..], b"Read Error");
 }
+
+// ---------------------------------------------------------------------------
+// B33: origin checks (Go's checkOrigin)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ws_same_origin_enforced() {
+    let ws_port = free_port();
+    spawn_server(|o| {
+        o.websocket_port = ws_port;
+        o.websocket_same_origin = true;
+    })
+    .await;
+    // Matching origin (plain listener → http scheme, request Host is
+    // 127.0.0.1:<ws_port>) → 101.
+    let origin = format!("Origin: http://127.0.0.1:{}", ws_port);
+    let (mut ws, head) = WsClient::connect(ws_port, &[origin.as_str()]).await;
+    assert!(head.starts_with("HTTP/1.1 101"), "{}", head);
+    let _ = ws.read_nats_until("INFO").await;
+    // Missing Origin header → still accepted (Go: non-browser clients).
+    let (_ws, head) = WsClient::connect(ws_port, &[]).await;
+    assert!(head.starts_with("HTTP/1.1 101"), "{}", head);
+    // Wrong port → 403.
+    let (_ws, head) = WsClient::connect(ws_port, &["Origin: http://127.0.0.1:1"]).await;
+    assert!(head.starts_with("HTTP/1.1 403"), "{}", head);
+    // Wrong scheme → 403.
+    let bad = format!("Origin: https://127.0.0.1:{}", ws_port);
+    let (_ws, head) = WsClient::connect(ws_port, &[bad.as_str()]).await;
+    assert!(head.starts_with("HTTP/1.1 403"), "{}", head);
+}
+
+#[tokio::test]
+async fn ws_allowed_origins_enforced() {
+    let ws_port = free_port();
+    spawn_server(|o| {
+        o.websocket_port = ws_port;
+        o.websocket_allowed_origins = vec!["http://friend.example".to_string()];
+    })
+    .await;
+    // Listed origin → 101 (port defaults to 80 for http, both sides).
+    let (_ws, head) = WsClient::connect(ws_port, &["Origin: http://friend.example"]).await;
+    assert!(head.starts_with("HTTP/1.1 101"), "{}", head);
+    // Unlisted origin → 403.
+    let (_ws, head) = WsClient::connect(ws_port, &["Origin: http://evil.example"]).await;
+    assert!(head.starts_with("HTTP/1.1 403"), "{}", head);
+    // No Origin header → accepted even with a non-empty list (Go).
+    let (_ws, head) = WsClient::connect(ws_port, &[]).await;
+    assert!(head.starts_with("HTTP/1.1 101"), "{}", head);
+}

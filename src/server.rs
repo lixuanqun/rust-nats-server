@@ -172,6 +172,20 @@ pub struct WsInfoView {
     pub tls: bool,
 }
 
+/// Go's HealthzOptions — the subset /healthz acts on here (the
+/// leaf-remotes-connected / operators-valid / js-meta-only booleans are
+/// validated by the monitor layer but not enforced; see
+/// [`Server::healthz`]).
+pub struct HealthzOpts {
+    pub js_enabled: bool,
+    pub js_enabled_only: bool,
+    pub js_server_only: bool,
+    pub details: bool,
+    pub account: Option<String>,
+    pub stream: Option<String>,
+    pub consumer: Option<String>,
+}
+
 /// Which ingress/egress class a message copy traveled (drives the
 /// routes/leafs/gateways breakdown of [`AccountCounters`]).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -252,6 +266,11 @@ pub struct Server {
     /// B29: refcounted REMOTE ws URLs learned from route INFOs (Go:
     /// s.websocket.connectURLsMap).
     remote_ws_urls: RwLock<HashMap<String, u32>>,
+    /// B33: parsed --websocket-allowed-origin entries (Go:
+    /// s.websocket.allowedOrigins, built by wsSetOriginOptions). Invalid
+    /// entries are a startup error in main; direct Server::new callers
+    /// get them skipped.
+    ws_allowed_origins: Vec<crate::websocket::WsOrigin>,
     /// Go lifecycle: s.info.{ClientConnectURLs,WSConnectURLs} are only
     /// rebuilt when the LEARNED map changes (updateServerINFOAndSend-
     /// INFOToClients → updateInfo) — a standalone server (or one whose
@@ -374,6 +393,9 @@ impl Server {
             None
         };
         let own_ws_urls = own_ws_urls_for(&opts);
+        let ws_allowed_origins =
+            crate::websocket::parse_allowed_origins(&opts.websocket_allowed_origins)
+                .unwrap_or_default();
         let jwt_accounts = load_jwt_accounts(&opts);
         // Configured remotes seed the known-gateway URL map (Go's
         // gateway.remotes): gossip advertises them to new peers — with
@@ -468,6 +490,7 @@ impl Server {
             ws_view,
             own_ws_urls,
             remote_ws_urls: RwLock::new(HashMap::new()),
+            ws_allowed_origins,
             client_urls_active: std::sync::atomic::AtomicBool::new(false),
             ws_urls_active: std::sync::atomic::AtomicBool::new(false),
             routes: RwLock::new(HashMap::new()),
@@ -1140,6 +1163,12 @@ impl Server {
             return Vec::new();
         }
         self.all_ws_urls()
+    }
+
+    /// B33: the parsed --websocket-allowed-origin entries for the ws
+    /// handshake origin check (Go: s.websocket.allowedOrigins).
+    pub fn ws_allowed_origins(&self) -> &[crate::websocket::WsOrigin] {
+        &self.ws_allowed_origins
     }
 
     /// Refcount-add one contributed URL set; returns whether the SET
@@ -3063,6 +3092,150 @@ impl Server {
             "connections": conns[minoff..maxoff].to_vec(),
         })
         .to_string()
+    }
+
+    /// `/healthz` — Go's healthz(): returns (status_code, JSON body) for
+    /// the HealthStatus shape: `{"status":"ok"}` on success;
+    /// `{"status":"error"|"unavailable","error":...}` on failure (bad
+    /// parameter combos → 400 "error"; JS asset-not-found → 404 and
+    /// service-level failures → 503, both with Go's `na` =
+    /// "unavailable"); with `details=true` failures become
+    /// `{"status":"error","errors":[...]}` where each entry's "type"
+    /// marshals as the UPPERCASE name (BAD_REQUEST/ACCOUNT/STREAM/
+    /// CONSUMER/JETSTREAM — Go's HealthZErrorType.MarshalJSON).
+    /// Documented divergences: leaf-remotes-connected / operators-valid
+    /// / js-meta-only are accepted (and their booleans decode-checked)
+    /// but not enforced, and stream/consumer checks test EXISTENCE in
+    /// the registry (Go additionally verifies on-disk recovery; our JS
+    /// v0 keys streams by name in the global account only).
+    pub fn healthz(&self, o: &HealthzOpts) -> (u16, String) {
+        let ok = (200u16, "{\"status\":\"ok\"}".to_string());
+        // Bodies are assembled BY HAND in Go's struct field order —
+        // serde_json's default map sorts keys, which would reorder
+        // "status"/"error"/"errors" and break byte parity.
+        let q = |s: &str| serde_json::to_string(s).unwrap();
+        let fail = |code: u16,
+                    status: &str,
+                    typ: &str,
+                    msg: String,
+                    acc: Option<&str>,
+                    stream: Option<&str>,
+                    consumer: Option<&str>|
+         -> (u16, String) {
+            let body = if o.details {
+                let mut e = format!("{{\"type\":{}", q(typ));
+                if let Some(a) = acc {
+                    e.push_str(&format!(",\"account\":{}", q(a)));
+                }
+                if let Some(s) = stream {
+                    e.push_str(&format!(",\"stream\":{}", q(s)));
+                }
+                if let Some(c) = consumer {
+                    e.push_str(&format!(",\"consumer\":{}", q(c)));
+                }
+                e.push_str(&format!(",\"error\":{}}}", q(&msg)));
+                format!("{{\"status\":\"error\",\"errors\":[{}]}}", e)
+            } else {
+                format!("{{\"status\":{},\"error\":{}}}", q(status), q(&msg))
+            };
+            (code, body)
+        };
+
+        let account = o.account.as_deref().unwrap_or("");
+        let stream = o.stream.as_deref().unwrap_or("");
+        let consumer = o.consumer.as_deref().unwrap_or("");
+
+        // Go's parameter combination rules (400 BAD_REQUEST).
+        if account.is_empty() && !stream.is_empty() {
+            return fail(
+                400,
+                "error",
+                "BAD_REQUEST",
+                format!(
+                    "{:?} must not be empty when checking stream health",
+                    "account"
+                ),
+                None,
+                None,
+                None,
+            );
+        }
+        if stream.is_empty() && !consumer.is_empty() {
+            return fail(
+                400,
+                "error",
+                "BAD_REQUEST",
+                format!(
+                    "{:?} must not be empty when checking consumer health",
+                    "stream"
+                ),
+                None,
+                None,
+                None,
+            );
+        }
+        // readyForConnections: the monitor runs inside the live server —
+        // always ready. leaf-remotes-connected / operators-valid: no-ops
+        // (documented).
+        if o.js_server_only {
+            return ok;
+        }
+        // Go: "If JS is not enabled in the config, we stop."
+        let js = match &self.js {
+            Some(js) => js,
+            None => return ok,
+        };
+        // A configured JetStream is always enabled in our implementation
+        // (Go's isEnabled() false → 503 "JetStream not enabled" is
+        // unreachable here).
+        if o.js_enabled_only || o.js_enabled {
+            return ok;
+        }
+        // Go's single-server asset checks, reduced to registry existence
+        // (Go answers these with 404 + status "unavailable").
+        if !account.is_empty() && account != GLOBAL_ACCOUNT {
+            return fail(
+                404,
+                "unavailable",
+                "ACCOUNT",
+                format!("JetStream account {:?} not found", account),
+                Some(account),
+                None,
+                None,
+            );
+        }
+        if !stream.is_empty() {
+            let streams = js.streams.read().unwrap();
+            let Some(st) = streams.get(stream) else {
+                return fail(
+                    404,
+                    "unavailable",
+                    "STREAM",
+                    format!(
+                        "JetStream stream {:?} not found on account {:?}",
+                        stream, account
+                    ),
+                    Some(account),
+                    Some(stream),
+                    None,
+                );
+            };
+            if !consumer.is_empty() && !st.consumers.read().unwrap().contains_key(consumer) {
+                return fail(
+                    404,
+                    "unavailable",
+                    "CONSUMER",
+                    format!(
+                        "JetStream consumer {:?} not found for stream {:?} on account {:?}",
+                        consumer, stream, account
+                    ),
+                    Some(account),
+                    Some(stream),
+                    Some(consumer),
+                );
+            }
+        }
+        ok
     }
 
     /// `/subsz` — Go's Subsz shape: SublistStats fields at the top

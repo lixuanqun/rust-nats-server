@@ -238,13 +238,28 @@ pub async fn read_http_request<R: AsyncRead + Unpin>(
     }
 }
 
+/// A parsed allowed/ws origin: (scheme, lowercased host, port with the
+/// scheme default applied — Go's wsGetHostAndPort: 443 for https, 80
+/// otherwise).
+pub type WsOrigin = (String, String, String);
+
+/// Server-side configuration consulted during the upgrade (Go:
+/// opts.Websocket + the mqtt listener presence).
+pub struct WsHandshakeCfg<'a> {
+    pub mqtt_enabled: bool,
+    pub compression_enabled: bool,
+    pub same_origin: bool,
+    pub allowed_origins: &'a [WsOrigin],
+    /// The ws listener runs inside TLS (drives the same-origin scheme).
+    pub ws_tls: bool,
+}
+
 /// Go's wsUpgrade validation, in its exact order with its exact reasons.
 /// `extra`: bytes the client pipelined behind the request head.
 pub fn validate_upgrade(
     req: &HttpRequest,
     extra: &[u8],
-    mqtt_enabled: bool,
-    compression_enabled: bool,
+    cfg: &WsHandshakeCfg,
 ) -> Result<(WsParams, WsKind), HttpError> {
     let err = |status: u16, reason: &str| {
         Err(HttpError {
@@ -262,7 +277,7 @@ pub fn validate_upgrade(
     } else {
         WsKind::Client
     };
-    if kind == WsKind::Mqtt && !mqtt_enabled {
+    if kind == WsKind::Mqtt && !cfg.mqtt_enabled {
         return err(404, "mqtt websocket endpoint not enabled");
     }
     if req.method != "GET" {
@@ -292,13 +307,17 @@ pub fn validate_upgrade(
     if !req.contains_token("sec-websocket-version", "13") {
         return err(400, "invalid version");
     }
-    // Origin checks: Go's defaults (sameOrigin=false, empty allowed list)
-    // accept everything; the configurable variants are not implemented.
+    // Point 7 — origin checks (Go: s.websocket.checkOrigin; the default
+    // configuration with same_origin=false and an empty allowed list
+    // accepts everything, including requests with no Origin header).
+    if let Err(e) = check_origin(req, cfg) {
+        return err(403, &format!("origin not allowed: {}", e));
+    }
     // Compression (Go: opts.Websocket.Compression && the client offers
     // permessage-deflate — wsPMCExtensionSupport with checkPMCOnly: the
     // mere presence of the extension token suffices, its parameters are
     // ignored; the server answers with its own fixed ones).
-    let compress = compression_enabled && pmc_offered(req);
+    let compress = cfg.compression_enabled && pmc_offered(req);
     let no_masking = req.get("nats-no-masking") == Some("true");
     if !extra.is_empty() {
         // Go: hijack already happened — the conn is closed silently and
@@ -338,6 +357,116 @@ fn pmc_offered(req: &HttpRequest) -> bool {
             p.trim_matches(|c| c == ' ' || c == '\t')
                 .eq_ignore_ascii_case(PMC_EXTENSION)
         })
+}
+
+/// Go's srvWebsocket.checkOrigin. Defaults (same_origin=false, empty
+/// allowed list) accept everything; a MISSING Origin header is always
+/// accepted (RFC 6455 §1.6: non-browser clients need no origin model).
+/// Failures carry Go's exact reason strings ("not same origin" / "not
+/// in the allowed list") — they are logged; the wire shows only the 403.
+fn check_origin(req: &HttpRequest, cfg: &WsHandshakeCfg) -> Result<(), String> {
+    if !cfg.same_origin && cfg.allowed_origins.is_empty() {
+        return Ok(());
+    }
+    let origin = req
+        .get("origin")
+        .or_else(|| req.get("sec-websocket-origin"))
+        .unwrap_or("");
+    if origin.is_empty() {
+        return Ok(());
+    }
+    let (oscheme, ohost, oport) =
+        parse_origin(origin).ok_or_else(|| format!("parse {}", origin))?;
+    if cfg.same_origin {
+        // Compare against the request's Host header with the listener's
+        // scheme (Go: r.TLS decides http vs https).
+        let (rh, rp) = split_host_port(req.get("host").unwrap_or(""), cfg.ws_tls);
+        let rs = if cfg.ws_tls { "https" } else { "http" };
+        if ohost != rh || oport != rp || !oscheme.eq_ignore_ascii_case(rs) {
+            return Err("not same origin".to_string());
+        }
+        // Go continues into the allowed-list check after same-origin
+        // success (both can be configured).
+    }
+    if !cfg.allowed_origins.is_empty() {
+        let allowed = cfg
+            .allowed_origins
+            .iter()
+            .any(|(s, h, p)| *h == ohost && s.eq_ignore_ascii_case(&oscheme) && *p == oport);
+        if !allowed {
+            return Err("not in the allowed list".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Parse an absolute http/https URL into (scheme, lowercased host,
+/// port-with-scheme-default) — Go's url.ParseRequestURI +
+/// wsGetHostAndPort. Path/query/fragment are ignored (Go compares
+/// u.Host only).
+pub fn parse_origin(origin: &str) -> Option<WsOrigin> {
+    let (scheme, rest) = origin.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let hostport = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if hostport.is_empty() {
+        return None;
+    }
+    let (h, p) = split_host_port(hostport, scheme == "https");
+    Some((scheme, h, p))
+}
+
+/// Go's wsGetHostAndPort: split "host[:port]" with the scheme-based
+/// default port (tls → 443, else 80) and a lowercased host. IPv6
+/// literals keep their brackets on both sides of every comparison, so
+/// the normalization stays internally consistent.
+pub fn split_host_port(hp: &str, tls: bool) -> (String, String) {
+    let default = || {
+        (
+            hp.to_ascii_lowercase(),
+            if tls { "443" } else { "80" }.to_string(),
+        )
+    };
+    if hp.contains(']') {
+        // IPv6 literal: the port follows the closing bracket, if any.
+        return match hp.rsplit_once(':') {
+            Some((h, p)) if h.ends_with(']') => (h.to_ascii_lowercase(), p.to_string()),
+            _ => default(),
+        };
+    }
+    match hp.rsplit_once(':') {
+        Some((h, p)) => (h.to_ascii_lowercase(), p.to_string()),
+        None => default(),
+    }
+}
+
+/// Go's wsSetOriginOptions parsing with validateWebsocketOptions' exact
+/// startup errors: every entry must be an absolute http/https URL with
+/// a host.
+pub fn parse_allowed_origins(list: &[String]) -> Result<Vec<WsOrigin>, String> {
+    let mut out = Vec::with_capacity(list.len());
+    for ao in list {
+        match parse_origin(ao) {
+            Some((scheme, host, port)) if !host.is_empty() => {
+                out.push((scheme, host, port));
+            }
+            Some(_) => {
+                return Err(format!(
+                    "unable to parse allowed origin {:?}: host is required",
+                    ao
+                ))
+            }
+            None => {
+                return Err(format!(
+                    "unable to parse allowed origin {:?}: allowed origins must be absolute URLs with http or https scheme",
+                    ao
+                ))
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn status_text(status: u16) -> &'static str {
@@ -1188,12 +1317,14 @@ async fn ws_handshake<S: AsyncRead + AsyncWrite + Unpin>(
             return Ok(None);
         }
     };
-    match validate_upgrade(
-        &req,
-        &extra,
-        server.opts.mqtt_listen.is_some(),
-        server.opts.websocket_compression,
-    ) {
+    let cfg = WsHandshakeCfg {
+        mqtt_enabled: server.opts.mqtt_listen.is_some(),
+        compression_enabled: server.opts.websocket_compression,
+        same_origin: server.opts.websocket_same_origin,
+        allowed_origins: server.ws_allowed_origins(),
+        ws_tls: ws_tls_enabled(server),
+    };
+    match validate_upgrade(&req, &extra, &cfg) {
         Err(HttpError {
             status,
             reason,
@@ -1570,7 +1701,7 @@ mod tests {
 
     #[test]
     fn handshake_validation_order() {
-        let (p, kind) = validate_upgrade(&req(GOOD), &[], false, false).unwrap();
+        let (p, kind) = validate_upgrade(&req(GOOD), &[], &tcfg(false, false)).unwrap();
         assert!(p.mask_read && !p.browser);
         assert_eq!(p.accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
         assert_eq!(kind, WsKind::Client);
@@ -1579,20 +1710,22 @@ mod tests {
         let mut h = GOOD.to_vec();
         h.push(("Nats-No-Masking", "true"));
         h.push(("User-Agent", "Mozilla/5.0 (X11)"));
-        let (p, _) = validate_upgrade(&req(&h), &[], false, false).unwrap();
+        let (p, _) = validate_upgrade(&req(&h), &[], &tcfg(false, false)).unwrap();
         assert!(!p.mask_read && p.browser);
 
         let mut r = req(GOOD);
         r.method = "POST".to_string();
         assert_eq!(
-            validate_upgrade(&r, &[], false, false).unwrap_err().status,
+            validate_upgrade(&r, &[], &tcfg(false, false))
+                .unwrap_err()
+                .status,
             405
         );
 
         let mut h = GOOD.to_vec();
         h.retain(|(n, _)| *n != "Host");
         assert_eq!(
-            validate_upgrade(&req(&h), &[], false, false)
+            validate_upgrade(&req(&h), &[], &tcfg(false, false))
                 .unwrap_err()
                 .status,
             400
@@ -1607,14 +1740,16 @@ mod tests {
             r
         };
         assert_eq!(
-            validate_upgrade(&r, &[], false, false).unwrap_err().status,
+            validate_upgrade(&r, &[], &tcfg(false, false))
+                .unwrap_err()
+                .status,
             400
         );
 
         let mut h = GOOD.to_vec();
         h.retain(|(n, _)| *n != "Sec-WebSocket-Key");
         assert_eq!(
-            validate_upgrade(&req(&h), &[], false, false)
+            validate_upgrade(&req(&h), &[], &tcfg(false, false))
                 .unwrap_err()
                 .status,
             400
@@ -1624,7 +1759,7 @@ mod tests {
         h.retain(|(n, _)| *n != "Sec-WebSocket-Key");
         h.push(("Sec-WebSocket-Key", "not-base64!!"));
         assert_eq!(
-            validate_upgrade(&req(&h), &[], false, false)
+            validate_upgrade(&req(&h), &[], &tcfg(false, false))
                 .unwrap_err()
                 .status,
             400
@@ -1633,7 +1768,7 @@ mod tests {
         let mut h = GOOD.to_vec();
         h.retain(|(n, _)| *n != "Sec-WebSocket-Version");
         assert_eq!(
-            validate_upgrade(&req(&h), &[], false, false)
+            validate_upgrade(&req(&h), &[], &tcfg(false, false))
                 .unwrap_err()
                 .status,
             400
@@ -1641,7 +1776,7 @@ mod tests {
 
         // Pipelined data behind the request head.
         assert_eq!(
-            validate_upgrade(&req(GOOD), b"SUB x 1\r\n", false, false)
+            validate_upgrade(&req(GOOD), b"SUB x 1\r\n", &tcfg(false, false))
                 .unwrap_err()
                 .reason,
             "client sent data before handshake is complete"
@@ -1653,23 +1788,23 @@ mod tests {
         let mut r = req(GOOD);
         r.path = "/leafnode".to_string();
         assert_eq!(
-            validate_upgrade(&r, &[], false, false).unwrap().1,
+            validate_upgrade(&r, &[], &tcfg(false, false)).unwrap().1,
             WsKind::Leaf
         );
         let mut r = req(GOOD);
         r.path = "/mqtt".to_string();
-        let e = validate_upgrade(&r, &[], false, false).unwrap_err();
+        let e = validate_upgrade(&r, &[], &tcfg(false, false)).unwrap_err();
         assert_eq!(e.status, 404);
         assert_eq!(e.reason, "mqtt websocket endpoint not enabled");
         assert_eq!(
-            validate_upgrade(&r, &[], true, false).unwrap().1,
+            validate_upgrade(&r, &[], &tcfg(true, false)).unwrap().1,
             WsKind::Mqtt
         );
         // Query strings do not affect the suffix match.
         let mut r = req(GOOD);
         r.path = "/leafnode?jwt=x".to_string();
         assert_eq!(
-            validate_upgrade(&r, &[], false, false).unwrap().1,
+            validate_upgrade(&r, &[], &tcfg(false, false)).unwrap().1,
             WsKind::Leaf
         );
     }
@@ -1681,6 +1816,103 @@ mod tests {
         assert_eq!(r.method, "GET");
         assert!(r.contains_token("connection", "Upgrade"));
         assert_eq!(r.get("sec-websocket-key"), Some("abc"));
+    }
+
+    /// Default test handshake config (no origin restrictions).
+    fn tcfg(mqtt: bool, compression: bool) -> WsHandshakeCfg<'static> {
+        WsHandshakeCfg {
+            mqtt_enabled: mqtt,
+            compression_enabled: compression,
+            same_origin: false,
+            allowed_origins: &[],
+            ws_tls: false,
+        }
+    }
+
+    #[test]
+    fn origin_default_accepts_everything() {
+        // No restrictions: any origin (or none) passes — Go's default.
+        let mut h = GOOD.to_vec();
+        h.push(("Origin", "http://evil.example:1234"));
+        assert!(validate_upgrade(&req(&h), &[], &tcfg(false, false)).is_ok());
+        assert!(validate_upgrade(&req(GOOD), &[], &tcfg(false, false)).is_ok());
+    }
+
+    #[test]
+    fn origin_same_origin_rule() {
+        let mut cfg = tcfg(false, false);
+        cfg.same_origin = true;
+        // Request Host is 127.0.0.1:14333 (see req()); listener plain
+        // (ws_tls=false → scheme must be http, default port 80 rules).
+        let mut h = GOOD.to_vec();
+        h.push(("Origin", "http://127.0.0.1:14333"));
+        assert!(validate_upgrade(&req(&h), &[], &cfg).is_ok());
+        // Missing Origin → accepted (RFC 6455 non-browser rule).
+        assert!(validate_upgrade(&req(GOOD), &[], &cfg).is_ok());
+        // Wrong port / scheme / host → 403 with Go's reason.
+        let mut h = GOOD.to_vec();
+        h.push(("Origin", "http://127.0.0.1:9999"));
+        let e = validate_upgrade(&req(&h), &[], &cfg).unwrap_err();
+        assert_eq!(e.status, 403);
+        assert_eq!(e.reason, "origin not allowed: not same origin");
+        let mut h = GOOD.to_vec();
+        h.push(("Origin", "https://127.0.0.1:14333"));
+        assert_eq!(
+            validate_upgrade(&req(&h), &[], &cfg).unwrap_err().reason,
+            "origin not allowed: not same origin"
+        );
+    }
+
+    #[test]
+    fn origin_allowed_list_rule() {
+        let allowed = parse_allowed_origins(&[
+            "http://ok.example".to_string(),
+            "https://secure.example:8443".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            allowed[0],
+            ("http".into(), "ok.example".into(), "80".into())
+        );
+        assert_eq!(
+            allowed[1],
+            ("https".into(), "secure.example".into(), "8443".into())
+        );
+        let cfg = WsHandshakeCfg {
+            mqtt_enabled: false,
+            compression_enabled: false,
+            same_origin: false,
+            allowed_origins: &allowed,
+            ws_tls: false,
+        };
+        let mut h = GOOD.to_vec();
+        h.push(("Origin", "http://ok.example"));
+        assert!(validate_upgrade(&req(&h), &[], &cfg).is_ok());
+        // Port defaults must match (http://ok.example:80 ok, :81 not).
+        let mut h = GOOD.to_vec();
+        h.push(("Origin", "http://ok.example:80"));
+        assert!(validate_upgrade(&req(&h), &[], &cfg).is_ok());
+        let mut h = GOOD.to_vec();
+        h.push(("Origin", "http://ok.example:81"));
+        let e = validate_upgrade(&req(&h), &[], &cfg).unwrap_err();
+        assert_eq!(e.status, 403);
+        assert_eq!(e.reason, "origin not allowed: not in the allowed list");
+        // Sec-Websocket-Origin fallback header is honored.
+        let mut h = GOOD.to_vec();
+        h.push(("Sec-Websocket-Origin", "https://secure.example:8443"));
+        assert!(validate_upgrade(&req(&h), &[], &cfg).is_ok());
+    }
+
+    #[test]
+    fn origin_config_validation_errors() {
+        // Go's validateWebsocketOptions exact startup strings.
+        let e = parse_allowed_origins(&["ftp://x".to_string()]).unwrap_err();
+        assert_eq!(
+            e,
+            "unable to parse allowed origin \"ftp://x\": allowed origins must be absolute URLs with http or https scheme"
+        );
+        let e = parse_allowed_origins(&["not a url".to_string()]).unwrap_err();
+        assert!(e.starts_with("unable to parse allowed origin"), "{}", e);
     }
 
     // ------------------------------------------------------------------
@@ -1716,14 +1948,14 @@ mod tests {
             "Sec-WebSocket-Extensions",
             "permessage-deflate; client_max_window_bits",
         ));
-        let (p, _) = validate_upgrade(&req(&h), &[], false, false).unwrap();
+        let (p, _) = validate_upgrade(&req(&h), &[], &tcfg(false, false)).unwrap();
         assert!(!p.compress);
         // Server enabled + client offers (params ignored, Go's
         // checkPMCOnly) → negotiated; Safari flag combo detected.
-        let (p, _) = validate_upgrade(&req(&h), &[], false, true).unwrap();
+        let (p, _) = validate_upgrade(&req(&h), &[], &tcfg(false, true)).unwrap();
         assert!(p.compress && !p.nocompfrag);
         // Server enabled but client does NOT offer → not negotiated.
-        let (p, _) = validate_upgrade(&req(GOOD), &[], false, true).unwrap();
+        let (p, _) = validate_upgrade(&req(GOOD), &[], &tcfg(false, true)).unwrap();
         assert!(!p.compress);
         // The 101 response carries Go's exact extension line.
         let resp = String::from_utf8(switching_protocols_response("acc", true, false)).unwrap();
@@ -1736,7 +1968,7 @@ mod tests {
             "User-Agent",
             "Mozilla/5.0 (Macintosh) Version/17.0 Safari/605.1.15",
         ));
-        let (p, _) = validate_upgrade(&req(&h2), &[], false, true).unwrap();
+        let (p, _) = validate_upgrade(&req(&h2), &[], &tcfg(false, true)).unwrap();
         assert!(p.compress && p.browser && p.nocompfrag);
     }
 

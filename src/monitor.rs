@@ -167,7 +167,48 @@ async fn handle_http(server: Arc<Server>, mut stream: TcpStream) -> std::io::Res
                 "application/json",
                 server.accstatz_json(query_bool(raw_path, "unused")),
             ),
-            "/healthz" => ("200 OK", "text/plain", "ok\n".to_string()),
+            // Go's /healthz: JSON HealthStatus; every boolean parameter
+            // runs through decodeBool (400 with Go's exact text on
+            // garbage), js/leaf/operator flags gate the checks, and
+            // account/stream/consumer drive the JS asset checks.
+            "/healthz" => {
+                let parsed = (|| -> Result<crate::server::HealthzOpts, String> {
+                    let b = |k: &str| decode_bool_strict(raw_path, k);
+                    // These three are decode-checked but not enforced
+                    // (documented divergence in Server::healthz).
+                    b("js-meta-only")?;
+                    b("leaf-remotes-connected")?;
+                    b("operators-valid")?;
+                    let sp = |k: &str| {
+                        query_param(raw_path, k)
+                            .filter(|v| !v.is_empty())
+                            .map(String::from)
+                    };
+                    Ok(crate::server::HealthzOpts {
+                        js_enabled: b("js-enabled")?,
+                        js_enabled_only: b("js-enabled-only")?,
+                        js_server_only: b("js-server-only")?,
+                        details: b("details")?,
+                        account: sp("account"),
+                        stream: sp("stream"),
+                        consumer: sp("consumer"),
+                    })
+                })();
+                match parsed {
+                    Ok(opts) => {
+                        let (code, body) = server.healthz(&opts);
+                        let status = match code {
+                            200 => "200 OK",
+                            400 => "400 Bad Request",
+                            404 => "404 Not Found",
+                            503 => "503 Service Unavailable",
+                            _ => "500 Internal Server Error",
+                        };
+                        (status, "application/json", body)
+                    }
+                    Err(e) => ("400 Bad Request", "text/plain", e),
+                }
+            }
             "/" => (
                 "200 OK",
                 "text/html",
