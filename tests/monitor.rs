@@ -661,8 +661,17 @@ async fn leafz_reports_leafnodes_and_cross_traffic() {
         let (_, body) = http_get(hub_mport, "/leafz?subs=1").await;
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert!(v.get("server_id").is_some() && v.get("now").is_some());
+        // The registration snapshot ALWAYS carries the loop-detection
+        // sub ($LDS.<...>, Go parity: it rides ln.subs too), so waiting
+        // on `subscriptions >= 1` can capture a window where the
+        // client's LS+ lz.test is still in flight — wait for the actual
+        // subject to show up in the list.
         if v["leafnodes"].as_u64().unwrap_or(0) == 1
             && v["leafs"][0]["subscriptions"].as_u64().unwrap_or(0) >= 1
+            && v["leafs"][0]["subscriptions_list"]
+                .as_array()
+                .map(|a| a.iter().any(|s| s.as_str() == Some("lz.test")))
+                .unwrap_or(false)
         {
             leaf0 = v["leafs"][0].clone();
             break;
