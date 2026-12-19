@@ -2889,13 +2889,124 @@ impl Server {
         .to_string()
     }
 
-    pub fn subsz_json(&self) -> String {
-        serde_json::json!({
-            "num_subscriptions": self.num_subs(),
-            "num_clients": self.num_clients(),
+    /// `/subsz` — Go's Subsz shape: SublistStats fields at the top
+    /// level (accumulated across the account sublists, honoring the
+    /// `acc` filter), plus total/offset/limit and — with `subs=1` — the
+    /// `subscriptions_list` detail array (Go: Subsz.Subs). Details are
+    /// LOCAL client subs (Go: acc.sl.localSubs; our route/leaf interest
+    /// lives in per-conn structures and MQTT in its own sublist, so
+    /// those are not listed — documented divergence). Sort order and
+    /// pagination follow Go: (cid, sid, subject), then [offset,
+    /// offset+limit) with limit defaulting to 1024. The cache-derived
+    /// stats (num_cache, cache_hit_rate, max/avg_fanout) are honest
+    /// zeros: we compute matches fresh instead of caching result sets.
+    pub fn subsz_json(
+        &self,
+        subs: bool,
+        offset: i64,
+        limit: i64,
+        acc: Option<&str>,
+        test: Option<&str>,
+    ) -> Result<String, String> {
+        // Go: opts.Test must be a valid literal publish subject.
+        if let Some(t) = test {
+            if !crate::sublist::is_valid_literal_subject(t) {
+                return Err(format!(
+                    "invalid test subject, must be valid publish subject: {}",
+                    t
+                ));
+            }
+        }
+        let offset = offset.max(0) as usize;
+        // Go: DefaultSubListSize.
+        let limit = if limit <= 0 {
+            1024usize
+        } else {
+            limit as usize
+        };
+
+        let sublists = self.subs.read().unwrap();
+        let (mut num_subs, mut inserts, mut removes, mut matches) = (0u64, 0u64, 0u64, 0u64);
+        // (cid, sid, subject, detail) — sorted for stable pagination.
+        let mut rows: Vec<(u64, String, String, serde_json::Value)> = Vec::new();
+        for (account, sl) in sublists.iter() {
+            if acc.is_some_and(|a| a != account) {
+                continue;
+            }
+            let st = sl.stats();
+            num_subs += st.num_subs;
+            inserts += st.num_inserts;
+            removes += st.num_removes;
+            matches += st.num_matches;
+            if !subs {
+                continue;
+            }
+            let mut collected = Vec::new();
+            sl.collect_subs(&mut collected);
+            for s in collected {
+                // Go: subs without a client are skipped.
+                if s.client.is_none() {
+                    continue;
+                }
+                if let Some(t) = test {
+                    // Go: matchLiteral(testSub, sub.subject) — keep only
+                    // subs a publish on `t` would reach.
+                    if !crate::sublist::subject_matches(&s.subject, t) {
+                        continue;
+                    }
+                }
+                let mut d = serde_json::json!({
+                    "account": account,
+                    // Go: acc.getNameTag() — the JWT tag with the
+                    // account-name fallback (B20's accstatz convention).
+                    "account_tag": account,
+                    "subject": s.subject,
+                    "sid": s.sid,
+                    "msgs": s.delivered.load(Ordering::Relaxed),
+                    "cid": s.client_id,
+                });
+                if let Some(q) = s.queue.as_deref().filter(|q| !q.is_empty()) {
+                    d["qgroup"] = serde_json::json!(q);
+                }
+                if let Some(m) = s.max_msgs.filter(|m| *m > 0) {
+                    d["max"] = serde_json::json!(m);
+                }
+                rows.push((s.client_id, s.sid.clone(), s.subject.clone(), d));
+            }
+        }
+        rows.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        let total = rows.len();
+        let minoff = std::cmp::min(offset, total);
+        let maxoff = minoff + std::cmp::min(limit, total - minoff);
+        let mut v = serde_json::json!({
+            "server_id": self.server_id,
+            "now": rfc3339_utc(SystemTime::now()),
+            "num_subscriptions": num_subs,
             "num_cache": 0,
-        })
-        .to_string()
+            "num_inserts": inserts,
+            "num_removes": removes,
+            "num_matches": matches,
+            "cache_hit_rate": 0.0,
+            "max_fanout": 0,
+            "avg_fanout": 0.0,
+            "total": total,
+            // Go reports the REQUESTED offset/limit (offset clamped to
+            // >= 0), not the slice bounds.
+            "offset": offset,
+            "limit": limit,
+        });
+        // Go's omitempty: the list is emitted only when non-empty.
+        if subs && maxoff > minoff {
+            v["subscriptions_list"] = serde_json::json!(rows[minoff..maxoff]
+                .iter()
+                .map(|r| r.3.clone())
+                .collect::<Vec<_>>());
+        }
+        Ok(v.to_string())
     }
 
     /// /routez — Go's Routez shape: every route connection (pool conns
@@ -3291,9 +3402,9 @@ fn deliver(
     cs.out.notify.notify_one();
     cs.out_msgs.fetch_add(1, Ordering::Relaxed);
     cs.out_bytes.fetch_add(n, Ordering::Relaxed);
-    if sub.max_msgs.is_some() {
-        sub.delivered.fetch_add(1, Ordering::Relaxed);
-    }
+    // B30: count EVERY delivery (Go: sub.nm feeds both the max_msgs
+    // auto-unsubscribe check and /subsz's per-sub msgs field).
+    sub.delivered.fetch_add(1, Ordering::Relaxed);
     // /accstatz: client deliveries feed the account totals (Go: dlvMsgs++
     // with no breakdown bucket for CLIENT) — via the cached counters (B28).
     {

@@ -74,6 +74,12 @@ pub fn subject_is_valid(subject: &str) -> bool {
     subject_tokens(subject).is_ok()
 }
 
+/// Go's IsValidLiteralSubject: a valid publish subject with NO
+/// wildcards (used by /subsz?test=).
+pub fn is_valid_literal_subject(subject: &str) -> bool {
+    !subject.contains('*') && !subject.contains('>') && subject_is_valid(subject)
+}
+
 /// Match a concrete subject against a filter pattern that may contain
 /// `*` (one token) and a trailing `>` (one or more remaining tokens —
 /// `foo.>` does NOT match `foo` alone, verified against the Go server).
@@ -161,6 +167,8 @@ pub fn match_subject_scoped(sl: Option<&Sublist>, subject: &str) -> MatchGuard {
         .with(|p| p.borrow_mut().take())
         .unwrap_or_default();
     if let Some(sl) = sl {
+        sl.matches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match_str(&sl.root, subject, &mut m);
     }
     MatchGuard(Some(m))
@@ -179,6 +187,23 @@ struct Level {
 pub struct Sublist {
     root: Level,
     count: u64,
+    /// B30: lifetime counters for /subsz (Go: Sublist.inserts/removes
+    /// under the tree lock, matches as a relaxed atomic in Match()).
+    inserts: u64,
+    removes: u64,
+    matches: std::sync::atomic::AtomicU64,
+}
+
+/// B30: /subsz stats snapshot of one account's sublist (Go:
+/// Sublist.Stats()). The cache-derived fields (num_cache, cache_hit_rate,
+/// max/avg_fanout) are honest zeros for us: we compute matches fresh
+/// (thread-local buffer reuse) instead of caching result sets, so there
+/// is no cache to count — a documented architectural difference.
+pub struct SublistStatsSnap {
+    pub num_subs: u64,
+    pub num_inserts: u64,
+    pub num_removes: u64,
+    pub num_matches: u64,
 }
 
 impl Sublist {
@@ -198,6 +223,7 @@ impl Sublist {
         }
         level.subs.push(Arc::new(sub));
         self.count += 1;
+        self.inserts += 1;
         Ok(())
     }
 
@@ -232,6 +258,7 @@ impl Sublist {
         let removed = before != level.subs.len();
         if removed {
             self.count -= 1;
+            self.removes += 1;
         }
         removed
     }
@@ -248,12 +275,43 @@ impl Sublist {
         {
             return m;
         }
+        self.matches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match_str(&self.root, subject, &mut m);
         m
     }
 
     pub fn num_subs(&self) -> u64 {
         self.count
+    }
+
+    /// B30: /subsz stats snapshot (Go: Sublist.Stats() minus the
+    /// cache-derived fields — see [`SublistStatsSnap`]).
+    pub fn stats(&self) -> SublistStatsSnap {
+        SublistStatsSnap {
+            num_subs: self.count,
+            num_inserts: self.inserts,
+            num_removes: self.removes,
+            num_matches: self.matches.load(std::sync::atomic::Ordering::Relaxed),
+        }
+    }
+
+    /// B30: every subscription in the tree (Go: Sublist.localSubs) for
+    /// the /subsz?subs=1 detail list.
+    pub fn collect_subs(&self, out: &mut Vec<Arc<Subscription>>) {
+        fn walk(level: &Level, out: &mut Vec<Arc<Subscription>>) {
+            out.extend(level.subs.iter().cloned());
+            for n in level.nodes.values() {
+                walk(n, out);
+            }
+            if let Some(p) = &level.pwc {
+                walk(p, out);
+            }
+            if let Some(f) = &level.fwc {
+                walk(f, out);
+            }
+        }
+        walk(&self.root, out);
     }
 }
 

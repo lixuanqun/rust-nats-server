@@ -471,7 +471,11 @@ JSON shapes as the Go server):
 cargo run -- --port 4222 -m 8222
 curl localhost:8222/varz      # uptime, connections, subscriptions, in/out msgs+bytes
 curl localhost:8222/connz     # per-connection stats
-curl localhost:8222/subsz     # subscription summary
+curl localhost:8222/subsz     # sublist stats; ?subs=1 lists every sub
+                              #   (account/subject/qgroup/sid/msgs/max/cid),
+                              #   ?test=SUBJECT filters to matching subs,
+                              #   ?acc=NAME filters by account,
+                              #   ?offset=/?limit= paginate (default 1024)
 curl localhost:8222/routez    # every route conn (pool idx, did_solicit,
                               #   is_configured, compression, per-conn
                               #   in/out msgs+bytes, subscriptions, ...)
@@ -510,6 +514,21 @@ arrival before interest checks, MQTT deliveries count in the totals with
 no breakdown bucket), `num_subscriptions` aggregates local subs plus the
 remote interest advertised over leaf/route conns (Go's account-sublist
 count), and `name` mirrors Go's name-tag fallback to the account name.
+
+`/subsz` mirrors Go's `Subsz` (golden-compared against the live Go
+server across 13 parameter combinations — detail contents, `(cid, sid,
+subject)` sort order, `test`/`acc` filtering, offset/limit echoing
+(including the requested-offset quirk and negative clamping), the 1024
+default limit, and byte-identical 400 bodies for invalid test subjects
+and undecodable parameters). Documented divergences: our list contains
+CLIENT subs only — Go's also includes its `$SYS` system-account and
+per-account service-import internals (we have no system account, the
+same deliberate divergence as pinned routes), which also shifts Go's
+`total` and its paginated slices; and the cache-derived stats
+(`num_cache`, `cache_hit_rate`, `max_fanout`, `avg_fanout`) are honest
+zeros because we compute matches fresh (thread-local buffer reuse)
+instead of caching result sets — `num_subscriptions`/`num_inserts`/
+`num_removes`/`num_matches` are real counters.
 
 ## Clustering
 

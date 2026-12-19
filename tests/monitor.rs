@@ -766,3 +766,160 @@ async fn leafz_reports_leafnodes_and_cross_traffic() {
     }
     panic!("cross-hop counters never reached expectations (hub={ok_hub}, spoke={ok_spoke})");
 }
+
+// ---------------------------------------------------------------------------
+// B30: /subsz detail (Go's Subsz shape: stats + subscriptions_list with
+// account/subject/qgroup/sid/msgs/max/cid, (cid,sid,subject) sort,
+// offset/limit pagination, acc + test filters, Go's exact 400 bodies)
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subsz_details_parity() {
+    let (cport, mport) = spawn_all().await;
+
+    // Client 1: plain sub, queue sub, wildcard sub with a max_msgs cap.
+    let (mut r1, mut w1) = raw_connect(cport).await;
+    send(
+        &mut w1,
+        "SUB sz.a 1\r\nSUB sz.* q1 2\r\nSUB sz.c.> 3\r\nUNSUB 3 2\r\n",
+    )
+    .await;
+    flush_barrier(&mut r1, &mut w1).await;
+    // Client 2: one plain sub on the same subject.
+    let (mut r2, mut w2) = raw_connect(cport).await;
+    send(&mut w2, "SUB sz.a 9\r\n").await;
+    flush_barrier(&mut r2, &mut w2).await;
+
+    // Two publishes on sz.a: hit sid 1 (cid A), the q1 group (sid 2,
+    // cid A) and sid 9 (cid B) — msgs becomes 2 for each.
+    send(&mut w2, "PUB sz.a 2\r\nhi\r\nPUB sz.a 2\r\nhi\r\n").await;
+    flush_barrier(&mut r2, &mut w2).await;
+    flush_barrier(&mut r1, &mut w1).await;
+
+    // 1. Default: stats fields, NO subscriptions_list (Go: only with
+    //    subs=1 — and omitempty means never an empty array).
+    let (head, body) = http_get(mport, "/subsz").await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{}", head);
+    let s: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert!(s.get("server_id").is_some() && s.get("now").is_some());
+    assert_eq!(s["num_subscriptions"].as_u64(), Some(4));
+    assert_eq!(s["total"].as_u64(), Some(0));
+    assert_eq!(s["offset"].as_u64(), Some(0));
+    assert_eq!(s["limit"].as_u64(), Some(1024)); // Go DefaultSubListSize
+    for f in [
+        "num_cache",
+        "num_inserts",
+        "num_removes",
+        "num_matches",
+        "cache_hit_rate",
+        "max_fanout",
+        "avg_fanout",
+    ] {
+        assert!(s.get(f).is_some(), "missing stats field {}", f);
+    }
+    assert!(s["num_inserts"].as_u64().unwrap() >= 4);
+    assert!(s["num_matches"].as_u64().unwrap() >= 2);
+    assert!(s.get("subscriptions_list").is_none());
+
+    // 2. subs=1: the four details, sorted by (cid, sid, subject).
+    let (_, body) = http_get(mport, "/subsz?subs=1").await;
+    let s: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(s["total"].as_u64(), Some(4));
+    let list = s["subscriptions_list"].as_array().unwrap();
+    assert_eq!(list.len(), 4);
+    let key = |d: &serde_json::Value| {
+        (
+            d["cid"].as_u64().unwrap(),
+            d["sid"].as_str().unwrap().to_string(),
+        )
+    };
+    let keys: Vec<_> = list.iter().map(key).collect();
+    let mut sorted = keys.clone();
+    sorted.sort();
+    assert_eq!(keys, sorted, "list must be sorted by (cid, sid)");
+    // Find the sz.a sub of client 1: full SubDetail field set.
+    let d = list
+        .iter()
+        .find(|d| d["sid"].as_str() == Some("1"))
+        .expect("sid 1 missing");
+    assert_eq!(d["account"].as_str(), Some("$G"));
+    assert_eq!(d["subject"].as_str(), Some("sz.a"));
+    assert_eq!(d["msgs"].as_u64(), Some(2));
+    assert!(d["cid"].as_u64().unwrap() > 0);
+    assert!(d.get("qgroup").is_none(), "plain sub has no qgroup");
+    assert!(d.get("max").is_none(), "uncapped sub has no max");
+    // The queue sub carries qgroup; the capped sub carries max=2.
+    let q = list
+        .iter()
+        .find(|d| d["sid"].as_str() == Some("2"))
+        .expect("sid 2 missing");
+    assert_eq!(q["qgroup"].as_str(), Some("q1"));
+    assert_eq!(q["msgs"].as_u64(), Some(2));
+    let capped = list
+        .iter()
+        .find(|d| d["sid"].as_str() == Some("3"))
+        .expect("sid 3 missing");
+    assert_eq!(capped["subject"].as_str(), Some("sz.c.>"));
+    assert_eq!(capped["max"].as_u64(), Some(2));
+    assert_eq!(capped["msgs"].as_u64(), Some(0));
+
+    // 3. test= filter: only subs a publish on sz.a would reach
+    //    (sz.a x2 + the sz.* queue; NOT sz.c.>).
+    let (_, body) = http_get(mport, "/subsz?subs=1&test=sz.a").await;
+    let s: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(s["total"].as_u64(), Some(3));
+    let list = s["subscriptions_list"].as_array().unwrap();
+    assert!(list.iter().all(|d| d["subject"].as_str() != Some("sz.c.>")));
+
+    // 4. acc filter: $G matches everything, unknown account → zero
+    //    stats and no list (Go: the Range skips non-matching accounts).
+    let (_, body) = http_get(mport, "/subsz?subs=1&acc=$G").await;
+    let s: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(s["num_subscriptions"].as_u64(), Some(4));
+    let (_, body) = http_get(mport, "/subsz?subs=1&acc=NOPE").await;
+    let s: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(s["num_subscriptions"].as_u64(), Some(0));
+    assert_eq!(s["total"].as_u64(), Some(0));
+    assert!(s.get("subscriptions_list").is_none());
+
+    // 5. Pagination: offset/limit slice the sorted list; total stays
+    //    the filtered count; offset echoes the REQUESTED value even
+    //    beyond the end (Go reports sz.Offset, not the clamped slice).
+    let (_, body) = http_get(mport, "/subsz?subs=1&offset=1&limit=2").await;
+    let s: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(s["total"].as_u64(), Some(4));
+    assert_eq!(s["offset"].as_u64(), Some(1));
+    assert_eq!(s["limit"].as_u64(), Some(2));
+    assert_eq!(s["subscriptions_list"].as_array().unwrap().len(), 2);
+    let (_, body) = http_get(mport, "/subsz?subs=1&offset=99").await;
+    let s: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(s["total"].as_u64(), Some(4));
+    assert_eq!(s["offset"].as_u64(), Some(99));
+    assert!(s.get("subscriptions_list").is_none());
+
+    // 6. Invalid test subject → 400 with Go's exact body.
+    let (head, body) = http_get(mport, "/subsz?subs=1&test=sz.*").await;
+    assert!(head.starts_with("HTTP/1.1 400"), "{}", head);
+    assert_eq!(
+        body,
+        "invalid test subject, must be valid publish subject: sz.*"
+    );
+
+    // 7. Bad subs bool → Go's decodeBool 400 body.
+    let (head, body) = http_get(mport, "/subsz?subs=maybe").await;
+    assert!(head.starts_with("HTTP/1.1 400"), "{}", head);
+    assert!(
+        body.starts_with("Error decoding boolean for 'subs':"),
+        "{}",
+        body
+    );
+
+    // 8. Bad offset int → Go's decodeInt 400 body.
+    let (head, body) = http_get(mport, "/subsz?offset=abc").await;
+    assert!(head.starts_with("HTTP/1.1 400"), "{}", head);
+    assert!(
+        body.starts_with("Error decoding int for 'offset':"),
+        "{}",
+        body
+    );
+}

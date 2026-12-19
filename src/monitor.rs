@@ -32,6 +32,35 @@ fn query_bool(raw_path: &str, key: &str) -> bool {
     )
 }
 
+/// Go's decodeBool with its exact 400 body (strict variant used by
+/// /subsz, where Go surfaces decode errors).
+fn decode_bool_strict(raw_path: &str, key: &str) -> Result<bool, String> {
+    match query_param(raw_path, key) {
+        None | Some("") => Ok(false),
+        Some("1") | Some("t") | Some("T") | Some("true") | Some("TRUE") | Some("True") => Ok(true),
+        Some("0") | Some("f") | Some("F") | Some("false") | Some("FALSE") | Some("False") => {
+            Ok(false)
+        }
+        Some(v) => Err(format!(
+            "Error decoding boolean for '{}': strconv.ParseBool: parsing \"{}\": invalid syntax",
+            key, v
+        )),
+    }
+}
+
+/// Go's decodeInt (strconv.Atoi) with its exact 400 body.
+fn decode_int_strict(raw_path: &str, key: &str) -> Result<i64, String> {
+    match query_param(raw_path, key) {
+        None | Some("") => Ok(0),
+        Some(v) => v.parse::<i64>().map_err(|_| {
+            format!(
+                "Error decoding int for '{}': strconv.Atoi: parsing \"{}\": invalid syntax",
+                key, v
+            )
+        }),
+    }
+}
+
 pub async fn serve_http(server: Arc<Server>, listener: TcpListener) -> std::io::Result<()> {
     let local = listener.local_addr()?;
     tracing::info!(%local, "HTTP monitor listening (/varz /connz /subsz /routez /gatewayz /leafz /accstatz /healthz)");
@@ -68,7 +97,32 @@ async fn handle_http(server: Arc<Server>, mut stream: TcpStream) -> std::io::Res
         match path {
             "/varz" => ("200 OK", "application/json", server.varz_json()),
             "/connz" => ("200 OK", "application/json", server.connz_json()),
-            "/subsz" => ("200 OK", "application/json", server.subsz_json()),
+            // Go: /subsz?subs=1&offset=&limit=&acc=&test= — bad params
+            // and an invalid test subject answer 400 with Go's exact
+            // body text.
+            "/subsz" => {
+                let parsed = decode_bool_strict(raw_path, "subs")
+                    .and_then(|subs| {
+                        Ok((
+                            subs,
+                            decode_int_strict(raw_path, "offset")?,
+                            decode_int_strict(raw_path, "limit")?,
+                        ))
+                    })
+                    .and_then(|(subs, offset, limit)| {
+                        server.subsz_json(
+                            subs,
+                            offset,
+                            limit,
+                            query_param(raw_path, "acc").filter(|a| !a.is_empty()),
+                            query_param(raw_path, "test").filter(|t| !t.is_empty()),
+                        )
+                    });
+                match parsed {
+                    Ok(b) => ("200 OK", "application/json", b),
+                    Err(e) => ("400 Bad Request", "text/plain", e),
+                }
+            }
             "/routez" => ("200 OK", "application/json", server.routez_json()),
             "/gatewayz" => ("200 OK", "application/json", server.gatewayz_json()),
             // Go: /leafz?subs=1 includes subscriptions_list, ?acc=NAME
