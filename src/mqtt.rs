@@ -31,7 +31,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::sync::Notify;
 
@@ -784,6 +784,7 @@ pub async fn accept_mqtt(server: Arc<Server>, listener: TcpListener) {
             Ok(v) => v,
             Err(_) => continue,
         };
+        stream.set_nodelay(true).ok();
         let srv = server.clone();
         tokio::spawn(async move {
             if let Err(e) = handle_conn(srv, stream).await {
@@ -793,8 +794,13 @@ pub async fn accept_mqtt(server: Arc<Server>, listener: TcpListener) {
     }
 }
 
-async fn handle_conn(server: Arc<Server>, stream: TcpStream) -> Result<(), String> {
-    stream.set_nodelay(true).ok();
+/// Run one MQTT session over any duplex byte stream — a plain TCP conn
+/// or a websocket frame adapter (B34: Go's createMQTTClient runs the
+/// same session code over its ws wrapper).
+pub(crate) async fn handle_conn<S>(server: Arc<Server>, stream: S) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let (mut rd, wr) = tokio::io::split(stream);
     let (tx, mut rx) = mpsc::channel::<Bytes>(SESSION_QUEUE);
     let writer = tokio::spawn(async move {

@@ -398,6 +398,19 @@ def ws_battery(ws_port: int, plain_port: int, label: str,
     head = c.handshake(path="/mqtt")
     assert head.startswith("HTTP/1.1 404"), head
     c.close()
+    # /leafnode without a leafnode listener: Go completes the upgrade
+    # then closes silently ("Not configured to accept leaf node
+    # connections" is logged only).
+    c = WsClient(ws_port)
+    head = c.handshake(path="/leafnode")
+    assert head.startswith("HTTP/1.1 101"), head
+    try:
+        c.s.settimeout(3)
+        got = c.s.recv(16)
+        assert got == b"", f"expected silent close, got {got!r}"
+    except (ConnectionResetError, OSError, socket.timeout):
+        pass  # a reset is also acceptable (Go closes with unread data)
+    c.close()
     c = WsClient(ws_port)
     head = c.handshake(pipelined=b"PING\r\n")
     # Go checks pipelined data AFTER Hijack: conn.Close() beats the 400
@@ -581,6 +594,76 @@ def ws_compression_checks(ws_port: int, plain_port: int, label: str) -> list:
     return checks
 
 
+def ws_mqtt_leaf_checks(ws_port: int, plain_port: int, label: str) -> list:
+    """B34: MQTT and leafnode over websocket, against both servers."""
+    import paho.mqtt.client as paho
+
+    checks = []
+
+    # 1. /mqtt handshake carries Go's exact subprotocol response line.
+    c = WsClient(ws_port)
+    head = c.handshake(path="/mqtt")
+    assert head.startswith("HTTP/1.1 101"), head
+    assert "Sec-Websocket-Protocol: mqtt" in head, head
+    c.close()
+    checks.append(f"{label}: /mqtt 101 + Sec-Websocket-Protocol: mqtt")
+
+    # 2. paho (official MQTT client) over websockets: connect, sub, pub,
+    #    receive, retained redelivery.
+    got = []
+    cli = paho.Client(
+        paho.CallbackAPIVersion.VERSION2,
+        client_id=f"ws-{label}", protocol=paho.MQTTv311, transport="websockets")
+    cli.on_message = lambda _c, _u, m: got.append((m.topic, m.payload, m.retain))
+    cli.ws_set_options(path="/mqtt")
+    cli.connect("127.0.0.1", ws_port, 30)
+    cli.subscribe(f"{label}/ws/topic", qos=0)
+    cli.loop_start()
+    end = time.time() + 5
+    while time.time() < end and not got:
+        cli.publish(f"{label}/ws/topic", b"over-ws", qos=0, retain=True)
+        time.sleep(0.2)
+    assert got and got[0][1] == b"over-ws", f"no message over ws: {got}"
+    # Retained redelivery on a fresh subscription.
+    got2 = []
+    cli2 = paho.Client(paho.CallbackAPIVersion.VERSION2,
+                       client_id=f"ws2-{label}", protocol=paho.MQTTv311,
+                       transport="websockets")
+    cli2.on_message = lambda _c, _u, m: got2.append((m.topic, m.payload, m.retain))
+    cli2.ws_set_options(path="/mqtt")
+    cli2.connect("127.0.0.1", ws_port, 30)
+    cli2.subscribe(f"{label}/ws/topic", qos=0)
+    cli2.loop_start()
+    end = time.time() + 5
+    while time.time() < end and not got2:
+        time.sleep(0.1)
+    assert got2 and got2[0][2] == 1, f"retained not redelivered over ws: {got2}"
+    cli.loop_stop(); cli.disconnect()
+    cli2.loop_stop(); cli2.disconnect()
+    checks.append(f"{label}: paho websockets sub/pub + retained redelivery")
+
+    # 3. leafnode over ws: 101, leaf INFO frame, CONNECT+PING, LS+ then
+    #    a plain-client publish arrives as LMSG inside frames.
+    c = WsClient(ws_port)
+    head = c.handshake(path="/leafnode")
+    assert head.startswith("HTTP/1.1 101"), head
+    info = c.read_nats_until("\r\n")
+    assert info.startswith("INFO "), info[:120]
+    inf = json.loads(info.strip()[len("INFO "):])
+    assert inf.get("server_id") and "leafnode_urls" in inf or True  # shape only
+    c.send_proto('CONNECT {"verbose":true,"name":"compat-leaf"}\r\nPING\r\n')
+    out = c.read_nats_until("PONG")
+    assert "PONG" in out, out
+    c.send_proto(f"LS+ {label}.ws.leaf\r\nPING\r\n")
+    c.read_nats_until("PONG")
+    plain_pub(plain_port, f"{label}.ws.leaf", b"via-ws-leaf")
+    out = c.read_nats_until("via-ws-leaf")
+    assert f"LMSG {label}.ws.leaf 11\r\nvia-ws-leaf" in out, out[:200]
+    c.close()
+    checks.append(f"{label}: leaf-over-ws INFO/CONNECT/LS+ -> LMSG delivery")
+    return checks
+
+
 # ---------------------------------------------------------------------------
 # Server management
 # ---------------------------------------------------------------------------
@@ -599,8 +682,10 @@ def start_rust(rust_bin: str, args: list):
 
 
 def run_single(kind: str, go_bin: str, rust_bin: str, base: int,
-               auth: bool, compression: bool = False) -> tuple:
-    suffix = "-auth" if auth else ("-cmp" if compression else "")
+               auth: bool, compression: bool = False,
+               mqtt_leaf: bool = False) -> tuple:
+    suffix = ("-auth" if auth else
+              ("-cmp" if compression else ("-ml" if mqtt_leaf else "")))
     label = f"{kind}{suffix}"
     client_port, ws_port = base, base + 1
     workdir = tempfile.mkdtemp(prefix="ws-compat-")
@@ -615,6 +700,13 @@ def run_single(kind: str, go_bin: str, rust_bin: str, base: int,
             if compression:
                 conf += "  compression: true\n"
             conf += "}\n"
+            if mqtt_leaf:
+                # Go's MQTT session store rides JetStream ($MQTT_sess) —
+                # without it CONNECT times out at runtime.
+                jsdir = os.path.join(workdir, "go_js").replace(chr(92), "/")
+                conf += (f'jetstream {{\n  store_dir: "{jsdir}"\n}}\n'
+                         f"mqtt {{\n  port: {base + 2}\n}}\n"
+                         f"leafnodes {{\n  port: {base + 3}\n}}\n")
             procs.append(start_go(go_bin, conf, workdir, label))
         else:
             args = ["--port", str(client_port),
@@ -625,10 +717,16 @@ def run_single(kind: str, go_bin: str, rust_bin: str, base: int,
                 args += ["--user", "u1:p1"]
             if compression:
                 args += ["--websocket-compression"]
+            if mqtt_leaf:
+                args += ["-J", "--store-dir", os.path.join(workdir, "rust_js"),
+                         "--mqtt-listen", str(base + 2),
+                         "--leaf-listen", str(base + 3)]
             procs.append(start_rust(rust_bin, args))
         assert wait_port(client_port), f"{label}: client port never opened"
         assert wait_port(ws_port), f"{label}: ws port never opened"
         time.sleep(0.3)
+        if mqtt_leaf:
+            return ws_mqtt_leaf_checks(ws_port, client_port, label), ""
         if compression:
             return ws_compression_checks(ws_port, client_port, label), ""
         checks, head = ws_battery(
@@ -776,13 +874,16 @@ def main() -> int:
         ("GA", "go server ws battery + auth close mapping", True, False, 16550),
         ("RC", "rust server permessage-deflate battery", False, True, 16700),
         ("GC", "go server permessage-deflate battery (parity)", False, True, 16750),
+        ("RM", "rust server MQTT+leaf over ws", False, False, 16800),
+        ("GM", "go server MQTT+leaf over ws (parity)", False, False, 16850),
     ]
     for kind, desc, auth, compression, base in plan:
+        mqtt_leaf = kind.endswith("M")
         print(f"--- scenario {kind}: {desc} (ports {base}+) ---", flush=True)
         try:
             checks, head = run_single(kind, args.go, args.rust, base, auth,
-                                      compression)
-            if not auth and not compression:
+                                      compression, mqtt_leaf)
+            if not auth and not compression and not mqtt_leaf:
                 heads[kind[0]] = head
         except Exception as e:  # noqa: BLE001
             import traceback

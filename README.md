@@ -120,7 +120,7 @@ as a baseline, not a verdict.
 | JetStream: replicated consumers for R>1 streams (create/delete via raft, visible + pullable on every member, survives restarts) | ✅ |
 | JetStream: replicated consumer acks for R>1 (settled acks clear in-flight state cluster-wide — ack on any member, no redelivery from any member) | ✅ |
 | MQTT 3.1.1 adapter (`--mqtt-listen`, QoS 0/1/2, wills, takeover, `+`/`#` level-up; retained + persistent sessions via JetStream with `-J`; paho-verified identical to Go) | ✅ |
-| WebSocket clients (`--websocket-port`, RFC 6455 frames around the ordinary NATS protocol, Go's handshake/error/close semantics + browser fragmentation + `Nats-No-Masking` + permessage-deflate (`--websocket-compression`), ws `connect_urls` discovery across routes, frame-by-frame Go-interop) | ✅ |
+| WebSocket clients (`--websocket-port`, RFC 6455 frames around the ordinary NATS protocol, Go's handshake/error/close semantics + browser fragmentation + `Nats-No-Masking` + permessage-deflate (`--websocket-compression`) + origin checks, MQTT and leafnode over ws (`/mqtt`, `/leafnode` paths), ws `connect_urls` discovery across routes, frame-by-frame Go-interop) | ✅ |
 
 ## Quickstart
 
@@ -1008,7 +1008,10 @@ section for why both divergences are deliberate.
 ## MQTT
 
 `--mqtt-listen <PORT>` opens an MQTT **3.1.1** listener that bridges MQTT
-clients into the NATS fabric. Topics share the NATS subject space using
+clients into the NATS fabric. The same sessions also ride the websocket
+listener's `/mqtt` path (browser MQTT clients; verified with paho's
+websockets transport against the Go server — see the WebSocket
+section). Topics share the NATS subject space using
 the Go server's exact conversion rules (`mqttToNATSSubjectConversion`):
 
 | MQTT topic | NATS subject | Rule |
@@ -1117,10 +1120,11 @@ closedStateForErr).
 
 Verified frame-by-frame against the real Go server in
 [`tests/compat/go_ws_compat.py`](tests/compat/go_ws_compat.py) — the
-same batteries run against both servers (including the compression
-battery), the two 101 responses must be byte-identical, and a routed
-Go ↔ rust cluster proves ws URL sets merge in both directions (73
-checks / 7 scenarios, run against both Go 2.15.x and 2.16.x). Two
+same batteries run against both servers (including the compression and
+the MQTT+leafnode-over-ws batteries), the two 101 responses must be
+byte-identical, and a routed
+Go ↔ rust cluster proves ws URL sets merge in both directions (79
+checks / 9 scenarios, run against both Go 2.15.x and 2.16.x). Two
 empirically-verified Go behaviors are mirrored even where they look
 like bugs: pipelined data behind the handshake closes SILENTLY (Go's
 400 is written to an already-hijacked dead ResponseWriter), and Go's
@@ -1136,8 +1140,21 @@ Host with the listener's scheme and 80/443 port defaults;
 `--websocket-allowed-origin` entries (startup-validated with Go's exact
 error strings) match the same way; failures answer Go's 403 shape.
 
-Current limits: `/mqtt` and `/leafnode` upgrade paths
-close after the handshake (no MQTT/leaf-over-WS); the websocket-specific
+MQTT and leafnode protocols ride the same listener (Go's wsUpgrade
+kind dispatch): `/mqtt` upgrades with Go's exact
+`Sec-Websocket-Protocol: mqtt` response line and runs the full MQTT
+3.1.1 session inside frames (verified with the official paho client's
+websockets transport against both servers, including retained-message
+redelivery), and `/leafnode` runs the leafnode hub side inside frames
+(leaf INFO verbatim — including `tls_required` when leafnode TLS is
+configured — but NO in-frame TLS upgrade on ws conns, exactly Go's
+`!c.isWebsocket() && info.TLSRequired` gate; the ws/wss listener is the
+encryption boundary). Without the corresponding listener configured,
+`/mqtt` answers 404 and `/leafnode` closes after the upgrade — both
+Go's behavior.
+
+Current limits: ws leaf DIALING (`ws://`/`wss://` leaf remotes) is not
+supported (accept side only); the websocket-specific
 authorization block, cookie auth,
 custom response headers and the server ping interval are not
 configurable (Go defaults for all of these match our fixed behavior);

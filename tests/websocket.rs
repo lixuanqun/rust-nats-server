@@ -903,3 +903,75 @@ async fn ws_allowed_origins_enforced() {
     let (_ws, head) = WsClient::connect(ws_port, &[]).await;
     assert!(head.starts_with("HTTP/1.1 101"), "{}", head);
 }
+
+// ---------------------------------------------------------------------------
+// B34: MQTT and leafnode over websocket (Go's wsUpgrade kind dispatch)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn ws_mqtt_over_websocket() {
+    let ws_port = free_port();
+    let mqtt_port = free_port();
+    spawn_server(|o| {
+        o.websocket_port = ws_port;
+        o.mqtt_listen = Some(mqtt_port);
+    })
+    .await;
+    // The /mqtt path upgrades and the 101 carries Go's exact
+    // Sec-Websocket-Protocol response line.
+    let (mut ws, head) = WsClient::connect_path(ws_port, "/mqtt", &[]).await;
+    assert!(head.starts_with("HTTP/1.1 101"), "{}", head);
+    assert!(head.contains("Sec-Websocket-Protocol: mqtt"), "{}", head);
+    // MQTT 3.1.1 CONNECT (clean session) inside a masked binary frame.
+    let mut vh = Vec::new();
+    vh.extend_from_slice(&[0, 4]);
+    vh.extend_from_slice(b"MQTT");
+    vh.push(0x04); // protocol level 3.1.1
+    vh.push(0x02); // clean session
+    vh.extend_from_slice(&60u16.to_be_bytes()); // keepalive
+    vh.extend_from_slice(&7u16.to_be_bytes());
+    vh.extend_from_slice(b"ws-mqtt");
+    let mut pkt = vec![0x10, vh.len() as u8];
+    pkt.extend_from_slice(&vh);
+    ws.send_frame(2, true, &pkt, true).await;
+    // CONNACK rc=0 inside a server frame.
+    let (_fin, op, p) = ws.next_frame().await;
+    assert_eq!(op, 2);
+    assert_eq!(p[0], 0x20, "expected CONNACK, got {:02x}", p[0]);
+    assert_eq!(p[3], 0, "CONNACK rc {}", p[3]);
+    // PINGREQ → PINGRESP through the frame adapter.
+    ws.send_frame(2, true, &[0xC0, 0x00], true).await;
+    let (_fin, _op, p) = ws.next_frame().await;
+    assert_eq!(p[0], 0xD0, "expected PINGRESP");
+}
+
+#[tokio::test]
+async fn ws_leafnode_over_websocket() {
+    let ws_port = free_port();
+    let server = spawn_server(|o| {
+        o.websocket_port = ws_port;
+        o.leaf_listen = Some(free_port());
+    })
+    .await;
+    // The /leafnode path upgrades when leafnodes are configured.
+    let (mut ws, head) = WsClient::connect_path(ws_port, "/leafnode", &[]).await;
+    assert!(head.starts_with("HTTP/1.1 101"), "{}", head);
+    // The hub's leaf INFO arrives inside a binary frame.
+    let info = ws.read_nats_until("\r\n").await;
+    assert!(info.starts_with("INFO "), "{}", info);
+    // Spoke CONNECT, then a PING barrier.
+    ws.send_proto("CONNECT {\"verbose\":true,\"name\":\"wsleaf\"}\r\nPING\r\n")
+        .await;
+    let out = ws.read_nats_until("PONG").await;
+    assert!(out.contains("PONG"), "{}", out);
+    // Advertise interest (LS+), publish from a plain hub client, and
+    // expect the LMSG delivery inside ws frames.
+    ws.send_proto("LS+ ws.leaf.test\r\nPING\r\n").await;
+    let _ = ws.read_nats_until("PONG").await;
+    let (_info2, _pr, mut pw) = plain_connect(server.opts.port).await;
+    pw.write_all(b"PUB ws.leaf.test 4\r\nleaf\r\n")
+        .await
+        .unwrap();
+    let out = ws.read_nats_until("leaf").await;
+    assert!(out.contains("LMSG ws.leaf.test 4\r\nleaf"), "{}", out);
+}

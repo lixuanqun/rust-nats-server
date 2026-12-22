@@ -535,6 +535,68 @@ async fn handle_leaf_accept(
     }
 }
 
+/// The leafnode advertise URL derived from config (for leaf conns
+/// accepted through the WEBSOCKET listener, where there is no leaf
+/// TcpListener to read the bound address from — same wildcard rules as
+/// accept_leaves).
+pub(crate) fn ws_leaf_advertise_url(server: &Server) -> String {
+    let port = server.opts.leaf_listen.unwrap_or(0);
+    let h = server.opts.host.trim();
+    let adv_host = if h.is_empty() || h == "0.0.0.0" {
+        "127.0.0.1"
+    } else if h == "::" || h == "[::]" {
+        "[::1]"
+    } else {
+        h
+    };
+    format!("nats-leaf://{}:{}", adv_host, port)
+}
+
+/// Hub side for a leafnode-over-websocket conn (B34; Go: wsUpgrade kind
+/// LEAF → createLeafNode with the ws wrapper). The INFO is the SAME as
+/// the TCP path — Go sends its leaf INFO verbatim over ws, including
+/// `tls_required` when leafnode TLS is configured — but NO in-frame TLS
+/// upgrade ever runs on a websocket conn (Go: the server-side handshake
+/// is gated on `!c.isWebsocket() && info.TLSRequired`, and Go's dial
+/// side skips it symmetrically; the ws/wss listener is the encryption
+/// boundary).
+pub(crate) async fn handle_leaf_accept_ws<S>(
+    server: Arc<Server>,
+    mut stream: S,
+    peer: std::net::SocketAddr,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let start = Instant::now();
+    let leaf_id = server.next_leaf_id();
+    let advertise_url = ws_leaf_advertise_url(&server);
+    let nonce = if hub_auth_active(&server.opts) {
+        Some(crate::nkeys::generate_nonce())
+    } else {
+        None
+    };
+    let info_line = format!(
+        "INFO {}\r\n",
+        leaf_info_json(
+            &server,
+            leaf_id,
+            &advertise_url,
+            nonce.as_deref(),
+            server.opts.leaf_compression.as_deref()
+        )
+    );
+    stream
+        .write_all(info_line.as_bytes())
+        .await
+        .map_err(|e| format!("cannot send leafnode INFO: {}", e))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("cannot flush leafnode INFO: {}", e))?;
+    hub_handshake(&server, stream, leaf_id, peer, &advertise_url, nonce, start).await
+}
+
 /// Hub side after INFO#1: the spoke either sends CONNECT (no compression)
 /// or — when both sides asked for compression — a plaintext INFO#2 with
 /// its announced mode. The hub then sends its OWN INFO#2 through the s2

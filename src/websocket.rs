@@ -500,7 +500,12 @@ pub fn http_error_response(status: u16) -> Vec<u8> {
 
 /// The exact 101 response Go writes after hijacking (no Date header —
 /// the raw write contains only these lines).
-pub fn switching_protocols_response(accept: &str, compress: bool, no_masking: bool) -> Vec<u8> {
+pub fn switching_protocols_response(
+    accept: &str,
+    compress: bool,
+    no_masking: bool,
+    mqtt_subprotocol: bool,
+) -> Vec<u8> {
     let mut r = format!(
         "HTTP/1.1 101 Switching Protocols\r\n\
          Upgrade: websocket\r\n\
@@ -515,6 +520,10 @@ pub fn switching_protocols_response(accept: &str, compress: bool, no_masking: bo
     }
     if no_masking {
         r.push_str("Nats-No-Masking: true\r\n");
+    }
+    if mqtt_subprotocol {
+        // Go: wsMQTTSecProto — exact header spelling ("Websocket").
+        r.push_str("Sec-Websocket-Protocol: mqtt\r\n");
     }
     r.push_str("\r\n");
     r.into_bytes()
@@ -1339,8 +1348,12 @@ async fn ws_handshake<S: AsyncRead + AsyncWrite + Unpin>(
             Ok(None)
         }
         Ok((params, kind)) => {
-            let resp =
-                switching_protocols_response(&params.accept, params.compress, !params.mask_read);
+            let resp = switching_protocols_response(
+                &params.accept,
+                params.compress,
+                !params.mask_read,
+                kind == WsKind::Mqtt,
+            );
             stream.write_all(&resp).await?;
             stream.flush().await?;
             Ok(Some((params, kind)))
@@ -1359,16 +1372,33 @@ pub(crate) async fn accept_ws<S>(
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     match ws_handshake(&server, &mut stream).await {
-        Ok(Some((params, WsKind::Client))) => {
+        Ok(Some((params, kind))) => {
             let hint = WsCloseHint::new();
             let ws = WsStream::new(stream, &params, server.opts.max_payload, Arc::clone(&hint));
-            crate::client::run_ws_session(server, ws, cid, addr, hint).await;
-        }
-        Ok(Some((_, kind))) => {
-            // leafnode/mqtt over websocket: the upgrade completed (Go
-            // parity for the unsupported-leaf case) but we do not run
-            // those protocols inside frames — close (documented).
-            tracing::debug!(?kind, "websocket kind not supported, closing");
+            match kind {
+                WsKind::Client => crate::client::run_ws_session(server, ws, cid, addr, hint).await,
+                // Go: wsUpgrade kind MQTT → createMQTTClient over the ws
+                // wrapper (the /mqtt path 404s during the handshake when
+                // MQTT is disabled — validate_upgrade mirrors that).
+                WsKind::Mqtt => {
+                    if let Err(e) = crate::mqtt::handle_conn(server, ws).await {
+                        tracing::debug!(error = %e, "mqtt-over-websocket closed");
+                    }
+                }
+                // Go: kind LEAF → createLeafNode when leafnodes are
+                // configured; otherwise the upgraded conn is closed
+                // silently ("Not configured to accept leaf node
+                // connections").
+                WsKind::Leaf => {
+                    if server.opts.leaf_listen.is_some() {
+                        if let Err(e) = crate::leaf::handle_leaf_accept_ws(server, ws, addr).await {
+                            tracing::debug!(error = %e, "leafnode-over-websocket closed");
+                        }
+                    } else {
+                        tracing::debug!("Not configured to accept leaf node connections");
+                    }
+                }
+            }
         }
         Ok(None) => {}
         Err(e) => tracing::debug!(error = %e, "websocket handshake I/O error"),
@@ -1958,9 +1988,11 @@ mod tests {
         let (p, _) = validate_upgrade(&req(GOOD), &[], &tcfg(false, true)).unwrap();
         assert!(!p.compress);
         // The 101 response carries Go's exact extension line.
-        let resp = String::from_utf8(switching_protocols_response("acc", true, false)).unwrap();
+        let resp =
+            String::from_utf8(switching_protocols_response("acc", true, false, false)).unwrap();
         assert!(resp.contains(PMC_RESPONSE_LINE.trim_end()), "{}", resp);
-        let resp = String::from_utf8(switching_protocols_response("acc", false, false)).unwrap();
+        let resp =
+            String::from_utf8(switching_protocols_response("acc", false, false, false)).unwrap();
         assert!(!resp.contains("Sec-WebSocket-Extensions"), "{}", resp);
         // Safari: compress + Version/ + Safari/ → nocompfrag.
         let mut h2 = h.clone();
