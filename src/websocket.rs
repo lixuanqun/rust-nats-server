@@ -469,6 +469,221 @@ pub fn parse_allowed_origins(list: &[String]) -> Result<Vec<WsOrigin>, String> {
     Ok(out)
 }
 
+// ---------------------------------------------------------------------------
+// Dialer side (B35: ws:// / wss:// leafnode remotes — Go's
+// leafNodeSolicitWSConnection)
+// ---------------------------------------------------------------------------
+
+/// Go: wsPMCReqHeaderValue — the extension offer a dialing leaf sends
+/// when its remote has websocket compression enabled.
+pub const PMC_REQUEST_VALUE: &str =
+    "permessage-deflate; server_no_context_takeover; client_no_context_takeover";
+
+/// A fresh random masking key (Go: crypto/rand per frame).
+fn rand_mask_key() -> [u8; 4] {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut k = [0u8; 4];
+    let _ = SystemRandom::new().fill(&mut k);
+    k
+}
+
+/// Client-side frame: like wsFillFrameHeader with useMasking=true — the
+/// mask bit, a fresh random key, and the payload XORed with it.
+pub fn frame_masked_into(out: &mut BytesMut, fin: bool, rsv1: bool, opcode: u8, payload: &[u8]) {
+    let key = rand_mask_key();
+    let mut b0 = opcode;
+    if fin {
+        b0 |= FIN;
+    }
+    if rsv1 {
+        b0 |= RSV1;
+    }
+    out.put_u8(b0);
+    let l = payload.len();
+    if l <= 125 {
+        out.put_u8(MASK | l as u8);
+    } else if l < 65536 {
+        out.put_u8(MASK | 126);
+        out.put_u16(l as u16);
+    } else {
+        out.put_u8(MASK | 127);
+        out.put_u64(l as u64);
+    }
+    out.put_slice(&key);
+    for (i, b) in payload.iter().enumerate() {
+        out.put_u8(b ^ key[i & 3]);
+    }
+}
+
+pub fn build_frame_masked(opcode: u8, payload: &[u8]) -> Bytes {
+    let mut b = BytesMut::with_capacity(payload.len() + 14);
+    frame_masked_into(&mut b, true, false, opcode, payload);
+    b.freeze()
+}
+
+/// Read an HTTP RESPONSE head (up to the blank line); returns the head
+/// bytes and anything pipelined behind it (Go slurps the bufio
+/// remainder into the read loop as preBuf).
+async fn read_response_head<R: AsyncRead + Unpin>(
+    rd: &mut R,
+) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
+    let mut buf: Vec<u8> = Vec::with_capacity(512);
+    let mut tmp = [0u8; 4096];
+    loop {
+        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            return Ok((buf[..end].to_vec(), buf[end + 4..].to_vec()));
+        }
+        if buf.len() >= MAX_HANDSHAKE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "HTTP response head too large",
+            ));
+        }
+        let n = rd.read(&mut tmp).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "connection closed during websocket handshake",
+            ));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+}
+
+/// Go's wsPMCExtensionSupport(checkPMCOnly=false): (extension present,
+/// BOTH no-context-takeover parameters present).
+fn pmc_response_support(lines: &[&str]) -> (bool, bool) {
+    for line in lines {
+        for ext in line.split(',') {
+            let params: Vec<&str> = ext
+                .split(';')
+                .map(|p| p.trim_matches(|c| c == ' ' || c == '\t'))
+                .collect();
+            if params
+                .first()
+                .is_some_and(|p| p.eq_ignore_ascii_case(PMC_EXTENSION))
+            {
+                let snc = params[1..]
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case("server_no_context_takeover"));
+                let cnc = params[1..]
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case("client_no_context_takeover"));
+                return (true, snc && cnc);
+            }
+        }
+    }
+    (false, false)
+}
+
+/// Negotiated dialer parameters.
+pub struct WsDialResult {
+    pub compress: bool,
+    /// False only when we offered Nats-No-Masking and the server echoed
+    /// it (Go: otherwise "need to mask our writes as any client would").
+    pub mask_write: bool,
+    /// Bytes the server pipelined behind the 101 (Go's preBuf).
+    pub pre: Vec<u8>,
+}
+
+/// Go's leafNodeSolicitWSConnection: send the upgrade request (random
+/// 16-byte base64 key, `/leafnode`-style path, optional PMC offer and
+/// Nats-No-Masking) and validate the response EXACTLY like Go: 101 +
+/// Upgrade/Connection headers (EqualFold) + accept-key match, else
+/// "invalid websocket connection"; compression offered but absent →
+/// silently disabled, present without both no-context-takeover params →
+/// "compression negotiation error".
+pub async fn dial_ws<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    host: &str,
+    path: &str,
+    offer_compress: bool,
+    offer_no_masking: bool,
+) -> Result<WsDialResult, String> {
+    use base64::Engine;
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut kb = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut kb)
+        .map_err(|_| "challenge key generation failed".to_string())?;
+    let key = base64::engine::general_purpose::STANDARD.encode(kb);
+    let mut req = format!(
+        "GET {} HTTP/1.1\r\n\
+         Host: {}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: {}\r\n\
+         Sec-WebSocket-Version: 13\r\n",
+        path, host, key
+    );
+    if offer_compress {
+        req.push_str(&format!(
+            "Sec-WebSocket-Extensions: {}\r\n",
+            PMC_REQUEST_VALUE
+        ));
+    }
+    if offer_no_masking {
+        req.push_str("Nats-No-Masking: true\r\n");
+    }
+    req.push_str("\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| format!("cannot send websocket handshake: {}", e))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("cannot flush websocket handshake: {}", e))?;
+    let (head, pre) = read_response_head(stream)
+        .await
+        .map_err(|e| format!("websocket handshake response: {}", e))?;
+    let head = String::from_utf8_lossy(&head).to_string();
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let code = status_line.split(' ').nth(1).unwrap_or("");
+    let mut headers: Vec<(String, String)> = Vec::new();
+    for line in lines {
+        if let Some((n, v)) = line.split_once(':') {
+            headers.push((n.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+    let get = |n: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k == n)
+            .map(|(_, v)| v.as_str())
+    };
+    if code != "101"
+        || !get("upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+        || !get("connection").is_some_and(|v| v.eq_ignore_ascii_case("upgrade"))
+        || get("sec-websocket-accept") != Some(accept_key(&key).as_str())
+    {
+        return Err("invalid websocket connection".to_string());
+    }
+    let mut compress = false;
+    if offer_compress {
+        let ext_lines: Vec<&str> = headers
+            .iter()
+            .filter(|(n, _)| n == "sec-websocket-extensions")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        let (srv, noctx) = pmc_response_support(&ext_lines);
+        if !srv {
+            compress = false; // server declined — Go disables silently
+        } else if !noctx {
+            return Err("compression negotiation error".to_string());
+        } else {
+            compress = true;
+        }
+    }
+    let mask_write = !(offer_no_masking && get("nats-no-masking") == Some("true"));
+    Ok(WsDialResult {
+        compress,
+        mask_write,
+        pre,
+    })
+}
+
 fn status_text(status: u16) -> &'static str {
     match status {
         400 => "Bad Request",
@@ -634,7 +849,9 @@ pub fn ws_max_message_size(max_payload: usize) -> u64 {
 /// Go's wsCreateCloseMessage: 2-byte status + body, with the body
 /// truncated to 120 bytes + "..." when it would exceed the control-frame
 /// payload limit.
-pub fn build_close(status: u16, body: &str) -> Bytes {
+/// Go's wsCreateCloseMessage body: 2-byte status + text, truncated to
+/// 120 bytes + "..." when it would exceed the control-frame limit.
+fn close_payload(status: u16, body: &str) -> Vec<u8> {
     let mut body = body.as_bytes();
     let mut tmp;
     if body.len() > (MAX_CTRL_PAYLOAD - 2) as usize {
@@ -643,10 +860,20 @@ pub fn build_close(status: u16, body: &str) -> Bytes {
         tmp.extend_from_slice(b"...");
         body = &tmp;
     }
-    let mut p = BytesMut::with_capacity(2 + body.len());
-    p.put_u16(status);
-    p.put_slice(body);
-    build_frame(OP_CLOSE, &p)
+    let mut p = Vec::with_capacity(2 + body.len());
+    p.extend_from_slice(&status.to_be_bytes());
+    p.extend_from_slice(body);
+    p
+}
+
+pub fn build_close(status: u16, body: &str) -> Bytes {
+    build_frame(OP_CLOSE, &close_payload(status, body))
+}
+
+/// The same close frame with client-side masking (Go's
+/// wsEnqueueControlMessageLocked honors ws.maskwrite).
+pub fn build_close_masked(status: u16, body: &str) -> Bytes {
+    build_frame_masked(OP_CLOSE, &close_payload(status, body))
 }
 
 #[derive(PartialEq, Eq)]
@@ -691,6 +918,9 @@ pub struct Deframer {
     /// Accumulated compressed bytes of the in-progress message (Go's
     /// r.cbufs — compressed messages must be complete before inflate).
     cbuf: Vec<u8>,
+    /// B35: dialer side masks the control frames it emits (Go's
+    /// ws.maskwrite on a solicited ws leaf conn).
+    mask_write: bool,
 }
 
 impl Deframer {
@@ -714,6 +944,29 @@ impl Deframer {
             mpay: max_payload,
             fc: false,
             cbuf: Vec::new(),
+            mask_write: false,
+        }
+    }
+
+    /// Dialer mode: emitted control frames are masked.
+    pub fn with_mask_write(mut self, mask_write: bool) -> Self {
+        self.mask_write = mask_write;
+        self
+    }
+
+    fn build_ctrl(&self, opcode: u8, payload: &[u8]) -> Bytes {
+        if self.mask_write {
+            build_frame_masked(opcode, payload)
+        } else {
+            build_frame(opcode, payload)
+        }
+    }
+
+    fn build_close_frame(&self, status: u16, msg: &str) -> Bytes {
+        if self.mask_write {
+            build_close_masked(status, msg)
+        } else {
+            build_close(status, msg)
         }
     }
 
@@ -730,7 +983,7 @@ impl Deframer {
     /// (compressed-size / inflate errors → ErrMaxPayload etc.) close via
     /// closedStateForErr → {1001, "Read Error"}.
     fn fatal_status(&mut self, out: &mut Vec<Bytes>, status: u16, msg: &str) {
-        out.push(build_close(status, msg));
+        out.push(self.build_close_frame(status, msg));
         self.stopped = true;
     }
 
@@ -1030,12 +1283,12 @@ impl Deframer {
                     p.extend_from_slice(&status.to_be_bytes());
                     p.extend_from_slice(body);
                 }
-                out.push(build_frame(OP_CLOSE, &p));
+                out.push(self.build_ctrl(OP_CLOSE, &p));
                 self.stopped = true;
             }
             OP_PING => {
                 let p = std::mem::take(&mut self.ctrl);
-                out.push(build_frame(OP_PONG, &p));
+                out.push(self.build_ctrl(OP_PONG, &p));
             }
             _ => {} // PONG: nothing to do (Go parity).
         }
@@ -1099,6 +1352,12 @@ pub struct WsStream<S> {
     compress: bool,
     /// Safari: compressed frames are NOT fragmented (Go: ws.nocompfrag).
     nocompfrag: bool,
+    /// B35 dialer side: every emitted frame is masked with a fresh
+    /// random key (Go: ws.maskwrite on solicited ws leaf conns).
+    mask_write: bool,
+    /// Bytes the peer pipelined behind the handshake 101 (Go's preBuf)
+    /// — fed through the deframer before any inner reads.
+    pre: Vec<u8>,
     hint: Arc<WsCloseHint>,
 }
 
@@ -1118,7 +1377,50 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
             browser: params.browser,
             compress: params.compress,
             nocompfrag: params.nocompfrag,
+            mask_write: false,
+            pre: Vec::new(),
             hint,
+        }
+    }
+
+    /// B35: dialer-side stream (ws leaf remote). The peer (hub) never
+    /// masks, so the deframer runs unmasked; OUR frames are masked
+    /// unless Nats-No-Masking was negotiated AND echoed. `pre` carries
+    /// bytes pipelined behind the 101.
+    pub fn new_client(
+        inner: S,
+        compress: bool,
+        mask_write: bool,
+        max_payload: usize,
+        pre: Vec<u8>,
+        hint: Arc<WsCloseHint>,
+    ) -> Self {
+        WsStream {
+            inner,
+            defr: Deframer::new(false, compress, max_payload).with_mask_write(mask_write),
+            rx: BytesMut::new(),
+            scratch: vec![0u8; 16 * 1024],
+            outbox: Vec::new(),
+            tx: BytesMut::new(),
+            staged: false,
+            stage_len: 0,
+            close_sent: false,
+            eof: false,
+            browser: false,
+            compress,
+            nocompfrag: false,
+            mask_write,
+            pre,
+            hint,
+        }
+    }
+
+    /// Emit one frame with this side's masking mode.
+    fn frame_out(&mut self, fin: bool, rsv1: bool, opcode: u8, payload: &[u8]) {
+        if self.mask_write {
+            frame_masked_into(&mut self.tx, fin, rsv1, opcode, payload);
+        } else {
+            frame_full_into(&mut self.tx, fin, rsv1, opcode, payload);
         }
     }
 
@@ -1169,8 +1471,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
                     while off < n {
                         let end = std::cmp::min(off + BROWSER_FRAME_SIZE, n);
                         let fin = end == n;
-                        frame_full_into(
-                            &mut self.tx,
+                        self.frame_out(
                             fin,
                             first, // RSV1 only on the first frame
                             if first { OP_BIN } else { OP_CONT },
@@ -1180,7 +1481,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
                         first = false;
                     }
                 } else {
-                    frame_full_into(&mut self.tx, true, true, OP_BIN, &c);
+                    self.frame_out(true, true, OP_BIN, &c);
                 }
                 return;
             }
@@ -1190,10 +1491,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> WsStream<S> {
             // Go's mfs path: each <=4096-byte chunk becomes its own
             // complete (FIN) binary frame.
             for chunk in data.chunks(BROWSER_FRAME_SIZE) {
-                frame_into(&mut self.tx, OP_BIN, chunk);
+                self.frame_out(true, false, OP_BIN, chunk);
             }
         } else {
-            frame_into(&mut self.tx, OP_BIN, data);
+            self.frame_out(true, false, OP_BIN, data);
         }
     }
 }
@@ -1213,6 +1514,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsStream<S> {
             }
             if me.eof {
                 return Poll::Ready(Ok(())); // 0 bytes filled = EOF
+            }
+            // B35: bytes pipelined behind the dialer's 101 (Go's preBuf)
+            // go through the deframer before any inner reads.
+            if !me.pre.is_empty() {
+                let chunk = std::mem::take(&mut me.pre);
+                {
+                    let defr = &mut me.defr;
+                    let rx = &mut me.rx;
+                    let out = &mut me.outbox;
+                    defr.feed(&chunk, rx, out);
+                }
+                if me.defr.stopped() {
+                    me.eof = true;
+                    me.close_sent = true;
+                }
+                if !me.outbox.is_empty() || !me.tx.is_empty() {
+                    let _ = me.drive_outbox(cx);
+                }
+                continue;
             }
             let mut rb = ReadBuf::new(&mut me.scratch);
             match Pin::new(&mut me.inner).poll_read(cx, &mut rb) {
@@ -1291,7 +1611,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
         let me = self.get_mut();
         if !me.close_sent {
             let (status, body) = me.hint.get();
-            me.tx.extend_from_slice(&build_close(status, &body));
+            let frame = if me.mask_write {
+                build_close_masked(status, &body)
+            } else {
+                build_close(status, &body)
+            };
+            me.tx.extend_from_slice(&frame);
             me.close_sent = true;
         }
         match me.drive_flush(cx) {
@@ -1374,6 +1699,10 @@ pub(crate) async fn accept_ws<S>(
     match ws_handshake(&server, &mut stream).await {
         Ok(Some((params, kind))) => {
             let hint = WsCloseHint::new();
+            // Negotiated permessage-deflate flag — the leaf hub side needs
+            // it to suppress `compression` in its INFO (Go: never layer s2
+            // on top of ws compression).
+            let ws_compress = params.compress;
             let ws = WsStream::new(stream, &params, server.opts.max_payload, Arc::clone(&hint));
             match kind {
                 WsKind::Client => crate::client::run_ws_session(server, ws, cid, addr, hint).await,
@@ -1391,7 +1720,9 @@ pub(crate) async fn accept_ws<S>(
                 // connections").
                 WsKind::Leaf => {
                     if server.opts.leaf_listen.is_some() {
-                        if let Err(e) = crate::leaf::handle_leaf_accept_ws(server, ws, addr).await {
+                        if let Err(e) =
+                            crate::leaf::handle_leaf_accept_ws(server, ws, addr, ws_compress).await
+                        {
                             tracing::debug!(error = %e, "leafnode-over-websocket closed");
                         }
                     } else {

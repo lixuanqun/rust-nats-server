@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rust_nats_server::leaf::{
-    accept_leaves, dial_loop, resolve_spoke_auth, split_leaf_url, LeafCommand, LeafParser,
+    accept_leaves, dial_loop, dial_loop_ws, parse_ws_leaf_url, resolve_spoke_auth, split_leaf_url,
+    LeafCommand, LeafParser,
 };
 use rust_nats_server::server::Server;
 use rust_nats_server::Options;
@@ -85,7 +86,25 @@ async fn spawn_leaf_node_full(
             let _ = accept_leaves(s, l).await;
         });
     }
+    // Start the websocket listener when the patch reserved a ws port
+    // (hub side of the B35 ws leaf dial tests). Awaited so the port is
+    // live before any spoke dial loop is spawned.
+    if server.opts.websocket_port != 0 {
+        rust_nats_server::websocket::start(Arc::clone(&server))
+            .await
+            .unwrap();
+    }
     for url in &server.opts.leaf_remotes {
+        // Websocket remotes (B35) route through the ws dial loop, exactly
+        // like production start().
+        if let Some(target) = parse_ws_leaf_url(url) {
+            let auth = resolve_spoke_auth(&server.opts, target.creds.clone()).unwrap();
+            let s = Arc::clone(&server);
+            tokio::spawn(async move {
+                dial_loop_ws(s, target, auth).await;
+            });
+            continue;
+        }
         let (addr, url_creds) = split_leaf_url(url).unwrap();
         let auth = resolve_spoke_auth(&server.opts, url_creds).unwrap();
         let s = Arc::clone(&server);
@@ -1432,4 +1451,189 @@ async fn compression_mixed_off_stays_plain() {
     let m = hsub.next_msg().await;
     assert_eq!(m.subject, "plain.x");
     assert_eq!(m.payload, b"still-works");
+}
+
+// ---------------------------------------------------------------------------
+// B35: websocket leaf remotes (dial side) — ws:// URLs to a hub's ws
+// listener, mirroring Go's leafNodeSolicitWSConnection.
+// ---------------------------------------------------------------------------
+
+fn free_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+/// A Rust spoke dials a Rust hub over ws://: the upgrade handshake (path
+/// /leafnode, masked frames) carries the ordinary leaf session —
+/// interest propagates and LMSG delivery works in both directions.
+#[tokio::test]
+async fn ws_leaf_dial_rust_to_rust() {
+    let ws_port = free_port();
+    let hub = spawn_leaf_node_full(CLUSTER, true, vec![], None, |o| {
+        o.websocket_port = ws_port;
+        o.websocket_no_tls = true;
+    })
+    .await;
+    let spoke = spawn_leaf_node_full(
+        "ws-spoke-cluster",
+        false,
+        vec![format!("ws://127.0.0.1:{}", ws_port)],
+        None,
+        |_| {},
+    )
+    .await;
+    wait_leaves(&hub.server, 1).await;
+    wait_leaves(&spoke.server, 1).await;
+
+    // /leafz marks ws links on both sides (Go: LeafInfo `websocket`).
+    let lz: serde_json::Value = serde_json::from_str(&hub.server.leafz_json(false, None)).unwrap();
+    assert_eq!(lz["leafs"][0]["websocket"].as_bool(), Some(true));
+    let lz: serde_json::Value =
+        serde_json::from_str(&spoke.server.leafz_json(false, None)).unwrap();
+    assert_eq!(lz["leafs"][0]["websocket"].as_bool(), Some(true));
+    assert_eq!(lz["leafs"][0]["is_spoke"].as_bool(), Some(true));
+
+    // Hub client subscribes, spoke client publishes -> upstream.
+    let mut hsub = Raw::connect(hub.client_port).await;
+    hsub.send("SUB wsup.x 1\r\n").await;
+    hsub.flush().await;
+    // Spoke client subscribes, hub client publishes -> downstream.
+    let mut ssub = Raw::connect(spoke.client_port).await;
+    ssub.send("SUB wsdown.y 2\r\n").await;
+    ssub.flush().await;
+    // Let the interest cross the link (LS+ both ways).
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let mut spub = Raw::connect(spoke.client_port).await;
+    spub.send_pub("wsup.x", b"to-hub").await;
+    let m = hsub.next_msg().await;
+    assert_eq!(m.subject, "wsup.x");
+    assert_eq!(m.payload, b"to-hub");
+
+    let mut hpub = Raw::connect(hub.client_port).await;
+    hpub.send_pub_reply("wsdown.y", "_INBOX.ws.1", b"to-spoke")
+        .await;
+    let m = ssub.next_msg().await;
+    assert_eq!(m.subject, "wsdown.y");
+    assert_eq!(m.reply.as_deref(), Some("_INBOX.ws.1"));
+    assert_eq!(m.payload, b"to-spoke");
+}
+
+/// ws leaf dial offering permessage-deflate AND Nats-No-Masking: the hub
+/// echoes both, so the link runs compressed with unmasked spoke frames —
+/// and s2 is never layered on top even though both sides configure it
+/// (Go parity: negotiateLeafCompression bails when c.ws.compress).
+/// Delivery still works end to end.
+#[tokio::test]
+async fn ws_leaf_dial_deflate_no_masking() {
+    let ws_port = free_port();
+    let hub = spawn_leaf_node_full(CLUSTER, true, vec![], None, |o| {
+        o.websocket_port = ws_port;
+        o.websocket_no_tls = true;
+        o.websocket_compression = true;
+        // s2 configured too: with ws deflate negotiated the hub must
+        // SUPPRESS `compression` in its leaf INFO (Go: otherwise an old
+        // spoke would switch to s2 and wait forever).
+        o.leaf_compression = Some("s2_auto".to_string());
+    })
+    .await;
+    let spoke = spawn_leaf_node_full(
+        "ws-c-spoke",
+        false,
+        vec![format!("ws://127.0.0.1:{}", ws_port)],
+        None,
+        |o| {
+            o.leaf_ws_compression = true;
+            o.leaf_ws_no_masking = true;
+            o.leaf_compression = Some("s2_auto".to_string());
+        },
+    )
+    .await;
+    wait_leaves(&hub.server, 1).await;
+    wait_leaves(&spoke.server, 1).await;
+
+    // ws deflate short-circuits s2 (Go: negotiateLeafCompression
+    // early-out): the configured spoke's CONNECT claims "off" and the
+    // hub adopts it (Go: processLeafConnect) — /leafz shows "off" on
+    // both sides, and no s2 framing is layered on the ws link.
+    let lz: serde_json::Value = serde_json::from_str(&hub.server.leafz_json(false, None)).unwrap();
+    assert_eq!(lz["leafs"][0]["compression"].as_str(), Some("off"));
+    assert_eq!(lz["leafs"][0]["websocket"].as_bool(), Some(true));
+    let lz: serde_json::Value =
+        serde_json::from_str(&spoke.server.leafz_json(false, None)).unwrap();
+    assert_eq!(lz["leafs"][0]["compression"].as_str(), Some("off"));
+
+    let mut hsub = Raw::connect(hub.client_port).await;
+    hsub.send("SUB wsc.x 1\r\n").await;
+    hsub.flush().await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let mut spub = Raw::connect(spoke.client_port).await;
+    spub.send_pub("wsc.x", b"deflated").await;
+    let m = hsub.next_msg().await;
+    assert_eq!(m.subject, "wsc.x");
+    assert_eq!(m.payload, b"deflated");
+}
+
+/// Raw hub capturing the spoke's CONNECT to pin Go's claim state machine
+/// (processLeafnodeInfo): a CONFIGURED spoke whose s2 negotiation lands
+/// nowhere leaves `compress_mode` omitted (Go keeps c.leaf.compression
+/// empty); an UNCONFIGURED spoke's claim mirrors the hub's INFO#1 —
+/// "not supported" when the field was absent, "off" when it carried one.
+async fn connect_claim_for(hub_info: &str, patch: impl FnOnce(&mut Options)) -> serde_json::Value {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let _spoke = spawn_leaf_node_full(
+        "claim-spoke",
+        false,
+        vec![format!("nats-leaf://127.0.0.1:{}", port)],
+        None,
+        patch,
+    )
+    .await;
+    let (sock, _) = l.accept().await.unwrap();
+    let (rd, mut wr) = sock.into_split();
+    wr.write_all(format!("INFO {}\r\n", hub_info).as_bytes())
+        .await
+        .unwrap();
+    let mut br = BufReader::new(rd);
+    let mut line = String::new();
+    tokio::time::timeout(Duration::from_secs(10), br.read_line(&mut line))
+        .await
+        .expect("spoke CONNECT timed out")
+        .unwrap();
+    assert!(
+        line.starts_with("CONNECT "),
+        "expected CONNECT, got {:?}",
+        line
+    );
+    serde_json::from_str(line["CONNECT ".len()..].trim()).unwrap()
+}
+
+#[tokio::test]
+async fn spoke_connect_compression_claims() {
+    const BASE: &str =
+        r#"{"server_name":"rawhub","client_id":1,"leafnode_urls":["nats-leaf://127.0.0.1:1"]}"#;
+    const WITH_OFF: &str = r#"{"compression":"off","server_name":"rawhub","client_id":1,"leafnode_urls":["nats-leaf://127.0.0.1:1"]}"#;
+    const WITH_S2: &str = r#"{"compression":"s2_auto","server_name":"rawhub","client_id":1,"leafnode_urls":["nats-leaf://127.0.0.1:1"]}"#;
+
+    // Configured spoke, no s2 selected (hub silent / off): Go leaves
+    // c.leaf.compression empty -> CONNECT omits compress_mode.
+    let v = connect_claim_for(BASE, |o| {
+        o.leaf_compression = Some("s2_auto".to_string());
+    })
+    .await;
+    assert!(v.get("compress_mode").is_none());
+    let v = connect_claim_for(WITH_OFF, |o| {
+        o.leaf_compression = Some("s2_auto".to_string());
+    })
+    .await;
+    assert!(v.get("compress_mode").is_none());
+
+    // Unconfigured spoke (Go's else branch): the claim mirrors the hub's
+    // INFO#1 — "not supported" when the field was absent, "off" when the
+    // hub advertised some mode.
+    let v = connect_claim_for(BASE, |_| {}).await;
+    assert_eq!(v["compress_mode"].as_str(), Some("not supported"));
+    let v = connect_claim_for(WITH_S2, |_| {}).await;
+    assert_eq!(v["compress_mode"].as_str(), Some("off"));
 }

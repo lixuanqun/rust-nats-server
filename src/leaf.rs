@@ -43,6 +43,9 @@ use crate::sublist::{subject_is_valid, Sublist, Subscription};
 
 /// Delay between outbound leaf (re)connect attempts.
 const REDIAL_DELAY: Duration = Duration::from_secs(2);
+/// Go's DEFAULT_LEAFNODE_PORT — remotes without a port get it appended
+/// (opts.go: "Set baseline connect port for remotes").
+const DEFAULT_LEAFNODE_PORT: u16 = 7422;
 /// Keepalive interval for leaf connections.
 const PING_INTERVAL: Duration = Duration::from_secs(30);
 /// Upper bound for one coalesced leaf-writer flush (4 MiB).
@@ -115,6 +118,8 @@ pub struct Leaf {
     pub peer_port: u16,
     /// WE dialed this leaf (Go: isSpokeLeafNode — /leafz `is_spoke`).
     pub is_spoke: bool,
+    /// The link runs over websocket (Go: LeafInfo `websocket` — /leafz).
+    pub is_ws: bool,
     /// Negotiated compression mode for /leafz ("" when plain).
     pub compression: String,
     /// Per-conn message counters (Go's c.inMsgs/outMsgs — /leafz fields;
@@ -141,6 +146,7 @@ impl Leaf {
         lds: String,
         peer: std::net::SocketAddr,
         is_spoke: bool,
+        is_ws: bool,
         compression: String,
         tx: mpsc::Sender<Bytes>,
     ) -> Self {
@@ -153,6 +159,7 @@ impl Leaf {
             peer_ip: peer.ip().to_string(),
             peer_port: peer.port(),
             is_spoke,
+            is_ws,
             compression,
             in_msgs: std::sync::atomic::AtomicU64::new(0),
             out_msgs: std::sync::atomic::AtomicU64::new(0),
@@ -301,6 +308,19 @@ pub async fn start(server: Arc<Server>) -> std::io::Result<()> {
         tracing::info!(%addr, "leafnode listener started");
     }
     for url in &server.opts.leaf_remotes {
+        // Websocket remotes (B35): ws:// / wss:// dial through the ws
+        // upgrade handshake instead of the raw leaf protocol. Checked
+        // FIRST — split_leaf_url would otherwise misread "ws://host:port"
+        // as a bare host:port authority.
+        if let Some(target) = parse_ws_leaf_url(url) {
+            let auth = resolve_spoke_auth(&server.opts, target.creds.clone())
+                .unwrap_or_else(|e| panic!("invalid leafnode credentials for {}: {}", url, e));
+            let srv = Arc::clone(&server);
+            tokio::spawn(async move {
+                dial_loop_ws(srv, target, auth).await;
+            });
+            continue;
+        }
         let (addr, url_creds) = match split_leaf_url(url) {
             Some(a) => a,
             None => {
@@ -350,10 +370,16 @@ pub fn split_leaf_url(url: &str) -> Option<(String, Option<(String, String)>)> {
         }
         None => (None, u),
     };
-    if hostport.is_empty() || !hostpart_has_port(hostport) {
+    if hostport.is_empty() {
         return None;
     }
-    Some((hostport.to_string(), creds))
+    // Go (opts.go): leaf remotes without a port get DEFAULT_LEAFNODE_PORT.
+    let hostport = if hostpart_has_port(hostport) {
+        hostport.to_string()
+    } else {
+        format!("{}:{}", hostport, DEFAULT_LEAFNODE_PORT)
+    };
+    Some((hostport, creds))
 }
 
 fn hostpart_has_port(hp: &str) -> bool {
@@ -361,6 +387,75 @@ fn hostpart_has_port(hp: &str) -> bool {
         Some((_, port)) => !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
         None => false,
     }
+}
+
+/// A parsed `ws://` / `wss://` leafnode remote (B35; Go: remote URLs with
+/// a websocket scheme → leafNodeSolicitWSConnection).
+#[derive(Clone, Debug)]
+pub struct WsLeafTarget {
+    /// `host:port` to TCP-connect to (also the handshake Host header —
+    /// Go's `req.Host = u.Host` excludes any userinfo).
+    pub addr: String,
+    /// Handshake request path: the URL path joined with "leafnode"
+    /// (Go: `path.Join(userPath, "leafnode")`; default `/leafnode`).
+    pub path: String,
+    /// `wss://` — TLS wraps the TCP conn BEFORE the ws handshake
+    /// (Go: `if !cfg.TLS && isWSSURL(u) { cfg.TLS = true }`).
+    pub tls: bool,
+    /// Optional `user:pass@` credentials for the spoke CONNECT.
+    pub creds: Option<(String, String)>,
+}
+
+/// Parse a websocket leafnode remote URL. Go parity (parseLeafNodes +
+/// leafNodeSolicitWSConnection): case-sensitive `ws://`/`wss://` prefix,
+/// optional userinfo, portless hosts get Go's DEFAULT_LEAFNODE_PORT
+/// (7422), and the request path is the user path joined with "leafnode"
+/// ("/foo" → "/foo/leafnode", absent → "/leafnode"). Query strings are
+/// dropped.
+pub fn parse_ws_leaf_url(url: &str) -> Option<WsLeafTarget> {
+    let u = url.trim();
+    let (rest, tls) = if let Some(r) = u.strip_prefix("wss://") {
+        (r, true)
+    } else {
+        (u.strip_prefix("ws://")?, false)
+    };
+    // user:pass@host:port — credentials optional; userinfo must not
+    // appear after the host part (same rule as split_leaf_url).
+    let (creds, rest) = match rest.rsplit_once('@') {
+        Some((userinfo, r)) => {
+            let (user, pass) = userinfo.split_once(':')?;
+            if user.is_empty() {
+                return None;
+            }
+            (Some((user.to_string(), pass.to_string())), r)
+        }
+        None => (None, rest),
+    };
+    // host:port[/path][?query]
+    let end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (hostport, tail) = rest.split_at(end);
+    if hostport.is_empty() || hostport.starts_with(':') {
+        return None;
+    }
+    // Go (opts.go) applies the baseline remote port to ws URLs too.
+    let addr = if hostpart_has_port(hostport) {
+        hostport.to_string()
+    } else {
+        format!("{}:{}", hostport, DEFAULT_LEAFNODE_PORT)
+    };
+    let raw_path = tail.split('?').next().unwrap_or("");
+    let joined = raw_path.trim_matches('/');
+    let path = if joined.is_empty() {
+        "/leafnode".to_string()
+    } else {
+        format!("/{}/leafnode", joined)
+    };
+    Some(WsLeafTarget {
+        addr,
+        path,
+        tls,
+        creds,
+    })
 }
 
 /// Credentials a soliciting leaf presents in its CONNECT.
@@ -460,6 +555,109 @@ pub async fn dial_loop(server: Arc<Server>, addr: String, auth: SpokeAuth) {
     }
 }
 
+/// Outbound WEBSOCKET leaf (B35; Go: leafNodeSolicitWSConnection):
+/// TCP connect → (wss: TLS first) → ws upgrade handshake on the
+/// `/leafnode` path → the ordinary spoke handshake over the ws stream.
+/// Retries forever like the plain dial loop.
+pub async fn dial_loop_ws(server: Arc<Server>, target: WsLeafTarget, auth: SpokeAuth) {
+    loop {
+        match TcpStream::connect(&target.addr).await {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                let peer = stream
+                    .peer_addr()
+                    .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap());
+                let res = if target.tls {
+                    ws_leaf_establish_tls(&server, stream, &target, peer, auth.clone()).await
+                } else {
+                    ws_leaf_establish(&server, stream, &target, peer, auth.clone()).await
+                };
+                if let Err(e) = res {
+                    tracing::warn!(addr = %target.addr, error = %e, "websocket leafnode closed");
+                }
+            }
+            Err(e) => {
+                tracing::debug!(addr = %target.addr, error = %e, "websocket leafnode dial failed, retrying");
+            }
+        }
+        tokio::time::sleep(REDIAL_DELAY).await;
+    }
+}
+
+/// wss:// variant: TLS wraps the TCP conn BEFORE the ws handshake (Go
+/// forces `cfg.TLS = true` for wss URLs). DIVERGENCE from Go: Go trusts
+/// the system CA store for the hub's certificate; we reuse the leafnode
+/// TLS client configuration (--leaf-tls-ca / --leaf-tls-cert/key), so
+/// wss remotes require it to be present.
+async fn ws_leaf_establish_tls(
+    server: &Arc<Server>,
+    stream: TcpStream,
+    target: &WsLeafTarget,
+    peer: std::net::SocketAddr,
+    auth: SpokeAuth,
+) -> Result<(), String> {
+    let conn = server.leaf_tls_connector.as_ref().ok_or(
+        "wss:// leafnode remote requires leafnode TLS client configuration (--leaf-tls-ca or --leaf-tls-cert/key)",
+    )?;
+    let host = target.addr.split(':').next().unwrap_or("localhost");
+    let name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .or_else(|_| rustls::pki_types::ServerName::try_from("localhost".to_string()))
+        .expect("localhost is a valid server name");
+    let tls = conn
+        .connect(name, stream)
+        .await
+        .map_err(|e| format!("wss TLS handshake failed: {}", e))?;
+    ws_leaf_establish(server, tls, target, peer, auth).await
+}
+
+/// Run the ws upgrade handshake (Go's leafNodeSolicitWSConnection
+/// request + response validation live in websocket::dial_ws), wrap the
+/// conn as a client-mode WsStream, then hand it to the generic spoke
+/// handshake with the over-ws flags.
+async fn ws_leaf_establish<S>(
+    server: &Arc<Server>,
+    mut stream: S,
+    target: &WsLeafTarget,
+    peer: std::net::SocketAddr,
+    auth: SpokeAuth,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let res = crate::websocket::dial_ws(
+        &mut stream,
+        &target.addr,
+        &target.path,
+        server.opts.leaf_ws_compression,
+        server.opts.leaf_ws_no_masking,
+    )
+    .await?;
+    tracing::info!(
+        addr = %target.addr,
+        tls = target.tls,
+        compress = res.compress,
+        "leafnode connected (outbound websocket)"
+    );
+    let ws = crate::websocket::WsStream::new_client(
+        stream,
+        res.compress,
+        res.mask_write,
+        server.opts.max_payload,
+        res.pre,
+        crate::websocket::WsCloseHint::new(),
+    );
+    handle_leaf_dial_generic(
+        Arc::clone(server),
+        ws,
+        peer,
+        &target.addr,
+        auth,
+        true,
+        res.compress,
+    )
+    .await
+}
+
 pub async fn accept_leaves(server: Arc<Server>, listener: TcpListener) -> std::io::Result<()> {
     let local = listener.local_addr()?;
     tracing::info!(%local, "listening for leafnode connections");
@@ -527,11 +725,33 @@ async fn handle_leaf_accept(
     match &server.leaf_tls_acceptor {
         Some(acc) => match acc.accept(stream).await {
             Ok(tls) => {
-                hub_handshake(&server, tls, leaf_id, peer, &advertise_url, nonce, start).await
+                hub_handshake(
+                    &server,
+                    tls,
+                    leaf_id,
+                    peer,
+                    &advertise_url,
+                    nonce,
+                    start,
+                    false,
+                )
+                .await
             }
             Err(e) => Err(format!("leafnode TLS handshake failed: {}", e)),
         },
-        None => hub_handshake(&server, stream, leaf_id, peer, &advertise_url, nonce, start).await,
+        None => {
+            hub_handshake(
+                &server,
+                stream,
+                leaf_id,
+                peer,
+                &advertise_url,
+                nonce,
+                start,
+                false,
+            )
+            .await
+        }
     }
 }
 
@@ -564,6 +784,7 @@ pub(crate) async fn handle_leaf_accept_ws<S>(
     server: Arc<Server>,
     mut stream: S,
     peer: std::net::SocketAddr,
+    ws_compress: bool,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -576,6 +797,16 @@ where
     } else {
         None
     };
+    // Go parity (createLeafNode): when permessage-deflate was negotiated
+    // on the ws layer, the hub SUPPRESSES `compression` in its leaf INFO
+    // so the spoke never proposes s2 on top of it ("otherwise an old
+    // soliciting peer would honor the advertised mode, switch to S2, and
+    // then wait forever").
+    let compression = if ws_compress {
+        None
+    } else {
+        server.opts.leaf_compression.as_deref()
+    };
     let info_line = format!(
         "INFO {}\r\n",
         leaf_info_json(
@@ -583,7 +814,7 @@ where
             leaf_id,
             &advertise_url,
             nonce.as_deref(),
-            server.opts.leaf_compression.as_deref()
+            compression
         )
     );
     stream
@@ -594,7 +825,17 @@ where
         .flush()
         .await
         .map_err(|e| format!("cannot flush leafnode INFO: {}", e))?;
-    hub_handshake(&server, stream, leaf_id, peer, &advertise_url, nonce, start).await
+    hub_handshake(
+        &server,
+        stream,
+        leaf_id,
+        peer,
+        &advertise_url,
+        nonce,
+        start,
+        true,
+    )
+    .await
 }
 
 /// Hub side after INFO#1: the spoke either sends CONNECT (no compression)
@@ -603,6 +844,7 @@ where
 /// writer (Go parity: the accept side creates the compression writer
 /// before queueing INFO, so its INFO#2 travels compressed) and everything
 /// afterwards is framed.
+#[allow(clippy::too_many_arguments)]
 async fn hub_handshake<S>(
     server: &Server,
     mut stream: S,
@@ -611,6 +853,7 @@ async fn hub_handshake<S>(
     advertise_url: &str,
     nonce: Option<String>,
     start: Instant,
+    over_ws: bool,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -645,6 +888,7 @@ where
             SpokeAuth::None,
             nonce,
             None,
+            over_ws,
         )
         .await;
     }
@@ -672,6 +916,7 @@ where
             SpokeAuth::None,
             nonce,
             None,
+            over_ws,
         )
         .await;
     };
@@ -711,6 +956,7 @@ where
         SpokeAuth::None,
         nonce,
         Some(resolved),
+        over_ws,
     )
     .await
 }
@@ -723,13 +969,34 @@ async fn handle_leaf_dial(
     addr: &str,
     auth: SpokeAuth,
 ) -> Result<(), String> {
-    let start = Instant::now();
-    let leaf_id = server.next_leaf_id();
-    // Peer address for /leafz (captured before any TLS upgrade).
     let peer = stream
         .peer_addr()
         .unwrap_or_else(|_| "0.0.0.0:0".parse().unwrap());
-    let (rd, wr) = stream.into_split();
+    handle_leaf_dial_generic(server, stream, peer, addr, auth, false, false).await
+}
+
+/// Transport-agnostic spoke side (B35: also used for ws leaf remotes,
+/// where the stream is a WsStream). ws conns never do the in-frame
+/// `tls_required` upgrade — Go: "In case of websocket, the TLS handshake
+/// has been already done" (the ws/wss listener is the encryption
+/// boundary). `ws_compress` says permessage-deflate was negotiated on
+/// the ws layer; Go then never layers s2 compression on top.
+#[allow(clippy::too_many_arguments)]
+async fn handle_leaf_dial_generic<S>(
+    server: Arc<Server>,
+    stream: S,
+    peer: std::net::SocketAddr,
+    addr: &str,
+    auth: SpokeAuth,
+    over_ws: bool,
+    ws_compress: bool,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let start = Instant::now();
+    let leaf_id = server.next_leaf_id();
+    let (rd, wr) = tokio::io::split(stream);
     let mut br = tokio::io::BufReader::new(rd);
     let mut info_line = String::new();
     tokio::time::timeout(Duration::from_secs(10), br.read_line(&mut info_line))
@@ -743,10 +1010,8 @@ async fn handle_leaf_dial(
         .map_err(|_| "bad hub INFO json".to_string())?;
     let leftover = br.buffer().to_vec();
     let rd = br.into_inner();
-    let plain = rd
-        .reunite(wr)
-        .map_err(|_| "leafnode stream halves diverged".to_string())?;
-    if info.get("tls_required").and_then(|t| t.as_bool()) == Some(true) {
+    let plain = rd.unsplit(wr);
+    if !over_ws && info.get("tls_required").and_then(|t| t.as_bool()) == Some(true) {
         let conn = server
             .leaf_tls_connector
             .as_ref()
@@ -758,7 +1023,17 @@ async fn handle_leaf_dial(
         match conn.connect(name, plain).await {
             Ok(tls) => {
                 spoke_handshake(
-                    &server, tls, leaf_id, peer, info, leftover, auth, addr, start,
+                    &server,
+                    tls,
+                    leaf_id,
+                    peer,
+                    info,
+                    leftover,
+                    auth,
+                    addr,
+                    start,
+                    ws_compress,
+                    over_ws,
                 )
                 .await
             }
@@ -766,7 +1041,17 @@ async fn handle_leaf_dial(
         }
     } else {
         spoke_handshake(
-            &server, plain, leaf_id, peer, info, leftover, auth, addr, start,
+            &server,
+            plain,
+            leaf_id,
+            peer,
+            info,
+            leftover,
+            auth,
+            addr,
+            start,
+            ws_compress,
+            over_ws,
         )
         .await
     }
@@ -789,11 +1074,17 @@ async fn spoke_handshake<S>(
     auth: SpokeAuth,
     addr: &str,
     start: Instant,
+    ws_compress: bool,
+    over_ws: bool,
 ) -> Result<(), String>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mode = server.opts.leaf_compression.as_deref().unwrap_or("");
+    let configured = server.opts.leaf_compression.as_deref().unwrap_or("");
+    // Go parity (negotiateLeafCompression): "If WebSocket compression is
+    // already negotiated on this connection then we shouldn't layer S2
+    // compression on top of it" — the mode is forced off for selection.
+    let mode = if ws_compress { "" } else { configured };
     let rcm = info
         .get("compression")
         .and_then(|v| v.as_str())
@@ -804,6 +1095,26 @@ where
         None
     };
     let Some(sel) = selected else {
+        // Go parity (processLeafnodeInfo), its exact state machine:
+        // - CONFIGURED spoke (needsCompression): negotiateLeafCompression
+        //   leaves c.leaf.compression empty when no s2 mode was selected
+        //   → CONNECT OMITS compress_mode; the ws-deflate early-out is
+        //   the exception, setting "off" ("we shouldn't layer S2 on top
+        //   of it").
+        // - UNCONFIGURED / off / not-supported spoke (Go's else branch):
+        //   the claim mirrors the hub's INFO#1 — "not supported" when the
+        //   field was absent, "off" when the hub advertised some mode.
+        let cm = if needs_compression(configured) {
+            if ws_compress {
+                Some("off".to_string())
+            } else {
+                None
+            }
+        } else if rcm.is_empty() || configured == "not supported" {
+            Some("not supported".to_string())
+        } else {
+            Some("off".to_string())
+        };
         return steady_leaf(
             server,
             stream,
@@ -813,7 +1124,8 @@ where
             leftover,
             auth,
             None,
-            None,
+            cm,
+            over_ws,
         )
         .await;
     };
@@ -863,6 +1175,7 @@ where
         auth,
         None,
         Some(resolved),
+        over_ws,
     )
     .await
 }
@@ -886,6 +1199,8 @@ async fn steady_leaf<S>(
     // when this link runs inside s2 framing — the spoke echoes it in
     // CONNECT and the hub cross-checks the peer's claim against it.
     compress_mode: Option<String>,
+    // The link runs over websocket (Go: /leafz `websocket` marker).
+    over_ws: bool,
 ) -> Result<(), String>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
@@ -930,6 +1245,7 @@ where
             GLOBAL_ACCOUNT.to_string(),
             peer,
             true, // we dialed the hub (Go: isSpokeLeafNode)
+            over_ws,
             compress_mode.clone(),
             &tx,
             &heartbeat_tx,
@@ -1027,6 +1343,18 @@ where
                             .or_else(|| v["server_id"].as_str())
                             .unwrap_or("leaf")
                             .to_string();
+                        // Go parity (processLeafConnect): the hub adopts
+                        // the PEER's claimed mode — empty normalizes to
+                        // "not supported" — not its own negotiated one
+                        // (after a successful handshake they agree; a
+                        // ws-deflate link whose spoke configured s2
+                        // claims "off" per negotiateLeafCompression's
+                        // early-out).
+                        let leaf_cm = Some(if peer_cm.is_empty() {
+                            "not supported".to_string()
+                        } else {
+                            peer_cm.to_string()
+                        });
                         leaf = Some(register_leaf(
                             server,
                             leaf_id,
@@ -1035,7 +1363,8 @@ where
                             account,
                             peer,
                             false, // accepted conn: the spoke dialed US
-                            compress_mode.clone(),
+                            over_ws,
+                            leaf_cm,
                             &tx,
                             &heartbeat_tx,
                             Arc::clone(&shutdown),
@@ -1160,6 +1489,7 @@ fn register_leaf(
     account: String,
     peer: std::net::SocketAddr,
     is_spoke: bool,
+    is_ws: bool,
     compression: Option<String>,
     tx: &mpsc::Sender<Bytes>,
     heartbeat_tx: &mpsc::Sender<Bytes>,
@@ -1183,11 +1513,14 @@ fn register_leaf(
         lds.clone(),
         peer,
         is_spoke,
-        // Go's default for a link without compression negotiation is the
-        // literal "not supported" (CompressionNotSupported) — /leafz
-        // always shows the field. (A hub-side negotiated-OFF link also
-        // lands here; Go would show "off" — cosmetic, monitoring only.)
-        compression.unwrap_or_else(|| "not supported".to_string()),
+        is_ws,
+        // Go: LeafInfo.Compression is `omitempty` — an UNCONFIGURED
+        // spoke leaves c.leaf.compression at "" and /leafz omits the
+        // field entirely. Configured spokes pass their explicit claim
+        // ("not supported"/"off"/the s2 mode) and hubs pass the peer's
+        // CONNECT claim (normalized above), so None only happens for
+        // the unconfigured-spoke case → "".
+        compression.unwrap_or_default(),
         tx.clone(),
     ));
     server.register_leaf(Arc::clone(&l));
@@ -2131,7 +2464,53 @@ mod tests {
         assert_eq!(addr, "h:7422");
         assert!(creds.is_none());
         assert!(split_leaf_url("nats-leaf://user@h:7422").is_none());
-        assert!(split_leaf_url("nats-leaf://h").is_none());
+        // Portless remotes get Go's DEFAULT_LEAFNODE_PORT (opts.go
+        // "Set baseline connect port for remotes").
+        let (addr, _) = split_leaf_url("nats-leaf://h").unwrap();
+        assert_eq!(addr, "h:7422");
+    }
+
+    /// B35: ws:// / wss:// leaf remote parsing — Go's path joining
+    /// (`path.Join(userPath, "leafnode")`), wss forcing TLS, userinfo
+    /// creds, and the strict scheme/port rules.
+    #[test]
+    fn ws_leaf_url_parsing() {
+        let t = parse_ws_leaf_url("ws://h:7522").unwrap();
+        assert_eq!(t.addr, "h:7522");
+        assert_eq!(t.path, "/leafnode");
+        assert!(!t.tls);
+        assert!(t.creds.is_none());
+
+        let t = parse_ws_leaf_url("wss://leafu:leafp@h:7522/foo").unwrap();
+        assert_eq!(t.addr, "h:7522");
+        assert_eq!(t.path, "/foo/leafnode");
+        assert!(t.tls);
+        assert_eq!(t.creds, Some(("leafu".to_string(), "leafp".to_string())));
+
+        // Trailing slashes, multi-segment paths, query stripped.
+        assert_eq!(
+            parse_ws_leaf_url("ws://h:1/a/b/").unwrap().path,
+            "/a/b/leafnode"
+        );
+        assert_eq!(
+            parse_ws_leaf_url("ws://h:1/p?jwt=x").unwrap().path,
+            "/p/leafnode"
+        );
+        assert_eq!(parse_ws_leaf_url("ws://h:1?x=1").unwrap().path, "/leafnode");
+
+        // Portless ws hosts get the 7422 default too (Go applies the
+        // baseline remote port to every leaf remote URL).
+        let t = parse_ws_leaf_url("ws://h").unwrap();
+        assert_eq!(t.addr, "h:7422");
+        assert_eq!(t.path, "/leafnode");
+
+        // Rejected: wrong scheme (Go's prefix check is case-sensitive),
+        // empty host, userinfo without a password, empty user.
+        assert!(parse_ws_leaf_url("nats-leaf://h:7422").is_none());
+        assert!(parse_ws_leaf_url("WS://h:7522").is_none());
+        assert!(parse_ws_leaf_url("ws://:7522").is_none());
+        assert!(parse_ws_leaf_url("ws://user@h:7522").is_none());
+        assert!(parse_ws_leaf_url("ws://:p@h:7522").is_none());
     }
 
     /// Go selectCompressionMode semantics, case by case.

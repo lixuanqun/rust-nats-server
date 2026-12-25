@@ -102,7 +102,7 @@ as a baseline, not a verdict.
 | Route pooling (`--cluster-pool-size`, Go 2.10+: FNV per-account conn split, chained dials, mixed-size rolling upgrades) + pinned accounts (`--cluster-pinned-account`, dedicated `route_account` conns dialed AND accepted) | ✅ |
 | Implicit route discovery (route-INFO gossip: `ip` fill-in, `gossip_mode` override/disabled loop rules, implicit + per-account redials — full mesh from partial config, Go-interop both directions) | ✅ |
 | Gateways / Super Cluster (`--gateway-name/--gateway-listen/--gateway-remote`, multi-account, gossip mesh discovery, user/pass + pinned-cert + cert-subject + known-URLs auth, reject-unknown, Go-interop both directions) | ✅ |
-| Leaf nodes (`--leaf-listen` hub / `--leaf-remote` spoke, Go-interop both directions) | ✅ |
+| Leaf nodes (`--leaf-listen` hub / `--leaf-remote` spoke incl. `ws://`/`wss://` remotes, Go-interop both directions) | ✅ |
 | TLS for leafnodes (`--leaf-tls-cert/--leaf-tls-key/--leaf-tls-ca`, Go-interop verified) | ✅ |
 | Leafnode auth (user/pass, token, nkey+nonce, JWT chain; URL creds/.creds/seed on spokes) | ✅ |
 | Leafnode compression (`--leaf-compression`, Go's s2/snappy framing + negotiation incl. asymmetric levels, Go-interop both directions) | ✅ |
@@ -120,7 +120,7 @@ as a baseline, not a verdict.
 | JetStream: replicated consumers for R>1 streams (create/delete via raft, visible + pullable on every member, survives restarts) | ✅ |
 | JetStream: replicated consumer acks for R>1 (settled acks clear in-flight state cluster-wide — ack on any member, no redelivery from any member) | ✅ |
 | MQTT 3.1.1 adapter (`--mqtt-listen`, QoS 0/1/2, wills, takeover, `+`/`#` level-up; retained + persistent sessions via JetStream with `-J`; paho-verified identical to Go) | ✅ |
-| WebSocket clients (`--websocket-port`, RFC 6455 frames around the ordinary NATS protocol, Go's handshake/error/close semantics + browser fragmentation + `Nats-No-Masking` + permessage-deflate (`--websocket-compression`) + origin checks, MQTT and leafnode over ws (`/mqtt`, `/leafnode` paths), ws `connect_urls` discovery across routes, frame-by-frame Go-interop) | ✅ |
+| WebSocket clients (`--websocket-port`, RFC 6455 frames around the ordinary NATS protocol, Go's handshake/error/close semantics + browser fragmentation + `Nats-No-Masking` + permessage-deflate (`--websocket-compression`) + origin checks, MQTT and leafnode over ws (`/mqtt`, `/leafnode` paths) plus `ws://`/`wss://` leaf remotes on the dial side, ws `connect_urls` discovery across routes, frame-by-frame Go-interop) | ✅ |
 
 ## Quickstart
 
@@ -804,6 +804,9 @@ cargo run -- --port 4222 --leaf-listen 7422
 cargo run -- --port 4223 --leaf-remote nats-leaf://hub.example.com:7422
 # hub with TLS (spokes upgrade after INFO; add --leaf-tls-ca for mutual verification)
 cargo run -- --port 4222 --leaf-listen 7422 --leaf-tls-cert leaf.pem --leaf-tls-key leaf-key.pem
+# spoke over websocket: dial the hub's ws listener (add --leaf-ws-compression
+# to offer permessage-deflate; wss:// needs the --leaf-tls-* client config)
+cargo run -- --port 4223 --leaf-remote ws://hub.example.com:7522
 ```
 
 The implementation follows the Go server's wire behavior closely:
@@ -861,13 +864,40 @@ per-direction so asymmetric configurations interoperate. The bundled s2
 block decoder handles the s2-only REPEAT extension that plain snappy
 decoders reject; the write direction emits standard snappy blocks that
 s2 reads natively. Compression layers under TLS when both are enabled.
+One default divergence: Go (verified on 2.15.3 and 2.16.x) defaults
+*unconfigured* leafnode compression to `s2_auto` on both the listener
+and every remote, so Go↔Go links negotiate s2 automatically; we default
+to unconfigured and stay plain unless `--leaf-compression` is set.
+Mixed links negotiate down cleanly in both directions (the Go side's
+selection lands on "not supported"/"off" against our silent INFO).
+
+**Websocket leaf remotes** (`--leaf-remote ws://host:port` or
+`wss://…`) dial through Go's exact `leafNodeSolicitWSConnection`
+handshake: the upgrade request targets `/leafnode` (or
+`<user path>/leafnode`), `wss://` wraps TLS around the TCP conn BEFORE
+the handshake (divergence: Go trusts the system CA store, we reuse the
+leafnode TLS client configuration — wss remotes need `--leaf-tls-ca` or
+`--leaf-tls-cert/key`), and the link then speaks the ordinary leaf
+protocol inside masked ws frames — never the in-frame `tls_required`
+upgrade, matching Go's `!c.isWebsocket()` gate. `--leaf-ws-compression`
+offers permessage-deflate and `--leaf-ws-no-masking` requests
+`Nats-No-Masking` (Go configures these per remote as `ws_compression` /
+`ws_no_masking`; ours apply to every ws leaf remote). When deflate is
+negotiated, s2 is NEVER layered on top (Go's
+`negotiateLeafCompression` early-out): hubs suppress `compression` in
+the leaf INFO#1, configured spokes claim `compress_mode: "off"` in
+their CONNECT, and `/leafz` marks these links `"websocket": true`.
 
 Interop is verified against the real Go nats-server in **both directions,
-plaintext, TLS, user/pass auth, and s2 compression (incl. asymmetric
-levels)** (CI `go-compat` job,
+plaintext, TLS, user/pass auth, s2 compression (incl. asymmetric
+levels), and websocket leaf remotes in both dial directions (incl.
+permessage-deflate + no-masking with s2 configured — proving the
+suppression rules)** (CI `go-compat` job,
 [`tests/compat/go_leaf_compat.py`](tests/compat/go_leaf_compat.py)):
-8 scenarios × 8 checks — wildcard pubsub both ways, queue groups across
-the link, request/reply, headers — 64/64 locally.
+12 scenarios — wildcard pubsub both ways, queue groups across
+the link, request/reply, headers, and the hub `/leafz` websocket +
+compression claims on ws links — 100/100 locally against Go 2.15.3
+and 2.16.0-dev.
 
 Current v0 limits: single-account binding (`$G`); s2_better/s2_best
 locally emit fast-class blocks (ratios, never interop, are affected).
@@ -1151,14 +1181,19 @@ configured — but NO in-frame TLS upgrade on ws conns, exactly Go's
 `!c.isWebsocket() && info.TLSRequired` gate; the ws/wss listener is the
 encryption boundary). Without the corresponding listener configured,
 `/mqtt` answers 404 and `/leafnode` closes after the upgrade — both
-Go's behavior.
+Go's behavior. The leaf DIAL side rides ws too: `ws://` / `wss://`
+`--leaf-remote` URLs perform Go's exact solicitation handshake and speak
+the ordinary leaf protocol inside masked frames — see
+[Leafnodes](#leafnodes) for the details and the `--leaf-ws-compression`
+/ `--leaf-ws-no-masking` knobs.
 
-Current limits: ws leaf DIALING (`ws://`/`wss://` leaf remotes) is not
-supported (accept side only); the websocket-specific
+Current limits: the websocket-specific
 authorization block, cookie auth,
 custom response headers and the server ping interval are not
 configurable (Go defaults for all of these match our fixed behavior);
-wss:// reuses the client TLS certificate pair.
+wss:// reuses the client TLS certificate pair, and wss:// leaf remotes
+validate the hub against the leafnode TLS client configuration
+(`--leaf-tls-ca` / cert+key) instead of Go's system trust store.
 
 ## Development
 

@@ -1,14 +1,20 @@
 """Leafnode compatibility test: real Go nats-server <-> rust-nats-server.
 
-Two scenarios are run:
+Base scenarios are run in both dial directions:
   A: Go server dials the Rust hub as a leaf   (go leafnodes.remotes +
                                                rust --leaf-listen)
   B: Rust server dials the Go hub as a leaf   (go leafnodes.listen +
                                                rust --leaf-remote)
+  I-L: the same two directions over WEBSOCKET leaf remotes (B35); K/L
+  additionally negotiate permessage-deflate with s2 configured on both
+  sides — ws compression must win and s2 must never be layered on top
+  (Go: negotiateLeafCompression early-out + createLeafNode suppressing
+  the INFO compression field).
 
 Each scenario verifies: wildcard pub/sub in both directions, a queue
 group across the leaf link (members on each side), request/reply across
-the link, and header-bearing messages across the link.
+the link, and header-bearing messages across the link. WS scenarios
+also check the hub's /leafz (websocket:true + the compression claim).
 
 Usage:
     cargo build                                   # once
@@ -74,10 +80,26 @@ async def count_queue(q, budget: float = 0.3) -> int:
             return n
 
 
-async def scenario_tests(go_port: int, rust_port: int, label: str):
+async def scenario_tests(go_port: int, rust_port: int, label: str,
+                         leafz_mon: int = 0,
+                         leafz_claim: str = "not supported"):
     ok = []
     go_nc = await nats.connect(f"nats://127.0.0.1:{go_port}")
     rust_nc = await nats.connect(f"nats://127.0.0.1:{rust_port}")
+
+    # 0. ws scenarios: the HUB's /leafz marks the link (Go: LeafInfo
+    #    websocket:true; compression omitempty — plain ws links claim
+    #    "not supported", deflate links with s2 configured claim "off"
+    #    per negotiateLeafCompression's early-out).
+    if leafz_mon:
+        url = f"http://127.0.0.1:{leafz_mon}/leafz"
+        with urllib.request.urlopen(url, timeout=2) as r:
+            lz = json.load(r)
+        assert lz.get("leafs"), lz
+        leaf0 = lz["leafs"][0]
+        assert leaf0.get("websocket") is True, leaf0
+        assert leaf0.get("compression") == leafz_claim, leaf0
+        ok.append(f"{label}: hub /leafz websocket:true + compression '{leafz_claim}'")
 
     # 1. sub on Go, pub on Rust (wildcard)
     sub = await go_nc.subscribe("go.sub.>")
@@ -211,10 +233,11 @@ def make_leaf_certs(workdir: str):
 
 
 def run_scenario(label: str, go_bin: str, rust_bin: str, base: int, tls=None,
-                 compression=None):
+                 compression=None, ws=False, ws_deflate=False):
     go_port, go_leaf, go_mon = base, base + 3000, base + 5000
     rust_port, rust_leaf, rust_mon = base + 1, base + 3001, base + 5001
-    go_dials = label in ("A", "C", "E", "G")  # go is the leaf, rust is the hub
+    go_ws, rust_ws = base + 2, base + 3
+    go_dials = label in ("A", "C", "E", "G", "I", "K")  # go is the leaf
     auth = label in ("E", "F")
     # user/pass both sides must agree on when auth scenarios run.
     creds = "leafu:leafp@" if auth else ""
@@ -235,7 +258,43 @@ def run_scenario(label: str, go_bin: str, rust_bin: str, base: int, tls=None,
     else:
         tls_conf = ""
     go_cmpr_conf = f"\n      compression: {go_cmpr}" if go_cmpr else ""
-    if go_dials:
+    if ws:
+        # Websocket leaf remotes (B35). The deflate scenarios ALSO
+        # configure s2 on the leaf side to prove ws compression
+        # suppresses s2 layering (Go: negotiateLeafCompression
+        # early-out; hub INFO#1 compression suppression).
+        if go_dials:
+            # Go's leaf-remote ws knobs are FLAT keys (opts.go:
+            # "ws_compression", "ws_no_masking"), not a websocket block.
+            ws_block = ("\n      ws_compression: true"
+                        "\n      ws_no_masking: true" if ws_deflate else "")
+            s2_block = "\n      compression: s2_auto" if ws_deflate else ""
+            conf.write(
+                f"""
+port: {go_port}
+leafnodes {{
+  remotes [
+    {{ url: "ws://127.0.0.1:{rust_ws}"{s2_block}{ws_block} }}
+  ]
+}}
+"""
+            )
+        else:
+            hub_s2 = "\n  compression: s2_auto" if ws_deflate else ""
+            hub_wsd = "\n  compression: true" if ws_deflate else ""
+            conf.write(
+                f"""
+port: {go_port}
+leafnodes {{
+  listen: 127.0.0.1:{go_leaf}{hub_s2}
+}}
+websocket {{
+  port: {go_ws}
+  no_tls: true{hub_wsd}
+}}
+"""
+            )
+    elif go_dials:
         # Go solicits the Rust hub (remote-level tls block when TLS;
         # credentials ride in the remote URL when auth; remote-level
         # compression when negotiated).
@@ -288,7 +347,21 @@ leafnodes {{
         stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT,
     )
     rust_cmd = [rust_bin, "--port", str(rust_port), "-m", str(rust_mon)]
-    if go_dials:
+    if ws:
+        if go_dials:
+            # Rust is the ws leaf HUB: ws listener + leaf accept port.
+            rust_cmd += ["--leaf-listen", str(rust_leaf),
+                         "--websocket-port", str(rust_ws), "--websocket-no-tls"]
+            if ws_deflate:
+                rust_cmd += ["--websocket-compression",
+                             "--leaf-compression", "s2_auto"]
+        else:
+            # Rust is the ws leaf SPOKE dialing the Go hub's ws port.
+            rust_cmd += ["--leaf-remote", f"ws://127.0.0.1:{go_ws}"]
+            if ws_deflate:
+                rust_cmd += ["--leaf-ws-compression", "--leaf-ws-no-masking",
+                             "--leaf-compression", "s2_auto"]
+    elif go_dials:
         rust_cmd += ["--leaf-listen", str(rust_leaf)]
         if auth:
             rust_cmd += ["--leaf-auth-user", "leafu", "--leaf-auth-pass", "leafp"]
@@ -313,7 +386,26 @@ leafnodes {{
         hub_mon = rust_mon if go_dials else go_mon
         if not wait_leafs(hub_mon):
             raise RuntimeError(f"leaf link never established (hub varz on {hub_mon})")
-        checks = asyncio.run(scenario_tests(go_port, rust_port, label))
+        # Expected /leafz compression claim on the hub (Go's spoke claim
+        # state machine, processLeafnodeInfo):
+        # - Go hubs default leaf compression to s2_auto (opts.go), so an
+        #   unconfigured rust spoke sees the advertised mode and claims
+        #   "off" (Go's else branch: hub advertised, spoke not configured).
+        # - A rust hub does not advertise by default, so the go spoke's
+        #   negotiation lands nowhere and it OMITS the claim; the hub
+        #   normalizes that to "not supported".
+        # - Deflate scenarios always claim "off" (negotiateLeafCompression
+        #   ws early-out), whichever side dials.
+        if not ws:
+            leafz_claim = None
+        elif ws_deflate or not go_dials:
+            leafz_claim = "off"
+        else:
+            leafz_claim = "not supported"
+        checks = asyncio.run(scenario_tests(
+            go_port, rust_port, label,
+            leafz_mon=hub_mon if ws else 0,
+            leafz_claim=leafz_claim or "not supported"))
     finally:
         for p in (go, rust):
             p.kill()
@@ -333,21 +425,32 @@ def main() -> int:
 
     total, failed = 0, 0
     scenarios = {
-        "A": ("go dials rust hub", None, None),
-        "B": ("rust dials go hub", None, None),
-        "C": ("go dials rust hub + TLS", tls, None),
-        "D": ("rust dials go hub + TLS", tls, None),
-        "E": ("go dials rust hub + user/pass auth", None, None),
-        "F": ("rust dials go hub + user/pass auth", None, None),
+        "A": ("go dials rust hub", None, None, False, False),
+        "B": ("rust dials go hub", None, None, False, False),
+        "C": ("go dials rust hub + TLS", tls, None, False, False),
+        "D": ("rust dials go hub + TLS", tls, None, False, False),
+        "E": ("go dials rust hub + user/pass auth", None, None, False, False),
+        "F": ("rust dials go hub + user/pass auth", None, None, False, False),
         # s2 compression both dial directions; H uses asymmetric levels
         # (Go sends s2_best, rust sends s2_fast) to prove the per-direction
         # level independence the protocol promises.
         "G": ("go dials rust hub + s2_fast compression", None,
-              ("s2_fast", "s2_fast")),
+              ("s2_fast", "s2_fast"), False, False),
         "H": ("rust dials go hub + asymmetric s2 compression", None,
-              ("s2_best", "s2_fast")),
+              ("s2_best", "s2_fast"), False, False),
+        # B35: websocket leaf remotes in both dial directions; K/L add
+        # permessage-deflate while ALSO configuring s2 on both sides —
+        # ws compression must win, s2 must never be layered on top, and
+        # the hub /leafz must show websocket:true + the "off" claim
+        # (Go: negotiateLeafCompression early-out).
+        "I": ("go dials rust hub via ws", None, None, True, False),
+        "J": ("rust dials go hub via ws", None, None, True, False),
+        "K": ("go dials rust hub via ws + deflate (s2 configured)",
+              None, None, True, True),
+        "L": ("rust dials go hub via ws + deflate (s2 configured)",
+              None, None, True, True),
     }
-    for i, (label, (desc, stls, cmpr)) in enumerate(scenarios.items()):
+    for i, (label, (desc, stls, cmpr, ws, wsd)) in enumerate(scenarios.items()):
         if stls is None and label in ("C", "D"):
             continue
         if label in ("C", "D") and not tls:
@@ -357,7 +460,8 @@ def main() -> int:
         base = 15400 + i * 100
         print(f"--- scenario {label}: {desc} (ports {base}+) ---", flush=True)
         try:
-            checks = run_scenario(label, args.go, args.rust, base, stls, cmpr)
+            checks = run_scenario(label, args.go, args.rust, base, stls, cmpr,
+                                  ws, wsd)
         except Exception as e:  # noqa: BLE001 - report and continue
             print(f"FAIL  scenario {label}: {e}", flush=True)
             failed += 1

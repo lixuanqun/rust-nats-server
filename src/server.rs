@@ -3608,11 +3608,20 @@ impl Server {
                 "in_bytes": l.in_bytes.load(Ordering::Relaxed),
                 "out_bytes": l.out_bytes.load(Ordering::Relaxed),
                 "subscriptions": l.sub_count(),
-                // Go always emits compression ("not supported" default).
-                "compression": l.compression,
             });
+            // Go: LeafInfo `compression,omitempty` — hubs always carry a
+            // claim, an unconfigured spoke's own view is "" and the
+            // field is omitted.
+            if !l.compression.is_empty() {
+                o["compression"] = serde_json::json!(l.compression);
+            }
             if subs {
                 o["subscriptions_list"] = serde_json::json!(l.subscription_list());
+            }
+            // Go: LeafInfo `websocket,omitempty` — present only for links
+            // running over a websocket conn (B34 accept / B35 dial).
+            if l.is_ws {
+                o["websocket"] = serde_json::json!(true);
             }
             arr.push(o);
         }

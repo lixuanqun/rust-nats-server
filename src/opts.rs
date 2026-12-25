@@ -227,6 +227,15 @@ pub struct Options {
     /// advertised (behaves like an old server). Applies to both hub and
     /// spoke sides.
     pub leaf_compression: Option<String>,
+    /// Spoke side (B35): offer `permessage-deflate` when dialing ws:// /
+    /// wss:// leaf remotes (Go: per-remote `ws_compression`; ours applies
+    /// to every websocket leaf remote). When deflate is negotiated, s2
+    /// compression is never layered on top (Go parity).
+    pub leaf_ws_compression: bool,
+    /// Spoke side (B35): send `Nats-No-Masking: true` in the ws upgrade
+    /// request (Go: per-remote `ws_no_masking`; ours global). Only takes
+    /// effect when the hub echoes the header.
+    pub leaf_ws_no_masking: bool,
     /// Gateway (super-cluster) name. When set, the gateway subsystem is
     /// enabled; remote clusters are reached by name.
     pub gateway_name: Option<String>,
@@ -325,6 +334,8 @@ impl Default for Options {
             leaf_creds: None,
             leaf_nkey_seed: None,
             leaf_compression: None,
+            leaf_ws_compression: false,
+            leaf_ws_no_masking: false,
             gateway_name: None,
             gateway_listen: None,
             gateway_remotes: Vec::new(),

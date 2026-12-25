@@ -92,7 +92,8 @@ OPTIONS:
         --leaf-listen <PORT>    Accept leafnode connections on PORT
                                 (this server acts as the hub)
         --leaf-remote <URL>     Hub to connect to as a leafnode, e.g.
-                                nats-leaf://host:7422 (repeatable)
+                                nats-leaf://host:7422 or ws://host:7522
+                                / wss://host:7523 (repeatable)
         --leaf-tls-cert <F>     PEM cert chain for leafnode TLS (hub sends
         --leaf-tls-key <F>      INFO first, then upgrades; both together)
         --leaf-tls-ca <F>       PEM trust anchors for leafnode peers:
@@ -107,6 +108,12 @@ OPTIONS:
         --leaf-compression <M>  Leafnode compression mode (both roles):
                                 off | accept | s2_auto | s2_uncompressed |
                                 s2_fast | s2_better | s2_best (Go parity)
+        --leaf-ws-compression   Spoke: offer permessage-deflate when
+                                dialing ws:// / wss:// leaf remotes (s2
+                                is then never layered on top, Go parity)
+        --leaf-ws-no-masking    Spoke: request Nats-No-Masking when
+                                dialing ws leaf remotes (effective only
+                                when the hub echoes the header)
         --gateway-name <NAME>   This cluster's gateway name (enables the
                                 super-cluster gateway subsystem)
         --gateway-listen <PORT> Accept inbound gateway connections on PORT
@@ -496,6 +503,8 @@ fn parse_args() -> Result<Options> {
                 }
                 o.leaf_compression = Some(v);
             }
+            "--leaf-ws-compression" => o.leaf_ws_compression = true,
+            "--leaf-ws-no-masking" => o.leaf_ws_no_masking = true,
             "--gateway-name" => {
                 o.gateway_name = Some(args.next().context("--gateway-name requires a value")?);
             }
